@@ -53,12 +53,19 @@ jobs:
         run: npm run check
 
       # The checkout has no tags; the released changelog sections are compared with the newest release tag.
+      #
+      # Fork: skipped in fan56/pi-durable-tui (wayfinder/tickets/014). The fork's origin tags are 0.x
+      # (newest v0.12.1, cut at upstream 1.5.2) while syncing upstream moves the packages to 1.x (1.10.0);
+      # the script picks the newest tag on this repo and has no baseline option, so every upstream sync
+      # reports the synced 1.x sections as changed. Upstream tags are not pushed to the fork.
       - name: Fetch the newest release tag
+        if: github.repository == 'earendil-works/pi'
         run: |
           tag=$(git ls-remote --tags --sort=-v:refname origin 'v*.*.*' | grep -v '\^{}' | head -1 | sed 's#.*refs/tags/##')
           git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
 
       - name: Check released changelog sections
+        if: github.repository == 'earendil-works/pi'
         run: npm run check:released-changelogs
 
   # Tests are split across parallel jobs so the slowest suites do not run back to back. macOS runs the same suites
