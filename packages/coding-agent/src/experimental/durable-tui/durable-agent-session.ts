@@ -51,7 +51,11 @@ import type { CompactionResult } from "../../core/compaction/compaction.ts";
 import { prepareCompaction } from "../../core/compaction/compaction.ts";
 import type { ExtensionRunner } from "../../core/extensions/runner.ts";
 import type {
+	AgentActivityOutcome,
+	BoundaryContextPreview,
+	ExtensionError,
 	InputSource,
+	SessionBoundaryDraft,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolDefinition,
@@ -60,7 +64,8 @@ import type {
 	ToolResultEventResult,
 } from "../../core/extensions/types.ts";
 import type { CustomMessage } from "../../core/messages.ts";
-import { SessionManager } from "../../core/session-manager.ts";
+import { type CompactionEntry, SessionManager } from "../../core/session-manager.ts";
+import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
@@ -434,7 +439,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		const watch = await root.watch(context);
 
 		/** Materialize a durable compaction entry into the session transcript. */
-		const materializeCompaction = (entry: EntryRecord, tokensBefore: number): CompactionResult => {
+		const materializeCompaction = (
+			entry: EntryRecord,
+			tokensBefore: number,
+		): { result: CompactionResult; sessionEntryId: string } => {
 			const message = entry.model?.[0];
 			const wrapped = message !== undefined && message.role === "user" ? contentText(message) : "";
 			const summaryStart = wrapped.indexOf("<summary>");
@@ -444,9 +452,12 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					? wrapped.slice(summaryStart + "<summary>".length, summaryEnd).trim()
 					: wrapped.trim();
 			const firstKept = entry.head === undefined ? null : (durableIdToSessionId.get(String(entry.head)) ?? null);
-			const entryId = sessionManager.appendCompaction(summary, firstKept, tokensBefore);
-			durableIdToSessionId.set(String(entry.id), entryId);
-			return { summary, firstKeptEntryId: firstKept ?? "", tokensBefore };
+			const sessionEntryId = sessionManager.appendCompaction(summary, firstKept, tokensBefore);
+			durableIdToSessionId.set(String(entry.id), sessionEntryId);
+			return {
+				result: { summary, firstKeptEntryId: firstKept ?? "", tokensBefore },
+				sessionEntryId,
+			};
 		};
 
 		// Session-layer progress the AgentEvent translation does not carry:
@@ -493,6 +504,121 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 		};
 
+		/** Append boundary drafts; returns whether any draft added model context. */
+		const appendBoundaryEntries = async (drafts: readonly SessionBoundaryDraft[]): Promise<boolean> => {
+			let hasModelContext = false;
+			for (const draft of drafts) {
+				if (draft.type === "custom") {
+					const entryId = sessionManager.appendCustomEntry(draft.customType, draft.data);
+					const entry = sessionManager.getEntry(entryId);
+					if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
+					await seam.persistCustomEntry({ customType: draft.customType, data: draft.data });
+				} else if (draft.type === "custom_message") {
+					hasModelContext = true;
+					const entryId = sessionManager.appendCustomMessageEntry(
+						draft.customType,
+						draft.content,
+						draft.display,
+						draft.details,
+					);
+					const entry = sessionManager.getEntry(entryId);
+					if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
+					const timestamp = Date.now();
+					await root.submit(
+						{
+							type: "write",
+							entry: {
+								kind: "tui.custom-message",
+								data: {
+									customType: draft.customType,
+									display: draft.display,
+									...(draft.details === undefined ? {} : { details: toJsonValue(draft.details) }),
+								},
+								model: [{ role: "user", content: draft.content, timestamp }],
+							},
+						},
+						context,
+					);
+				} else {
+					throw new Error(`durable-tui: unsupported agent_before_settle draft type "${draft.type}"`);
+				}
+			}
+			return hasModelContext;
+		};
+
+		const buildBoundaryContext = (_drafts: SessionBoundaryDraft[]): BoundaryContextPreview => ({
+			contextEntries: [],
+			contextMessages: [],
+			llmMessages: [],
+			pendingMessages: [],
+			canContinue: false,
+		});
+
+		const runBeforeSettleBoundary = async (
+			outcome: AgentActivityOutcome,
+		): Promise<{ shouldContinue: boolean; hasModelContext: boolean }> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.hasHandlers !== "function" || !runner.hasHandlers("agent_before_settle")) {
+				return { shouldContinue: false, hasModelContext: false };
+			}
+			if (typeof runner.emitBoundary !== "function") {
+				return { shouldContinue: false, hasModelContext: false };
+			}
+			const result = await runner.emitBoundary({ type: "agent_before_settle", outcome }, (entries) =>
+				buildBoundaryContext(entries),
+			);
+			const hasModelContext = await appendBoundaryEntries(result.entries);
+			return { shouldContinue: result.continue === true, hasModelContext };
+		};
+
+		const queueContinuationFollowUp = async (): Promise<void> => {
+			await root.submit(
+				{
+					type: "input",
+					content: "",
+					whenBusy: "followUp",
+					entry: {
+						kind: "tui.custom-message",
+						data: { customType: "durable-tui:continue", display: false },
+					},
+				},
+				context,
+			);
+		};
+
+		const continueRunAfterBoundary = async (hasModelContext: boolean): Promise<boolean> => {
+			if (hasModelContext) {
+				try {
+					await root.submit({ type: "continue" }, context);
+					return true;
+				} catch {
+					// A run still holds the conversation: fall through to a queued follow-up.
+				}
+			}
+			try {
+				await queueContinuationFollowUp();
+				return true;
+			} catch (error) {
+				console.error("[durable-tui] agent_before_settle continuation failed:", error);
+				return false;
+			}
+		};
+
+		const outcomeFromAgentEnd = (messages: readonly unknown[] | undefined): AgentActivityOutcome => {
+			if (runState.abortRequested) return "aborted";
+			let stopReason: string | undefined;
+			for (let index = (messages?.length ?? 0) - 1; index >= 0; index--) {
+				const message = messages?.[index] as { role?: string; stopReason?: string } | undefined;
+				if (message?.role === "assistant") {
+					stopReason = message.stopReason;
+					break;
+				}
+			}
+			if (stopReason === "aborted") return "aborted";
+			if (stopReason === "error") return "error";
+			return "completed";
+		};
+
 		watch.start(async (call) => {
 			if (call.kind !== "value") return;
 			const view = call.value;
@@ -518,7 +644,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						} else {
 							// Auto/background compaction during a run: mirror the
 							// summary into the transcript and deliver the result.
-							const result = materializeCompaction(entry, 0);
+							const { result } = materializeCompaction(entry, 0);
 							const reason =
 								(entry.data as { reason?: "manual" | "threshold" | "overflow" } | undefined)?.reason ??
 								"threshold";
@@ -546,11 +672,38 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						}
 					}
 				}
-				if (step.events.some((event) => event.type === "agent_end")) {
-					runState.running = false;
-					await internals.emitExtensionEvent({ type: "agent_settled", aborted: runState.abortRequested });
-					internals.emitSessionEvent({ type: "agent_settled", aborted: runState.abortRequested });
-					runState.abortRequested = false;
+				let agentEndMessages: readonly unknown[] | undefined;
+				let hasAgentEnd = false;
+				for (const event of step.events) {
+					if (event.type === "agent_end") {
+						hasAgentEnd = true;
+						agentEndMessages = event.messages;
+						break;
+					}
+				}
+				if (hasAgentEnd) {
+					let shouldContinue = false;
+					let hasModelContext = false;
+					try {
+						const boundary = await runBeforeSettleBoundary(outcomeFromAgentEnd(agentEndMessages));
+						shouldContinue = boundary.shouldContinue;
+						hasModelContext = boundary.hasModelContext;
+					} catch (error) {
+						console.error("[durable-tui] agent_before_settle failed:", error);
+					}
+					if (shouldContinue && !runState.abortRequested) {
+						shouldContinue = await continueRunAfterBoundary(hasModelContext);
+					} else {
+						shouldContinue = false;
+					}
+					if (shouldContinue) {
+						runState.running = true;
+					} else {
+						runState.running = false;
+						await internals.emitExtensionEvent({ type: "agent_settled", aborted: runState.abortRequested });
+						internals.emitSessionEvent({ type: "agent_settled", aborted: runState.abortRequested });
+						runState.abortRequested = false;
+					}
 				}
 				syncSessionProgress(view, live);
 			});
@@ -677,7 +830,27 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						entry = page.items.find((candidate) => candidate.kind === "pi.compaction");
 					}
 					if (entry === undefined) throw new Error("durable-tui: compaction summary entry not found");
-					const result = materializeCompaction(entry, tokensBefore);
+					const { result, sessionEntryId } = materializeCompaction(entry, tokensBefore);
+					const stored = sessionManager.getEntry(sessionEntryId);
+					const compactionEntry: CompactionEntry =
+						stored?.type === "compaction"
+							? stored
+							: {
+									type: "compaction",
+									id: sessionEntryId,
+									parentId: null,
+									timestamp: new Date().toISOString(),
+									summary: result.summary,
+									firstKeptEntryId: result.firstKeptEntryId,
+									tokensBefore: result.tokensBefore,
+								};
+					await internals.emitExtensionEvent({
+						type: "session_compact",
+						compactionEntry,
+						fromExtension: false,
+						reason: "manual",
+						willRetry: false,
+					});
 					internals.emitSessionEvent({
 						type: "compaction_end",
 						reason: "manual",
@@ -688,13 +861,23 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					return result;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
+					const aborted = message === "Compaction cancelled";
+					const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
 					internals.emitSessionEvent({
 						type: "compaction_end",
 						reason: "manual",
 						result: undefined,
-						aborted: message === "Compaction cancelled",
+						aborted,
 						willRetry: false,
 						errorMessage: message,
+					});
+					await internals.emitExtensionEvent({
+						type: "session_compact_failed",
+						reason: "manual",
+						...(errorMessage === undefined ? {} : { errorMessage }),
+						aborted,
+						willRetry: false,
+						fromExtension: false,
 					});
 					throw error;
 				} finally {
@@ -753,19 +936,48 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			},
 			getActiveToolNames: (): string[] => [...activeToolNames],
 			getCallableToolNames: (): string[] => [...activeToolNames],
-			getAllTools: (): ToolInfo[] =>
-				[...toolRegistrations.values()].map((tool) => ({
-					name: tool.name,
-					description: tool.description,
-					parameters: tool.parameters,
-				})) as ToolInfo[],
+			getAllTools: (): ToolInfo[] => {
+				const stableInfos = new Map<string, ToolInfo>();
+				for (const info of session.getAllTools()) stableInfos.set(info.name, info);
+				return [...toolRegistrations.values()].map((tool) => {
+					const original = stableInfos.get(tool.name);
+					// A stable tool that is not this name's builtin path is a
+					// bridged extension tool: keep the original definition metadata.
+					const bridged =
+						original !== undefined && original.sourceInfo.path !== `${BUILTIN_PATH_PREFIX}${tool.name}`;
+					if (bridged) {
+						return {
+							name: tool.name,
+							description: tool.description,
+							parameters: tool.parameters as ToolInfo["parameters"],
+							...(original.outputSchema === undefined ? {} : { outputSchema: original.outputSchema }),
+							...(original.promptGuidelines === undefined
+								? {}
+								: { promptGuidelines: [...original.promptGuidelines] }),
+							exposure: original.exposure,
+							...(original.namespace === undefined ? {} : { namespace: original.namespace }),
+							...(original.annotations === undefined ? {} : { annotations: { ...original.annotations } }),
+							...(original.reachesTools === undefined ? {} : { reachesTools: original.reachesTools }),
+							sourceInfo: original.sourceInfo,
+						};
+					}
+					return {
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters as ToolInfo["parameters"],
+						exposure: "direct",
+						sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
+					};
+				});
+			},
 			getToolDefinition: (name: string): ToolDefinition | undefined =>
 				toolRegistrations.get(name) as unknown as ToolDefinition | undefined,
 			setActiveToolsByName: (names: readonly string[]): void => {
 				const snapshot = registry.snapshot();
 				const all = snapshot.tools().map((pair) => pair.tool);
 				const removals = all.filter((tool) => !names.includes(tool.name));
-				if (removals.length === 0) return;
+				// The stored `{ remove }` filter is replaced as a whole, so an
+				// empty removal list re-enables tools removed earlier.
 				void root
 					.configure({ tools: { remove: removals } }, context)
 					.then(() => {
@@ -806,6 +1018,28 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(t) : value;
 			},
 		}) as unknown as AgentSession;
+
+		// The runner was bound to the raw session before the facade overrides
+		// existed; route its tool surface through the proxy so extensions see it.
+		const extensionRuntime = (
+			session.extensionRunner as unknown as {
+				runtime?: {
+					getAllTools?: () => ToolInfo[];
+					getActiveTools?: () => string[];
+					setActiveTools?: (toolNames: string[]) => void;
+				};
+			}
+		).runtime;
+		if (
+			extensionRuntime !== undefined &&
+			typeof extensionRuntime.getAllTools === "function" &&
+			typeof extensionRuntime.getActiveTools === "function" &&
+			typeof extensionRuntime.setActiveTools === "function"
+		) {
+			extensionRuntime.getAllTools = () => proxy.getAllTools();
+			extensionRuntime.getActiveTools = () => proxy.getActiveToolNames();
+			extensionRuntime.setActiveTools = (toolNames) => proxy.setActiveToolsByName(toolNames);
+		}
 
 		async function closeDurable(): Promise<void> {
 			if (closed) return;
@@ -863,6 +1097,7 @@ export interface DurableFacadeRunState {
 type SeamExtensionRunner = {
 	emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined>;
 	emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined>;
+	emitError(error: ExtensionError): void;
 };
 
 export interface DurableRuntimeSeamDeps {
@@ -889,9 +1124,6 @@ export type VisibleCustomMessage = {
 	details?: unknown;
 	timestamp: number;
 };
-
-const CUSTOM_MESSAGE_NOT_IMPLEMENTED =
-	"durable-tui: pi.sendMessage without a new run (idle without triggerTurn, or triggerTurn:false) is not implemented yet in durable-tui. Return the message from a before_agent_start handler instead, or pass { triggerTurn: true } to start a run.";
 
 export interface DurableFacadeSeam extends DurableRuntimeSeam {
 	/** Submit an input recorded under `entry` instead of `pi.user` (before_agent_start replacement). */
@@ -1089,7 +1321,11 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			} catch (error) {
 				// Memory persistence already happened in the runtime binding; the
 				// entry just stays visible for this process only.
-				deps.reportError("custom entry persist failed", error);
+				deps.extensionRunner.emitError({
+					extensionPath: "<runtime>",
+					event: "append_entry",
+					error: error instanceof Error ? error.message : String(error),
+				});
 			}
 		},
 		async sendUserMessage(content, options) {
@@ -1109,13 +1345,8 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 				...(message.display === undefined ? {} : { display: message.display }),
 			};
 			const entry: InputEntry = { kind: "tui.custom-message", data };
-			const requireCustomMessageChannel = (): void => {
-				// Context-only messages surface through the facade session bridge.
-				if (deps.recordVisibleCustomMessage === undefined) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
-			};
 			if (runState.running) {
 				if (options?.triggerTurn === false) {
-					requireCustomMessageChannel();
 					// Busy context-only message: durable queues the write in the
 					// inbox and places it at the next boundary, so the same run's
 					// later generations see it. A display:true record surfaces
@@ -1129,7 +1360,6 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 				return;
 			}
 			if (options?.triggerTurn !== true || options?.deliverAs === "nextTurn") {
-				requireCustomMessageChannel();
 				const timestamp = await writeContextMessage(data, content);
 				if (message.display === true) {
 					deps.recordVisibleCustomMessage?.({

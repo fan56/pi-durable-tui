@@ -109,6 +109,7 @@ function createSeamHarness(options: SeamHarnessOptions = {}) {
 	const emitToolResult = vi.fn(
 		async (_event: ToolResultEvent): Promise<ToolResultEventResult | undefined> => undefined,
 	);
+	const emitError = vi.fn();
 	const prompt = vi.fn(async (_text: string, _options?: PromptOptions): Promise<void> => undefined);
 	const runState: DurableFacadeRunState = {
 		running: options.running ?? false,
@@ -125,7 +126,11 @@ function createSeamHarness(options: SeamHarnessOptions = {}) {
 	const deps: DurableRuntimeSeamDeps = {
 		root: { submit } as unknown as DurableRuntimeSeamDeps["root"],
 		context: BACKGROUND_CONTEXT,
-		extensionRunner: { emitToolCall, emitToolResult } as unknown as DurableRuntimeSeamDeps["extensionRunner"],
+		extensionRunner: {
+			emitToolCall,
+			emitToolResult,
+			emitError,
+		} as unknown as DurableRuntimeSeamDeps["extensionRunner"],
 		prompt,
 		runState,
 		steeringMessages,
@@ -143,6 +148,7 @@ function createSeamHarness(options: SeamHarnessOptions = {}) {
 		submission,
 		emitToolCall,
 		emitToolResult,
+		emitError,
 		prompt,
 		runState,
 		steeringMessages,
@@ -276,7 +282,7 @@ describe("durable-tui runtime seam: submitWrite and persistCustomEntry", () => {
 		expect(Object.keys((harness.submitted[0] as { entry: { data: object } }).entry.data)).toEqual(["customType"]);
 	});
 
-	test("persistCustomEntry reports durable failures instead of throwing", async () => {
+	test("persistCustomEntry reports durable failures through emitError instead of throwing", async () => {
 		const harness = createSeamHarness({
 			submitImpl: async () => {
 				throw new Error("disk full");
@@ -284,7 +290,11 @@ describe("durable-tui runtime seam: submitWrite and persistCustomEntry", () => {
 		});
 
 		await expect(harness.seam.persistCustomEntry({ customType: "ext.note" })).resolves.toBeUndefined();
-		expect(harness.reportError).toHaveBeenCalledWith("custom entry persist failed", expect.any(Error));
+		expect(harness.emitError).toHaveBeenCalledWith({
+			extensionPath: "<runtime>",
+			event: "append_entry",
+			error: "disk full",
+		});
 	});
 });
 
@@ -374,19 +384,6 @@ describe("durable-tui runtime seam: sendUserMessage and sendMessage", () => {
 			BACKGROUND_CONTEXT,
 		);
 		expect(harness.recordTitle).not.toHaveBeenCalled();
-	});
-
-	test.each([
-		["idle without triggerTurn", { running: false, options: undefined }],
-		["idle with triggerTurn false", { running: false, options: { triggerTurn: false } }],
-		["running with triggerTurn false", { running: true, options: { triggerTurn: false } }],
-	] as const)("sendMessage rejects the context-only case: %s", async (_name, scenario) => {
-		const harness = createSeamHarness({ running: scenario.running });
-
-		await expect(harness.seam.sendMessage({ customType: "x", content: "ctx" }, scenario.options)).rejects.toThrow(
-			/not implemented yet in durable-tui.*before_agent_start/,
-		);
-		expect(harness.submit).not.toHaveBeenCalled();
 	});
 });
 
