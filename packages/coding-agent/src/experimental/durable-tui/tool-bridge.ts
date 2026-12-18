@@ -1,19 +1,26 @@
 // durable-tui: the extension tool bridge (v0.2). Stable extensions register
 // tools through `pi.registerTool`, which lands them in the AgentSession's own
 // tool registry — invisible to the durable engine, whose requests offer tools
-// from the durable Registry only. This bridge mirrors every ACTIVE bridged
-// stable tool into a single durable extension ("pi-bridge-stable-tools") via
+// from the durable Registry only. This bridge mirrors every bridged stable
+// tool into a single durable extension ("pi-bridge-stable-tools") via
 // same-name reinstall, adapting the execute signatures. That is what lets
 // stable's built-in MCP integration (v1.1.0, src/extensions/mcp) run
 // unmodified on the durable backend — the user's v0.2 direction: reuse stable
 // MCP, support only pi-powerline-footer otherwise.
 //
+// Known difference / trade-off: tools with non-`direct` exposure (`codemode`,
+// `deferred`, `model-only`, `hidden`) are also mirrored and registered as
+// `direct`, because durable has no codemode/tool-search exposure model yet.
+// They reach the model directly instead of on demand, so prompts grow; full
+// exposure semantics are deferred. One degraded-mapping notice is printed to
+// stderr per bridge when such tools are mirrored.
+//
 // Mirrored surface: tools from `builtin:mcp` (however it was loaded) and
-// file-loaded extensions. Excluded: stable base tools (their durable
-// counterparts live in CodingTools; a same-name mirror would shadow them
-// because later installs win) and other builtin extensions (codemode,
-// tool-search, llama.cpp need the full stable ExtensionToolContext, which the
-// bridge does not provide).
+// file-loaded extensions, regardless of exposure. Excluded: stable base tools
+// (their durable counterparts live in CodingTools; a same-name mirror would
+// shadow them because later installs win) and other builtin extensions
+// (codemode, tool-search, llama.cpp need the full stable ExtensionToolContext,
+// which the bridge does not provide).
 //
 // Also bridged: stable `tool_call` and `tool_result` extension events through
 // the optional `hooks` option (the DurableRuntimeSeam methods). `beforeTool`
@@ -80,6 +87,7 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 export function createStableToolBridge(options: StableToolBridgeOptions): StableToolBridge {
 	const { session, registry, cwd, hooks } = options;
 	let knownToolNames = new Set<string>();
+	let warnedNonDirect = false;
 
 	const buildToolContext = (): ExtensionToolContext =>
 		({
@@ -250,8 +258,10 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		},
 		sync(): void {
 			try {
-				const infos = new Map(session.getAllTools().map((info) => [info.name, info]));
-				const active = session.getActiveToolNames();
+				// Mirror every configured tool, whatever its exposure: non-direct
+				// tools (MCP's codemode default, extension-declared codemode) are
+				// registered as direct as a documented degraded mapping.
+				const infos = session.getAllTools();
 				// Never shadow a tool another durable extension already owns.
 				const occupied = new Set(
 					registry
@@ -262,20 +272,27 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				);
 				const tools: ToolRegistration[] = [];
 				knownToolNames = new Set();
-				for (const name of active) {
-					const info = infos.get(name);
-					if (info === undefined) continue;
+				let nonDirectCount = 0;
+				for (const info of infos) {
+					const name = info.name;
 					knownToolNames.add(name);
 					if (!shouldBridge(name, info.sourceInfo.path)) continue;
 					if (occupied.has(name)) continue;
 					const definition = session.getToolDefinition(name);
 					if (definition === undefined) continue;
+					if (info.exposure !== "direct") nonDirectCount += 1;
 					tools.push(adapt(definition));
 				}
 				registry.install({
 					...bridge,
 					tools,
 				});
+				if (nonDirectCount > 0 && !warnedNonDirect) {
+					warnedNonDirect = true;
+					console.error(
+						`[durable-tui] tool bridge mirrored ${nonDirectCount} non-direct tool(s) as direct (degraded mapping: on-demand codemode/tool-search loading is unavailable)`,
+					);
+				}
 			} catch (error) {
 				console.error("[durable-tui] tool bridge sync failed:", error);
 			}

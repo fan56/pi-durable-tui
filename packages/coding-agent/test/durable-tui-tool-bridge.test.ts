@@ -17,6 +17,7 @@ type FakeTool = {
 	readonly name: string;
 	readonly description: string;
 	readonly parameters: Record<string, unknown>;
+	readonly exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
 	readonly sourcePath?: string;
 	readonly execute: (...args: unknown[]) => Promise<unknown>;
 };
@@ -42,6 +43,7 @@ function fakeSession(tools: readonly FakeTool[] = []) {
 		name: tool.name,
 		description: tool.description,
 		parameters: tool.parameters,
+		exposure: tool.exposure ?? "direct",
 		sourceInfo: { path: tool.sourcePath ?? "extensions/test-extension.ts" },
 	}));
 	const emitToolCall = vi.fn(
@@ -104,6 +106,17 @@ function setupBridge(tools: readonly FakeTool[] = [], hooks?: StableToolBridgeHo
 	const extension = installed();
 	if (extension === undefined) throw new Error("bridge extension was not installed");
 	return { bridge, extension, runnerEmitToolCall: emitToolCall, hooks: () => hooksOf(extension) };
+}
+
+async function executeTool(extension: Extension, name: string, args: Record<string, unknown> = {}) {
+	const registration = extension.tools?.find((tool) => tool.name === name);
+	if (registration === undefined) throw new Error(`bridged tool ${name} missing`);
+	const api = {
+		callId: "call-1",
+		output: vi.fn(),
+		details: vi.fn(async () => {}),
+	} as unknown as ToolExecutionApi<JsonValue>;
+	return registration.execute(args, api, {} as never);
 }
 
 function callFixture(overrides: Partial<ToolHookCall> = {}): ToolHookCall {
@@ -306,5 +319,90 @@ describe("tool bridge adapted execute", () => {
 		expect(text?.type === "text" ? text.text : "").toContain("kind sleep");
 		expect(output).not.toHaveBeenCalled();
 		expect(details).not.toHaveBeenCalled();
+	});
+});
+
+describe("tool bridge exposure handling", () => {
+	test("mirrors direct tools as usual without printing a notice", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge([
+				{
+					name: "echo",
+					description: "echo",
+					parameters: { type: "object" },
+					exposure: "direct",
+					execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+				},
+			]);
+
+			expect(extension.tools?.map((tool) => tool.name)).toEqual(["echo"]);
+			expect(bridge.knownToolNames.has("echo")).toBe(true);
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("mirrors non-direct tools and makes them callable", async () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge([
+				{
+					name: "mcp__echo-test__add",
+					description: "codemode MCP tool",
+					parameters: { type: "object" },
+					exposure: "codemode",
+					execute: async (_callId, args) => ({
+						content: [{ type: "text", text: JSON.stringify(args) }],
+					}),
+				},
+			]);
+
+			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__echo-test__add"]);
+			expect(bridge.knownToolNames.has("mcp__echo-test__add")).toBe(true);
+			const outcome = await executeTool(extension, "mcp__echo-test__add", { a: 17, b: 26 });
+			expect(outcome).toMatchObject({ output: [{ type: "text", text: '{"a":17,"b":26}' }] });
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("prints one degraded-mapping notice with the non-direct count", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { bridge } = setupBridge([
+				{
+					name: "mcp__server__codemode_tool",
+					description: "codemode tool",
+					parameters: { type: "object" },
+					exposure: "codemode",
+					execute: async () => ({ content: [] }),
+				},
+				{
+					name: "mcp__server__deferred_tool",
+					description: "deferred tool",
+					parameters: { type: "object" },
+					exposure: "deferred",
+					execute: async () => ({ content: [] }),
+				},
+				{
+					name: "mcp__server__direct_tool",
+					description: "direct tool",
+					parameters: { type: "object" },
+					exposure: "direct",
+					execute: async () => ({ content: [] }),
+				},
+			]);
+			bridge.sync();
+
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			const line = errorSpy.mock.calls[0]?.map(String).join(" ") ?? "";
+			expect(line).toContain("2");
+			expect(line).toContain("non-direct");
+			expect(line).toContain("degraded");
+		} finally {
+			errorSpy.mockRestore();
+		}
 	});
 });
