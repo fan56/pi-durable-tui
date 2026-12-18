@@ -1,19 +1,28 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+	truncateSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@p2/app/v1";
 import { VirtualTerminal } from "../../../../packages/tui/test/virtual-terminal.ts";
-import { FileSummaries } from "../../plugins/files/contract.ts";
-import { Sessions } from "../../plugins/sessions/contract.ts";
+import { SESSIONS_OWNER, Sessions } from "../../plugins/sessions/contract.ts";
 import { launcherActions, localPath, openLocalFile, uploadName } from "../../src/hosts/tui-actions.ts";
 import { startTuiClient } from "../../src/hosts/tui-client.ts";
 import { Grants, type LauncherAction, type LauncherActionContext } from "../../src/hosts/tui-grants.ts";
 import { TrustedUi } from "../../src/hosts/tui-trusted-ui.ts";
-import { holdIn, poll, startFixture } from "./helpers.ts";
+import { hostFiles, sessionDirectory } from "../../src/runtime/host-dirs.ts";
+import { holdWith, poll, startFixture } from "./helpers.ts";
 
 const supported = Number(process.versions.node.split(".")[0]) >= 26;
 const C = (action: LauncherAction | undefined) => {
@@ -106,7 +115,7 @@ test("uploads: the bound session, fixed route and Origin, confirmation first, no
 	writeFileSync(file, "hello upload");
 	const fixture = await startFixture();
 	t.after(() => fixture.close());
-	const session = await (await holdIn(fixture.browser(), Sessions, {}, "owner")).create(
+	const session = await (await holdWith(fixture.browser(), Sessions, {}, ...SESSIONS_OWNER)).create(
 		{ cwd: fixture.workspace },
 		BACKGROUND_CONTEXT,
 	);
@@ -123,16 +132,13 @@ test("uploads: the bound session, fixed route and Origin, confirmation first, no
 	assert.match(denied.shown[0]!, /notes\.txt/);
 	assert.match(denied.shown[0]!, /12 B/);
 	assert.match(denied.shown[0]!, new RegExp(session.id));
-	// The session's uploads, as the server mirrors them.
-	const mirror = await holdIn(fixture.browser(), FileSummaries, {}, "owner");
-	const uploads = async () => (await mirror.of({ session: session.id }, BACKGROUND_CONTEXT)).uploads;
-	assert.equal(await uploads(), undefined, "nothing uploaded without confirmation");
+	// The session's stored files: their blobs in its files directory.
+	const blobs = join(hostFiles(sessionDirectory(fixture.server.dataDir, session.id)), "blobs");
+	const stored = () => (existsSync(blobs) ? readdirSync(blobs, { recursive: true }).length : 0);
+	assert.equal(stored(), 0, "nothing uploaded without confirmation");
 	const uploaded = (await attach.run({ path: file }, context(session.id, true))) as { id: string; name: string };
 	assert.equal(uploaded.name, "notes.txt");
-	assert.deepEqual(
-		(await uploads())?.newest.map(({ path, key }) => [path, key]),
-		[[`${uploaded.id}-notes.txt`, uploaded.id]],
-	);
+	assert(stored() > 0, "the upload is stored in the session's files");
 	await assert.rejects(attach.run({ path: directory }, context(session.id, true)), /regular file/);
 
 	// A redirecting or slow server: refused, and a cancelled grant aborts the upload.
@@ -168,7 +174,7 @@ test("uploads: the bound session, fixed route and Origin, confirmation first, no
 test("Ctrl+V: an image uploads after confirmation; text is pasted as typed; files go through the facts", async (t) => {
 	const fixture = await startFixture();
 	t.after(() => fixture.close());
-	const session = await (await holdIn(fixture.browser(), Sessions, {}, "owner")).create(
+	const session = await (await holdWith(fixture.browser(), Sessions, {}, ...SESSIONS_OWNER)).create(
 		{ cwd: fixture.workspace },
 		BACKGROUND_CONTEXT,
 	);
@@ -208,7 +214,7 @@ test("Ctrl+V: an image uploads after confirmation; text is pasted as typed; file
 
 test(
 	"real worker: /attach and Ctrl+V upload after y, chips show them, Backspace removes one, the next send carries them",
-	{ skip: !supported, timeout: 60000 },
+	{ skip: !supported },
 	async (t) => {
 		const directory = mkdtempSync(join(tmpdir(), "p2-attach-e2e-"));
 		t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -216,7 +222,7 @@ test(
 		writeFileSync(file, "quarterly numbers");
 		const fixture = await startFixture();
 		t.after(() => fixture.close());
-		await (await holdIn(fixture.browser(), Sessions, {}, "owner")).create(
+		await (await holdWith(fixture.browser(), Sessions, {}, ...SESSIONS_OWNER)).create(
 			{ cwd: fixture.workspace },
 			BACKGROUND_CONTEXT,
 		);
@@ -244,7 +250,7 @@ test(
 		});
 		t.after(() => client.close());
 		const screen = async () => (await terminal.flushAndGetViewport()).join("\n");
-		await poll(async () => (await screen()).includes("New session"), 15000);
+		await poll(async () => (await screen()).includes("New session"));
 		terminal.sendInput("\x1b[B");
 		terminal.sendInput("\r");
 		await poll(async () => !(await screen()).includes("Connecting conversation") && (await screen()).includes("•"));
@@ -255,10 +261,10 @@ test(
 		await poll(async () => (await screen()).includes("Upload a local file to this session"));
 		assert((await screen()).includes("17 B"));
 		terminal.sendInput("y");
-		await poll(async () => (await screen()).includes("[report.txt 17 B]"), 10000, "chip");
+		await poll(async () => (await screen()).includes("[report.txt 17 B]"), "chip");
 		for (const char of "summarize") terminal.sendInput(char);
 		terminal.sendInput("\r");
-		await poll(async () => (await screen()).includes("Echo: summarize"), 20000);
+		await poll(async () => (await screen()).includes("Echo: summarize"));
 		await poll(async () => !(await screen()).includes("[report.txt 17 B]"));
 		// The message carried the upload (the server's input entry lists it).
 		await poll(async () => (await screen()).includes("report.txt"));
@@ -266,7 +272,7 @@ test(
 		terminal.sendInput("\x16");
 		await poll(async () => (await screen()).includes("Upload the clipboard image to this session"));
 		terminal.sendInput("y");
-		await poll(async () => /\[clipboard-[^\]]+\.png 8 B\]/.test(await screen()), 10000, "image chip");
+		await poll(async () => /\[clipboard-[^\]]+\.png 8 B\]/.test(await screen()), "image chip");
 		// Backspace on the empty editor removes the last attachment.
 		terminal.sendInput("\x7f");
 		await poll(async () => !(await screen()).includes(".png 8 B]"));

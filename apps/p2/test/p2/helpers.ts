@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { afterEach, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	type Address,
+	allow,
 	type ChordError,
 	type ChordErrorCode,
 	type Contract,
+	constant,
 	isChordError,
 	memoryLinkPair,
 	type ParamsOf,
@@ -19,34 +22,33 @@ import {
 } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { WebSocket as NodeWebSocket } from "ws";
-import type { WebManifest } from "../../src/hosts/bundles.ts";
 import { type P2Server, type ServerOptions, startServer } from "../../src/hosts/server.ts";
-import { WEB_MANIFEST_PATH } from "../../src/hosts/web.ts";
 import {
 	type Ctx,
 	createHost,
 	defineFacet,
 	type Facet,
 	type FacetHost,
-	type Held,
 	type Host,
 	type HostError,
 	hostErrorText,
+	type Ref,
 	type Self,
 	Server,
 	serveNative,
-	type VariantOf,
 } from "../../src/runtime/chord.ts";
 import { localOwnerSignIn } from "../../src/runtime/local-owner.ts";
 import { HOST, type P2Principal, SERVER } from "../../src/runtime/principals.ts";
-import { follow, type HeldIn, type HeldRef, whenLive } from "../../src/runtime/refs.ts";
+import { expectGranted, follow, type HeldRef, type With, whenLive } from "../../src/runtime/refs.ts";
 import {
 	ServerNatives,
 	type ServerParts,
 	type SessionWorkerControl,
 	serveServerRegistries,
 } from "../../src/runtime/server.ts";
+import { clientLinkPath } from "../../src/runtime/stale-page.ts";
 import { webCoreFacet } from "../../src/runtime/web-core.ts";
 import {
 	HarnessHost,
@@ -97,9 +99,11 @@ export async function localOwner(server: Pick<P2Server, "port" | "dataDir">): Pr
  */
 export function clientHost(target: LocalOwner | ClientSocket, facets: readonly PluginFacet<P2Principal>[] = []): Host {
 	const socket =
-		"cookie" in target
-			? new NodeWebSocket(`ws://127.0.0.1:${target.port}/chord`, { headers: { Cookie: target.cookie } })
-			: target;
+		target instanceof NodeWebSocket || target instanceof WebSocket
+			? target
+			: new NodeWebSocket(`ws://127.0.0.1:${target.port}${clientLinkPath("script")}`, {
+					headers: { Cookie: target.cookie },
+				});
 	const host = createHost({ onError: reportTo() });
 	// Both sockets have the subset of the WebSocket API the link uses; the types differ in their event signatures.
 	host.connect(webSocketLink(socket as unknown as WebSocketLike), { principal: SERVER }, TEST);
@@ -131,11 +135,21 @@ export type Fixture = {
 /** The p2 app directory, as the server tells facets (`Server.info.app`, `WorkerInit.app`). */
 export const APP = fileURLToPath(new URL("../../", import.meta.url));
 
-export async function startFixture(options: ServerOptions = {}): Promise<Fixture> {
+export async function startFixture(
+	options: ServerOptions & {
+		/** settings.json written into the data directory before the server starts (keys read at the start: `telemetry`). */
+		readonly settings?: Readonly<Record<string, unknown>>;
+	} = {},
+): Promise<Fixture> {
 	const root = mkdtempSync(join(tmpdir(), "p2-test-"));
 	const dataDir = join(root, "data");
 	const workspace = join(root, "workspace");
 	mkdirSync(workspace, { recursive: true });
+	const { settings, ...serverOptions } = options;
+	if (settings !== undefined) {
+		mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+		writeFileSync(join(dataDir, "settings.json"), JSON.stringify(settings), { mode: 0o600 });
+	}
 	let server: P2Server;
 	try {
 		server = await startServer({
@@ -143,7 +157,7 @@ export async function startFixture(options: ServerOptions = {}): Promise<Fixture
 			port: 0,
 			fake: true,
 			web: false,
-			...options,
+			...serverOptions,
 		});
 	} catch (error) {
 		rmSync(root, { recursive: true, force: true });
@@ -168,7 +182,7 @@ export async function startFixture(options: ServerOptions = {}): Promise<Fixture
 			return browser;
 		},
 		client: (headers) => {
-			const socket = new NodeWebSocket(`ws://127.0.0.1:${server.port}/chord`, { headers });
+			const socket = new NodeWebSocket(`ws://127.0.0.1:${server.port}${clientLinkPath("script")}`, { headers });
 			const client = clientHost(socket);
 			browsers.push(client);
 			return { host: client, socket };
@@ -193,50 +207,49 @@ export async function startFixture(options: ServerOptions = {}): Promise<Fixture
 }
 
 /**
- * `type(params)` held on `host`, live, and narrowed to `variant`: rejects `invalid/member` when the host's principal
- * gets another variant, and with the error when the reference ends or fails broken.
+ * `type(params)` held on `host`, live, with `members` granted: rejects `forbidden` (releasing it) when the host's
+ * principal is not granted one of them, and with the error when the reference ends or fails broken.
  */
-export async function holdIn<C extends Contract, const V extends VariantOf<C>>(
+export async function holdWith<C extends Contract, const M extends keyof Ref<C>>(
 	host: Pick<Host, "hold">,
 	type: C,
 	params: ParamsOf<C>,
-	variant: V,
-): Promise<HeldIn<C, V & string>> {
+	...members: M[]
+): Promise<With<Ref<C>, M>> {
 	const ref = host.hold(type, params, TEST);
 	await whenLive(ref);
-	return narrowed(ref, variant);
+	return granting(ref, members);
 }
 
 /**
- * `holdIn` for an older contract version: fails, naming the state, when the reference does not bind (a version the
- * provider does not accept is left `failed { waiting }` with `contract_mismatch`, where `holdIn` would wait).
+ * `holdWith` for an older contract version: fails, naming the state, when the reference does not bind (a version the
+ * provider does not accept is left `failed { waiting }` with `contract_mismatch`, where `holdWith` would wait).
  */
-export async function boundIn<C extends Contract, const V extends VariantOf<C>>(
+export async function boundWith<C extends Contract, const M extends keyof Ref<C>>(
 	host: Pick<Host, "hold">,
 	type: C,
 	params: ParamsOf<C>,
-	variant: V,
-): Promise<HeldIn<C, V & string>> {
-	return narrowed(await bound(host.hold(type, params, TEST)), variant);
+	...members: M[]
+): Promise<With<Ref<C>, M>> {
+	return granting(await bound(host.hold(type, params, TEST)), members);
 }
 
 /** `ref` once live; fails, naming the state, when it fails instead (`contract_mismatch`, say). */
 export async function bound<R extends HeldRef>(ref: R): Promise<R> {
-	const state = await until(ref.state, (value) => value.kind === "live" || value.kind === "failed", 10_000);
+	const state = await until(ref.state, (value) => value.kind === "live" || value.kind === "failed");
 	assert.equal(state.kind, "live", `not bound: ${JSON.stringify(state)}`);
 	return ref;
 }
 
-/** A live `ref` narrowed to `variant`; rejects `invalid/member` (releasing it) for another variant. */
-function narrowed<C extends Contract, V extends VariantOf<C>>(ref: Held<C>, variant: V): HeldIn<C, V & string> {
-	if (ref.variant !== variant) {
+/** A live `ref` with `members` granted; rejects `forbidden` (releasing it) without one of them. */
+function granting<C extends Contract, M extends keyof Ref<C>>(ref: Ref<C>, members: readonly M[]): With<Ref<C>, M> {
+	try {
+		// A remote reference has `granted`; the type of a generic contract's reference cannot say so.
+		return expectGranted(ref as Ref<C> & { readonly granted: ReadonlySet<string> }, ...members);
+	} catch (error) {
 		ref.release();
-		throw Object.assign(new Error(`expected variant ${String(variant)}, got ${String(ref.variant)}`), {
-			code: "invalid",
-			reason: "member",
-		});
+		throw error;
 	}
-	return ref as unknown as HeldIn<C, V & string>;
 }
 
 /**
@@ -255,12 +268,19 @@ export type StubSelf = Self & {
 };
 
 /**
- * A stub factory: `(params, principal, self)` returning its members, flat (`variant` among them for remote types), as
- * v1 factories did. Methods may return nothing; cells come from `self.state`.
+ * A stub factory: `(params, principal, self)` returning its members, flat, as v1 factories did. Methods may return
+ * nothing; cells come from `self.state`.
  */
 export type StubFactory = (params: never, principal: P2Principal, self: StubSelf) => Record<string, unknown>;
-/** A stub is a contract plus its members, or a factory of them. */
-export type Stub = readonly [Contract, Record<string, unknown> | StubFactory];
+
+/** What a stub of a contract with ticks grants: the tick names, or the tick names for a principal. */
+export type StubGrants = readonly string[] | ((principal: P2Principal) => readonly string[]);
+
+/**
+ * A stub is a contract plus its members, or a factory of them; for a contract with ticks, also the ticks its admission
+ * grants (the stub implements the members they give, and its plain members).
+ */
+export type Stub = readonly [Contract, Record<string, unknown> | StubFactory, StubGrants?];
 
 const CELL = Symbol("p2.test-cell");
 
@@ -292,11 +312,17 @@ function stubSelf(self: Self): StubSelf {
 	}) as StubSelf;
 }
 
-/** A stub's members as Chord takes them: cells as their members, methods answering `null` for nothing. */
-function members(flat: Record<string, unknown>): Record<string, unknown> {
+/**
+ * A stub's members as Chord takes them: cells as their members (granted ones as builders), methods answering `null`
+ * for nothing.
+ */
+function members(flat: Record<string, unknown>, granted: ReadonlySet<string> = new Set()): Record<string, unknown> {
 	return Object.fromEntries(
 		Object.entries(flat).map(([name, value]) => {
-			if (value && typeof value === "object" && CELL in value) return [name, (value as { [CELL]: unknown })[CELL]];
+			if (value && typeof value === "object" && CELL in value) {
+				const member = (value as { [CELL]: unknown })[CELL];
+				return [name, granted.has(name) ? () => member : member];
+			}
 			if (typeof value === "function")
 				return [
 					name,
@@ -308,17 +334,28 @@ function members(flat: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Serves `stub` on `host`: a local type's factory gets `(params, self)`, a remote one's `(params, principal, self)`. */
-function serveStub(host: FacetHost, [type, value]: Stub): void {
+function serveStub(host: FacetHost, [type, value, grants]: Stub): void {
 	const factory: StubFactory = typeof value === "function" ? value : () => value;
 	const remote = (type as { readonly kind?: string }).kind === "remote";
 	// The stub's contract is any contract: its factory is checked by the test's behaviour, not by its types.
-	const serve = host.serve as unknown as (type: Contract, factory: (...args: never[]) => unknown) => void;
-	if (remote)
-		serve(type, (params: never, principal: P2Principal, self: Self) => {
-			const { variant, ...rest } = factory(params, principal, stubSelf(self));
-			return { variant, members: members(rest) };
-		});
-	else serve(type, (params: never, self: Self) => members(factory(params, HOST, stubSelf(self))));
+	const serve = host.serve as unknown as (
+		type: Contract,
+		factory: (...args: never[]) => unknown,
+		options?: { admit: (params: never, principal: P2Principal) => unknown },
+	) => void;
+	const granted = (principal: P2Principal) => (typeof grants === "function" ? grants(principal) : (grants ?? []));
+	if (!remote) serve(type, (params: never, self: Self) => members(factory(params, HOST, stubSelf(self))));
+	else if (grants === undefined)
+		serve(type, (params: never, principal: P2Principal, self: Self) =>
+			members(factory(params, principal, stubSelf(self))),
+		);
+	else
+		serve(
+			type,
+			(params: never, principal: P2Principal, admitted: { readonly granted: ReadonlySet<string> }, self: Self) =>
+				members(factory(params, principal, stubSelf(self)), admitted.granted),
+			{ admit: (_params, principal) => constant(allow({ granted: [...granted(principal)] })) },
+		);
 }
 
 /** A facet that serves single-native registry `registry` and contributes `value` (a stub for a plugin's native). */
@@ -347,6 +384,13 @@ const NO_WORKERS: SessionWorkerControl = {
 	observe: () => ({ value: {}, detach: () => {} }),
 };
 
+/** The image processor of test workers: one that is asked to prepare an image fails the test. */
+export const NO_IMAGES: ImageProcessor = {
+	prepare: async () => {
+		throw new Error("no image processor in this test worker");
+	},
+};
+
 /**
  * A worker host's natives for a bare test host (`kind: "worker"`): the session's Harness (`harnessOf`) and the worker
  * process (`workerOf`). Unset parts are inert: no location moves, liveness counts nothing, roots run on `TEST`.
@@ -373,6 +417,7 @@ export function workerFacet(parts: {
 			copyFilesTo: async () => {
 				throw new Error("no files in this test worker");
 			},
+			images: NO_IMAGES,
 			...parts.worker,
 		});
 	});
@@ -423,6 +468,7 @@ export async function testHost(options: {
 				resourceOptions: {},
 				workers: NO_WORKERS,
 				root: (fn, context) => host.root(fn, context),
+				plugins: { root: "", reload: async () => ({ refused: "no plugins here", plugins: [], logs: [] }) },
 				...options.server,
 			});
 		}
@@ -480,26 +526,57 @@ export async function testHost(options: {
 	};
 }
 
+/**
+ * The waits under way in the running case (`settled`, `until`, `poll`): what each waits for and where it was made, and
+ * what ends it. No wait has a deadline of its own: a deadline races the machine's speed (ERNDL-1412); the case's timeout
+ * is the hang guard, and a case that timed out prints the waits it stopped in.
+ */
+const waits = new Map<() => string, AbortController>();
+
+// Under the test runner (`node --test` runs each file with NODE_TEST_CONTEXT set).
+if (process.env.NODE_TEST_CONTEXT !== undefined) {
+	afterEach((context) => {
+		// A hook after each case: its context is the case's, its signal aborted when the case timed out.
+		const test = context as TestContext;
+		const stopped = [...waits];
+		waits.clear();
+		if (!test.signal.aborted || stopped.length === 0) return;
+		for (const [, end] of stopped) end.abort(new Error("the case ended"));
+		console.error(`${test.name}: stopped waiting for:\n${stopped.map(([what]) => `  ${what()}`).join("\n")}`);
+	});
+}
+
+/** Marks a wait under way, `what` saying what it waits for (with the line of its caller); the signal ends it. */
+function waiting(what: () => string): { readonly signal: AbortSignal; readonly done: () => void } {
+	// Frames: this function, the wait helper, its caller.
+	const at = new Error().stack?.split("\n")[3]?.trim() ?? "";
+	const describe = () => `${what()} (${at})`;
+	const end = new AbortController();
+	waits.set(describe, end);
+	return { signal: end.signal, done: () => void waits.delete(describe) };
+}
+
 /** What `settled` and `until` follow: a state member, a derive, a registry value, a reference's state. */
 export type Followed<T> = Watchable<T> | NativeWatchable<T>;
 
 /** Resolves with a defined value after a quiet publication window, not after future/background work finishes.
  * Await the producing call/reference first; use `until` for an expected revision or asynchronous transition.
  */
-export function settled<T>(source: Followed<T>, quietMs = 25, timeoutMs = 20_000): Promise<Exclude<T, undefined>> {
+export function settled<T>(source: Followed<T>, quietMs = 25): Promise<Exclude<T, undefined>> {
+	const wait = waiting(() => "settled: a quiet window");
 	return new Promise((resolve, reject) => {
 		let stop: (() => void) | undefined;
 		let quiet: ReturnType<typeof setTimeout> | undefined;
-		const timeout = setTimeout(() => {
+		wait.signal.addEventListener("abort", () => {
 			clearTimeout(quiet);
 			stop?.();
-			reject(new Error(`state did not settle after ${timeoutMs} ms`));
-		}, timeoutMs);
+			reject(wait.signal.reason);
+		});
 		stop = follow(source, (value) => {
 			clearTimeout(quiet);
 			if (value === undefined) return;
 			quiet = setTimeout(() => {
-				clearTimeout(timeout);
+				wait.done();
 				stop?.();
 				resolve(value as Exclude<T, undefined>);
 			}, quietMs);
@@ -533,39 +610,84 @@ export async function failureOf(ref: HeldRef): Promise<ChordError> {
 }
 
 /** Resolves with the first value of `source` that satisfies `predicate` (following it meanwhile). */
-export function until<T>(source: Followed<T>, predicate: (value: T) => boolean, timeoutMs = 20_000): Promise<T> {
+export function until<T>(source: Followed<T>, predicate: (value: T) => boolean): Promise<T> {
+	let last: T | undefined;
+	const wait = waiting(() => `until; last value: ${JSON.stringify(last)?.slice(0, 500)}`);
 	return new Promise((resolve, reject) => {
-		let last: T | undefined;
 		let done = false;
-		const timer = setTimeout(() => {
-			stop();
-			reject(new Error(`timed out after ${timeoutMs} ms; last value: ${JSON.stringify(last)?.slice(0, 500)}`));
-		}, timeoutMs);
 		// `follow` may call at once, before `stop` exists.
 		const stop = follow(source, (value) => {
 			last = value;
 			if (done || !predicate(value)) return;
 			done = true;
-			clearTimeout(timer);
+			wait.done();
 			queueMicrotask(() => stop());
 			resolve(value);
+		});
+		wait.signal.addEventListener("abort", () => {
+			stop();
+			reject(wait.signal.reason);
 		});
 	});
 }
 
-export async function poll(
-	check: () => boolean | Promise<boolean>,
-	timeoutMs = 20_000,
-	what = "condition",
-): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-		await new Promise((resolve) => setTimeout(resolve, 25));
+/**
+ * Resolves after `ms` when `predicate` held for no value of `source` meanwhile, else rejects with that value: a check that
+ * something does not happen, for a window (a loaded machine can only make it pass more easily, never fail it).
+ */
+export function never<T>(source: Followed<T>, predicate: (value: T) => boolean, ms: number): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const window = setTimeout(() => {
+			stop();
+			resolve();
+		}, ms);
+		// `follow` may call at once, before `stop` exists.
+		const stop = follow(source, (value) => {
+			if (!predicate(value)) return;
+			clearTimeout(window);
+			queueMicrotask(() => stop());
+			reject(new Error(`happened: ${JSON.stringify(value)?.slice(0, 500)}`));
+		});
+	});
+}
+
+/** Resolves once `check` holds, tried every 25 ms; `what` names it if the case times out meanwhile. */
+export async function poll(check: () => boolean | Promise<boolean>, what = "condition"): Promise<void> {
+	const wait = waiting(() => `poll: ${what}`);
+	try {
+		while (!(await check())) {
+			wait.signal.throwIfAborted();
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+	} finally {
+		wait.done();
 	}
 }
 
-export type HttpResult = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
+/** A file index's (or cache's) answer for `args` once its search walked the whole directory. */
+export async function searched<Result extends { complete: boolean }, Context>(
+	index: { complete(args: { query: string; limit?: number }, context: Context): Promise<Result> },
+	args: { query: string; limit?: number },
+	context: Context,
+): Promise<Result> {
+	let result = await index.complete(args, context);
+	await poll(
+		async () => {
+			result = await index.complete(args, context);
+			return result.complete;
+		},
+		`the search for ${JSON.stringify(args.query)} completes`,
+	);
+	return result;
+}
+
+export type HttpResult = {
+	status: number;
+	headers: Record<string, string | string[] | undefined>;
+	body: string;
+	/** The body as sent, for binary responses. */
+	bytes: Buffer;
+};
 export type HttpOptions = { method?: string; headers?: Record<string, string>; body?: string | Buffer };
 
 /** An HTTP request to the fixture's server (any Host, cookie and body). */
@@ -576,13 +698,15 @@ export function http(port: number, path: string, options: HttpOptions = {}): Pro
 			(response) => {
 				const chunks: Buffer[] = [];
 				response.on("data", (chunk: Buffer) => chunks.push(chunk));
-				response.on("end", () =>
+				response.on("end", () => {
+					const bytes = Buffer.concat(chunks);
 					resolve({
 						status: response.statusCode ?? 0,
 						headers: response.headers,
-						body: Buffer.concat(chunks).toString("utf8"),
-					}),
-				);
+						body: bytes.toString("utf8"),
+						bytes,
+					});
+				});
 			},
 		);
 		req.on("error", reject);
@@ -590,9 +714,23 @@ export function http(port: number, path: string, options: HttpOptions = {}): Pro
 	});
 }
 
-/** The server's current web bundle manifest, as `headers` (a cookie or tunnel Host) may read it. */
-export async function webBundle(port: number, headers: Record<string, string> = {}): Promise<WebManifest> {
-	const response = await http(port, WEB_MANIFEST_PATH, { headers });
+/** What the app page loads now (the web surface's): its base hash, base script, combined plugins file, stylesheets. */
+export type WebAssets = {
+	readonly base: string;
+	readonly script: string;
+	readonly plugins: string;
+	readonly styles: readonly string[];
+};
+
+/** What the app page at `/` loads now, as `headers` (a cookie or tunnel Host) may read it. */
+export async function webAssets(port: number, headers: Record<string, string> = {}): Promise<WebAssets> {
+	const response = await http(port, "/", { headers });
 	assert.equal(response.status, 200, response.body);
-	return JSON.parse(response.body) as WebManifest;
+	const base = /data-web-version="([0-9a-f]+)"/.exec(response.body)?.[1];
+	const scripts = [...response.body.matchAll(/<script (?:defer|type="module") src="([^"]+)"/g)].map(([, src]) => src!);
+	const styles = [...response.body.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map(([, href]) => href!);
+	const plugins = scripts.find((src) => src.includes("/plugins."));
+	const script = scripts.find((src) => src.includes("/base."));
+	assert(base && plugins && script, response.body);
+	return { base, script, plugins, styles };
 }

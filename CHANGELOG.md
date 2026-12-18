@@ -6,6 +6,179 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
+## [0.13.0] — 2026-12-19
+
+### Upstream sync
+
+- **Synced the upstream base from pi v1.5.2 to v1.10.0** (coding-agent 1.10.0,
+  durable 1.10.0, ai 1.10.0), including durable's 1.6.0 / 1.6.1 breaking
+  changes: tool calls may now park (`{ kind: "sleep" | "wait" }`), `RunEndTask`
+  is renamed `HookTask`, codemode namespaces come from extensions, and the
+  `pi.tool` / `pi.generation` task versions advanced. The fork adapted the tool
+  bridge and event adapter: parked tool slots remain in flight until `done`
+  instead of emitting a premature `tool_execution_end`, and mirrored extension
+  tools refuse parks with an explicit error result.
+- **`scripts/generate-coding-agent-install-lock.mjs` now validates internal
+  package versions against the workspace package list only**, not the
+  `@earendil-works/pi-` scope prefix. Upstream durable gained the registry
+  dependency `@earendil-works/pi-images@0.1.1`, which the old scope-based check
+  misclassified as an internal package and rejected on version. Upstream test
+  fixtures were refreshed for the model catalog drift.
+
+### Install and distribution
+
+- **New npm package `@aiwayds/pi-durable-tui`** (`npm i -g
+  @aiwayds/pi-durable-tui`, command `pi-durable-tui`), built from the
+  self-contained bundle and published alongside the four-platform GitHub
+  Release archives. The release workflow's `npm-publish` job only runs when the
+  repository has an `NPM_TOKEN` secret; without it the version is published
+  manually with a locally logged-in account. The package manifest comes from
+  `scripts/durable-tui-package.json.template`.
+- **Default startup loads all global settings packages minus the disabled
+  list.** `--no-extensions` / `-ne` skips every settings package without
+  reading the manifest (upstream semantics); `--with-extensions` ignores the
+  manifest and loads everything. `/extensions` is now a disabled checklist
+  persisted as schema 2 at `~/.pi/agent/durable-tui-extensions.json`, covering
+  local directories and `npm:` packages. A legacy v1 allow-list is backed up
+  to `.v1.bak`, replaced with an empty disabled list, and announced once on
+  stderr.
+- **Print mode** (`-p` / `--print`, `--mode text|json`) runs through upstream
+  `runPrintMode` on the durable runtime.
+
+### Extension compatibility
+
+- Extension `tool_result` events are dispatched from the durable `afterTool`
+  hook, with result writes (`content`, `details`, `isError`, `usage`,
+  `structuredContent`) applied back to the durable result.
+- `tool_call` handlers can block and mutate arguments in place; durable
+  re-validates rewritten arguments after the hook. `terminate` remains
+  unsupported and is ignored.
+- `before_agent_start` fires on `prompt` / `steer` / `followUp`, and all its
+  returned messages are appended individually as custom messages before the
+  input. A returned `systemPrompt` override is not applied and is reported to
+  the user.
+- Image input is accepted on prompts, `sendUserMessage`, and `sendMessage`.
+- Prompt templates and `/skill:name` expansion run on the prompt path.
+- `pi.sendUserMessage` and `pi.sendMessage` are wired to the durable runtime
+  seam, including hidden context-only messages (`display: false` is model-visible
+  but hidden in the UI; `display: true` is rendered).
+- `pi.appendEntry` persists as `tui.custom-entry` records and replays on resume;
+  custom messages persist as `tui.custom-message` records.
+- `session_compact`, `agent_before_settle` (boundary entries and `continue`),
+  and request-time `context` / `context_with_system` events are now dispatched.
+- MCP and other non-`direct` exposure tools are mirrored into the tool bridge
+  as `direct` (degraded mapping); `hidden` tools are skipped.
+
+### Added
+
+- **Durable sessions now have a stable session identity.** The session id is
+  the durable session directory id, and the session file points at
+  `<session-dir>/carrier.jsonl` without ever writing JSONL (the transcript
+  stays in SQLite). Plugins that tell subagents apart by checking for a session
+  file — pi-topic-memory's automatic injection — now work under durable-tui
+  (`cf641bf5a`).
+- **`--version` / `-v`** prints `pi-durable-tui <version>` and exits without
+  touching sessions, extensions, or the network (`efaa6c5cf`).
+- **The update check compares against the fork's own npm package.** The
+  interactive startup notice checks the latest `@aiwayds/pi-durable-tui` on
+  npm, throttled to once per 24 hours via
+  `~/.pi/agent/durable-tui-update-check.json`; the upstream check is disabled
+  with `PI_SKIP_VERSION_CHECK=1`. The check stays silent while the package is
+  unpublished or the network fails (`efaa6c5cf`).
+
+### Fixed
+
+- **Parked tool slots no longer end early.** A tool slot in `sleeping` /
+  `waiting` stays in flight until `done`, so consumers do not see a
+  `tool_execution_end` while the call is still parked.
+- **Thinking now has a single display owner.** The activity panel yields the
+  thinking phase to `pi-think-panel` when it is loaded (`/activity think
+  auto|activity|off`, default `auto`), and still yields to the native expanded
+  thinking block with `hideThinkingBlock: false`.
+- **Print mode no longer fails silently with empty output.** A missing model or
+  credentials now fails with an actionable error on stderr and a non-zero exit
+  code instead of a silent no-op run.
+- **Your own prompt now renders in the live transcript.** Live `pi.user` entries
+  emit a paired `message_start` / `message_end`, so user input appears as soon
+  as it is submitted and steering / follow-up queue entries dequeue as they are
+  placed.
+- **`/compact` no longer crashes** when assigning to a frozen durable record.
+  Emitted messages, streaming partials, and custom-message payloads are
+  deep-copied before they reach the TUI.
+- **Auto-compaction summaries are no longer shown as duplicated user
+  messages.** The event adapter maps only transcript message entries
+  (`pi.user`, `pi.assistant`, `pi.tool-result`, and user `pi.reset` handoffs);
+  `pi.compaction` and `pi.system` surface only through `appendedEntries`.
+- **Queued message mirrors clear correctly**, including while a busy
+  `pi.sendMessage` queues a custom message. Custom-message entries stay out of
+  the steering / follow-up text mirrors, and placed entries are removed by
+  submission identity.
+- **Aborted runs skip `agent_before_settle`** and settle directly, matching
+  upstream behavior.
+- **`tool_result` handlers receive a mutable copy of the model arguments.**
+  The `input` handed to the extension event is deep-copied before dispatch, so
+  an extension can rewrite it in place without touching the deep-frozen
+  durable record (`914d6469f`).
+- **Prompts typed right after launch are no longer treated as history.** The
+  event adapter's baseline now comes from the transcript snapshot taken when
+  the session is created (`2d20a0905`), so a prompt committed before the first
+  watch frame renders in the UI, lands in the session branch as a user message,
+  and is included by `/compact` instead of reporting "Nothing to compact".
+- **A run that ends before the first watch frame is replayed.** Entries outside
+  the baseline are re-emitted as a complete finished turn (`4c684d02f`), so the
+  reply is not dropped and `prompt()` returns once the run settles instead of
+  waiting out the timeout.
+- **`/tree` is now refused with a notice** and stays in the current session,
+  pointing at `/sessions` or `/new` for branching (`60993fbc7`).
+- **Fast tool calls no longer show truncated arguments in the live audit row.**
+  Streamed tool blocks are closed with the full arguments from the committed
+  entry (`d810c12c3`).
+- **Default startup no longer loads `npm:` packages twice.** Duplicate resource
+  registration filled the startup screen with theme-conflict diagnostics. With
+  an empty disabled list the entry now keeps upstream settings discovery on
+  (plain upstream loading); with a non-empty disabled list the enabled npm
+  packages resolve to their installed
+  `~/.pi/agent/npm/node_modules/<name>` directory, falling back to the raw
+  `npm:` spec only when not installed. Re-enabling an npm package in
+  `/extensions` resolves the same way (`8a61529f4`, `efaa6c5cf`).
+- **Bridged extension tools now receive the complete execution context.** The
+  minimal context lacked `modelRegistry` (and the rest of the stable context),
+  so orchestrator's `handoff` always failed; the bridge now reuses upstream's
+  `session.extensionRunner.createToolContext(toolCallId, signal)` (`e5186ee36`).
+- **Release archives and the npm package now ship the native prebuilds.**
+  Without the precompiled `.node` files, features such as image paste failed
+  silently; `bundle/native/` now carries the 6-platform prebuilds from
+  upstream `pi-tui`'s `native/` tree (`b0e2f6bc9`).
+- **The update panel no longer suggests `Run pi update`** (which would
+  reinstall upstream pi) (`efaa6c5cf`).
+
+### Known differences and not in this release
+
+Known differences:
+
+- `tool_result.input` is the model's raw arguments and does not reflect
+  extension rewrites or validation.
+- Non-`direct` tools mirrored as `direct` make prompts larger; `hidden` tools
+  are skipped.
+- Disabling an extension package does not hide the themes it provides.
+- `sendMessage` with `triggerTurn: false` during a run lands at the next
+  context boundary, not immediately.
+- `agent_before_settle` continuations are capped at 5 consecutive runs
+  (upstream has no cap); exceeding the cap reports a boundary error and settles
+  the run.
+- The busy-continuation fallback writes a model-visible `Continue.` into the
+  context as a hidden entry.
+- An idle `prompt()` waits for its run to finish before returning, as upstream
+  does; a `prompt` / `steer` / `followUp` submitted during a run returns once
+  admitted, and later delivery failures are reported asynchronously through
+  `runner.emitError`.
+- `context_with_system` system messages carry empty `content`; the text lives in
+  the `sections` field (and the shape differs from upstream).
+
+Not in this release: `/fork` and `/tree` (durable has no in-session branch
+tree; use `/sessions` and `/new`), `/import`, `/resume` over plain JSONL
+sessions, RPC mode, and `before_agent_start` `systemPrompt` overrides.
+
 ## [0.12.1] — 2026-11-11
 
 ### Fixed

@@ -1,6 +1,7 @@
 // Trusted launcher transport. Downloaded code sees opaque chord frames, not the socket, URL or sign-in cookie.
 import { createHash } from "node:crypto";
 import type { ProgramStatus, Terminal } from "@earendil-works/pi-tui";
+import { clientLinkPath } from "../runtime/stale-page.ts";
 import type { TuiLocalPreferences } from "../tui/preferences.ts";
 import type { TuiCredentials } from "./tui-config.ts";
 import { MAX_TERMINAL_FRAME } from "./tui-filter.ts";
@@ -81,6 +82,11 @@ export async function startTuiClient(options: {
 	transport?: TuiTransport;
 	reconnectMs?: number;
 	pollMs?: number;
+	/**
+	 * The process RSS past which the memory watchdog ends a worker (512 MiB by default, for a launcher's own process):
+	 * a client in a process shared with other work (a test beside its servers) sets it from that process's RSS.
+	 */
+	rssLimit?: number;
 	onExit?: () => void;
 	onFailure?: (message: string) => void;
 	/** The server stopped admitting these credentials while running (section 4.1 revocation); the client closes. */
@@ -330,7 +336,7 @@ export async function startTuiClient(options: {
 	const connect = (attempt = 0): void => {
 		if (closed) return;
 		let opened = false;
-		const current: TuiSocket = transport.socket("/chord", {
+		const current: TuiSocket = transport.socket(clientLinkPath("tui"), {
 			open: () => {
 				if (closed || socket !== current) {
 					current.terminate();
@@ -391,6 +397,7 @@ export async function startTuiClient(options: {
 				throw new Error("TUI bundle version hash mismatch");
 			let candidate!: TuiSandbox;
 			candidate = new TuiSandbox(source, {
+				...(options.rssLimit === undefined ? {} : { rssLimit: options.rssLimit }),
 				input: {
 					columns: Math.min(500, Math.max(10, options.terminal.columns)),
 					rows: Math.min(200, Math.max(5, options.terminal.rows)),

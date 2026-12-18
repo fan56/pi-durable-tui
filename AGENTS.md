@@ -15,8 +15,11 @@
 ## Code Quality
 
 - Read files in full before wide-ranging changes, before editing files you have not fully inspected, and when asked to investigate or audit. Do not rely on search snippets for broad changes.
+- Before recommending a fix design, check how sibling implementations (other adapters, providers, commands) handle the same concern, and follow that pattern. If you deviate, say why.
 - No `any` unless absolutely necessary.
+- Never tell the members of a typed union apart with `in` (`"report" in entry`): make it a tagged union (a `kind` field) and switch on the tag. `in` is only for values of unknown type at a trust boundary (wire input, files, Node errors), for feature detection, and for stored or frozen wire formats that a version bump would have to change (say so in a comment).
 - No runtime checks of values whose types TypeScript already guarantees (no `typeof`/`instanceof`/`Array.isArray`/shape guards on typed parameters, typed callback results or typed declarations). Validate only at decided trust boundaries (wire input, schema-checked arguments and params).
+- Never compare values by serializing them (`JSON.stringify`, canonical JSON, a joined text key): it allocates on every comparison, also when nothing changed. Compare by identity where the value is shared, else field by field (a set of names: same size and each name in the other). Where a text key is unavoidable (a `Map` key), build it once and keep it.
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only.
@@ -25,7 +28,7 @@
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
 - Always ask before removing functionality or code that appears intentional.
 - Do not preserve backward compatibility unless the user asks for it.
-- Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS` so they stay configurable.
+- Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `TUI_KEYBINDINGS` (`packages/tui`) or `APP_KEYBINDINGS` (`packages/coding-agent`) so they stay configurable.
 - Never modify `packages/ai/src/models.generated.ts` directly; update the catalog definitions in `packages/ai/catalog/` instead (see its README), then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes. The generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it, and don't look for it in git history.
 
 ## Chord v2 Code Style
@@ -42,10 +45,15 @@ Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and whe
 - Deferred work: anything left to a later slice goes into the section "Carry-over" of `packages/chord/docs/slices.md` under that slice, in the same change; a slice's spec and build include every entry of its section.
 - Before reporting: re-read every changed file top to bottom as a stranger would; each file must be understandable without jumping around. Then `npm run check` and the layer's tests.
 
+## Reviews
+
+- When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
+
 ## Commands
 
 - After code changes (not docs): `npm run check` (full output, no tail). Fix all errors, warnings, and infos before committing. Does not run tests.
 - `apps/p2` is outside the root check and the root tests. After p2 changes also run `cd apps/p2 && npm run check`; p2's suite is `cd apps/p2 && npm test` (TUI tests need Node 26, browser tests need `CHROMIUM_BIN`).
+- A source checkout has no pi-env daemon binary: build it with `npm --prefix packages/env run build:daemon` (Cargo) before running p2 or its file completion tests, and again after changes to `packages/env/daemon`. Without it local sessions have no `@` file completion.
 - Run `npm run build` whenever something needs built output (`dist/`): tests or benchmarks that import built packages, Durable's workerd suite. The full suites of Chord and Durable need it: Chord's tests that start Node processes or bundle with esbuild load workspace packages from `dist/` (the rest run from source by its vitest config), and Durable imports pi-ai's `utils/*`, which have no source export. Never use it to type check or lint: that is `npm run check`, the preferred check.
 - Never run `npm test` unless requested by the user.
 - Never run the full vitest suite directly: it includes e2e tests that activate when endpoint/auth env vars are present. For all non-e2e tests, run `./test.sh` from the repo root. It runs `packages/*` only. Otherwise run specific tests from the package root:
@@ -116,6 +124,10 @@ When closing issues via commit:
 
 Before writing or reviewing plugin code in `apps/p2` (server and worker facets, contracts, stores), read [apps/p2/docs/plugin-practices.md](apps/p2/docs/plugin-practices.md) in full and follow it.
 
+## Working on p4
+
+Work on p4 (`apps/p4`: its base, its plugins, its docs) starts by reading [apps/p4/docs/README.md](apps/p4/docs/README.md), then the reading path it gives for your role, in order, in full. Follow them.
+
 ## Building p2's web UI
 
 For building or changing p2's web UI (`apps/p2`), load and follow [.pi/skills/p2-ui.md](.pi/skills/p2-ui.md).
@@ -156,5 +168,5 @@ If the user's instructions conflict with any rule in this document, ask for expl
 - 文档写中文；代码注释与 commit message 写英文（上游格式 `{feat,fix,docs}(...)` 不变）。
 - `docs/research/*` 是 throwaway 调研产物，不维护时效。
 - 对上游文件的实质改动必须先在 wayfinder 开票登记（R4 约束：优先只加新文件，不改上游；`packages/durable/src/harness/**` 只经 ToolExecutionApi/HookApi 扩展）。
-- 会话数据走 `~/.pi/agent/experimental/durable-p1-sessions/`（原型隔离目录）；`~/.pi/agent` 其余内容是与正式版 pi 共享的配置，只读对待。
-- 不发 npm。origin（`fan56/pi-durable-tui`）是唯一分发渠道：`main` 随时推送到远端；正式发布走 `v*` tag（tag 必须与 `VERSION` 一致，否则 release workflow 直接失败），由 `durable-tui-release.yml` 构建 4 平台自包含 archive 并挂到 GitHub Release，用户从 Releases 页（或 clone 后 `npm ci --ignore-scripts` + `./scripts/build-durable-tui-release.sh`）安装。上游继承的 Build Binaries、Nix、Publish Model Catalog、Preview Packages 与 p2 cloud bundle workflow 已在 GitHub 设置层禁用（前两者校验上游 1.x 版本号、对 fork 的 0.x tag 必败，见 wayfinder ticket 010；Publish Model Catalog 发布目标是上游 R2、fork 无其凭据必败，见 wayfinder ticket 011；Preview Packages 往上游预览注册表 pkg.earendil.com PUT、fork owner 必 403，见 wayfinder ticket 012；p2 cloud bundle 上传目标是上游私有 R2、fork 无其凭据必败，见 wayfinder ticket 013）。
+- 会话数据走 `~/.pi/agent/experimental/durable-tui-sessions/`（原型隔离目录）；`~/.pi/agent` 其余内容是与正式版 pi 共享的配置，只读对待。
+- 分发渠道两条并存：npm 包 `@aiwayds/pi-durable-tui` 与 GitHub Release 归档。origin（`fan56/pi-durable-tui`）的 `main` 随时推送到远端；正式发布走 `v*` tag（tag 必须与 `VERSION` 一致，否则 release workflow 直接失败），由 `durable-tui-release.yml` 构建 4 平台自包含 archive 并挂到 GitHub Release。npm 这一版由本机已登录账号手动 `npm publish`；仓库配置 `NPM_TOKEN` 后，同一 workflow 的 `npm-publish` job 才会自动发布（下载 build job 的 `release-assets` artifact 中的 `.tgz` 直接发布，不重新构建）。本地构建用 `npm ci --ignore-scripts` + `./scripts/build-durable-tui-release.sh`（默认跑完整门禁：`npm run build` → durable-tui tsc → bundle，并断言 bundle 入口与四个 sibling 扩展存在；`--skip-build` 仅复用已有 workspace 产物）；CI 测试经 `packages/coding-agent` 包内 `npm test -- test/durable-tui-*.test.ts` 运行以加载包 vitest 配置。npm 包清单来自 `scripts/durable-tui-package.json.template`；禁止发布到 `@earendil-works` 命名空间。用户可从 npm 安装（`npm i -g @aiwayds/pi-durable-tui`），或从 Releases 页下载归档（或 clone 后按上述脚本构建）安装。上游继承的 Build Binaries、Nix、Publish Model Catalog、Preview Packages、p2 cloud bundle 与 p2-mac nightly workflow 已在 GitHub 设置层禁用（前两者校验上游 1.x 版本号、对 fork 的 0.x tag 必败，见 wayfinder ticket 010；Publish Model Catalog 发布目标是上游 R2、fork 无其凭据必败，见 wayfinder ticket 011；Preview Packages 往上游预览注册表 pkg.earendil.com PUT、fork owner 必 403，见 wayfinder ticket 012；p2 cloud bundle 上传目标是上游私有 R2、fork 无其凭据必败，见 wayfinder ticket 013；p2-mac nightly 每日定时依赖上游私有 `p2-mac-release` 环境与签名/公证/Sparkle 凭据，fork 必败并产生夜间红跑，见 wayfinder ticket 015）。

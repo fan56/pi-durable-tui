@@ -17,21 +17,29 @@
 //      session_info_changed events
 //   6. tool-loadout visibility backed by the durable registry
 
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ImageContent, Message, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	Conversation,
 	ConversationView,
 	EntryRecord,
+	InputEntry,
 	JsonObject,
 	LiveState,
 	ModelRef,
 	Submission,
+	SubmissionDraft,
+	ToolExecutionResult,
 	ToolRegistration,
+	UserInput,
 } from "@earendil-works/pi-durable";
-import { Harness } from "@earendil-works/pi-durable";
+import { ConversationBusy, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type {
 	AgentSession,
@@ -42,11 +50,28 @@ import type {
 } from "../../core/agent-session.ts";
 import type { AgentSessionServices } from "../../core/agent-session-services.ts";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../core/agent-session-services.ts";
+import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../../core/auth-guidance.ts";
 import type { CompactionResult } from "../../core/compaction/compaction.ts";
 import { prepareCompaction } from "../../core/compaction/compaction.ts";
-import type { ToolDefinition, ToolInfo } from "../../core/extensions/types.ts";
-import { SessionManager } from "../../core/session-manager.ts";
+import type { ExtensionRunner } from "../../core/extensions/runner.ts";
+import type {
+	AgentActivityOutcome,
+	BoundaryContextPreview,
+	ExtensionError,
+	InputSource,
+	SessionBoundaryDraft,
+	ToolCallEvent,
+	ToolCallEventResult,
+	ToolDefinition,
+	ToolInfo,
+	ToolResultEvent,
+	ToolResultEventResult,
+} from "../../core/extensions/types.ts";
+import { type CustomMessage, convertToLlm } from "../../core/messages.ts";
+import { type CompactionEntry, type FileEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
+import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
 import { sleep } from "../../utils/sleep.ts";
+import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
 import {
 	configureHarnessHttp,
@@ -56,11 +81,43 @@ import {
 	findInitialAgentModel,
 } from "./harness-setup.ts";
 import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-session.ts";
+import {
+	type BeforeAgentStartMessage,
+	expandPromptTemplate,
+	expandSkillCommand,
+	type PromptTrigger,
+	runBeforeAgentStart,
+} from "./prompt-parity.ts";
 import { selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
 import { createStableToolBridge } from "./tool-bridge.ts";
 import { rebuildTranscript } from "./transcript-rebuild.ts";
+
+/** Consecutive agent_before_settle continuations allowed before the facade stops the chain. */
+export const MAX_CONSECUTIVE_CONTINUATIONS = 5;
+
+/** Upper bound for waiting on the watch chain to apply a run's terminal view. */
+const RUN_SETTLE_TIMEOUT_MS = 5000;
+
+/** Upper bound for waiting on another prompt's idle preparation before giving up and queueing. */
+const IDLE_PREPARATION_TIMEOUT_MS = 30_000;
+
+/** Marks calls made from inside a claimed idle preparation chain (before_agent_start handlers). */
+const idlePreparationContext = new AsyncLocalStorage<boolean>();
+
+/** Non-empty text for the busy-continuation followUp fallback (an empty input would surface as an empty user message). */
+const CONTINUATION_FOLLOW_UP_TEXT = "Continue.";
+
+/** Internal data key carrying the unique echo token for a prewritten visible custom message. */
+const ECHO_TOKEN_FIELD = "echoToken";
+
+/** Pending visible echoes expire so failed or unseen durable writes never leak forever. */
+const VISIBLE_ECHO_TTL_MS = 60_000;
+const MAX_PENDING_VISIBLE_ECHOES = 64;
+
+/** Path-only session identity inside a durable session directory (the /sessions carrier convention). */
+const SESSION_CARRIER_NAME = "carrier.jsonl";
 
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
@@ -90,10 +147,12 @@ export interface DurableTuiSession {
 	close(): Promise<void>;
 }
 
-/** One queued input plus the submission handle that can withdraw it. */
-interface QueuedInput {
+/** One queued input plus the submission handle that can withdraw it and its queue mirror linkage. */
+export interface QueuedInput {
 	text: string;
 	submission: Submission | undefined;
+	behavior?: "steer" | "followUp";
+	mirrored?: boolean;
 }
 
 export async function createDurableTuiSession(options: DurableTuiSessionOptions): Promise<DurableTuiSession> {
@@ -127,7 +186,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		const envs = new ExecutionEnvs(location.cwd);
 		envsCleanup = () => envs.cleanup(context);
 		configureHarnessHttp(services.settingsManager);
-		const registry = createCodingRegistry(services.settingsManager, location.cwd);
+		const registry = createCodingRegistry(services.settingsManager, location.cwd, {
+			contextEventsRunner: () => target?.extensionRunner,
+		});
 		registry.install(Subagent);
 		const harness: Harness = await Harness.open(
 			await openNodeSqliteStorage(location.database),
@@ -172,17 +233,30 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 
 		// Transcript rebuild: on resume the in-memory SessionManager starts from
 		// the durable active entries so the TUI renders history and stats/usage
-		// read the real transcript.
+		// read the real transcript. The same creation-time snapshot is the event
+		// adapter's baseline: anything committed after it is new, even when the
+		// first watch frame lands after the caller's first prompt.
+		const snapshotEntries = (await root.context(context)).entries;
 		const durableIdToSessionId = new Map<string, string>();
-		const rebuilt = location.created
-			? undefined
-			: rebuildTranscript(String(root.id), location.cwd, (await root.context(context)).entries);
+		const rebuilt = location.created ? undefined : rebuildTranscript(String(root.id), location.cwd, snapshotEntries);
+		let baselineThroughEntryId: string | undefined;
+		for (const entry of snapshotEntries) {
+			const id = String(entry.id);
+			const numeric = Number(id);
+			if (!Number.isFinite(numeric)) continue;
+			if (baselineThroughEntryId === undefined || numeric > Number(baselineThroughEntryId)) {
+				baselineThroughEntryId = id;
+			}
+		}
+		// One identity everywhere: the durable session directory id is the
+		// stable session id (matches the session.json sidecar and the
+		// PI_DURABLE_SESSION_ID env extensions read), and the carrier path names
+		// the session file without ever writing JSONL (the manager stays
+		// in-memory; SQLite owns the transcript).
 		const sessionManager: SessionManager = location.created
-			? // One identity everywhere: the stable manager's session id IS the
-				// durable conversation id, so extensions can recognize the current
-				// session via ctx.sessionManager.getSessionId() against the sidecar.
-				SessionManager.inMemory(location.cwd, { id: String(root.id) })
-			: SessionManager.inMemory(location.cwd, {}, rebuilt!.fileEntries);
+			? SessionManager.inMemory(location.cwd, { id: location.id })
+			: SessionManager.inMemory(location.cwd, {}, withRebuiltSessionId(rebuilt!.fileEntries, location.id));
+		attachSessionFileIdentity(sessionManager, join(location.directory, SESSION_CARRIER_NAME));
 		if (rebuilt !== undefined) {
 			for (const [durableId, sessionId] of rebuilt.idMap) durableIdToSessionId.set(durableId, sessionId);
 		}
@@ -201,16 +275,404 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// The title latch must be durable, not per-facade-instance: switching
 		// back to an old session and prompting must not overwrite its title.
 		let titleRecorded = (await readMeta(location.directory))?.title !== undefined;
-		// Extension-driven pi.sendMessage would race the durable engine on the
-		// same SessionManager; refuse it loudly instead (oldfox review #3).
-		if (!internals.guardExtensionLlmCalls()) {
-			console.error("[durable-tui] could not guard pi.sendMessage (upstream runner shape changed?)");
+		const recordTitle = (text: string): void => {
+			if (titleRecorded) return;
+			titleRecorded = true;
+			void updateMeta(location.directory, { title: text.slice(0, 120) });
+		};
+
+		// Facade state shared by the overrides and the event ingest path.
+		const runState: DurableFacadeRunState = {
+			running: false,
+			compacting: false,
+			abortRequested: false,
+			runStarts: 0,
+		};
+		const pendingQueuedInputs: QueuedInput[] = [];
+		/** Visible custom messages already written to the session; their durable echo must not replay. */
+		const pendingVisibleEchoes: PendingVisibleEcho[] = [];
+		const prunePendingVisibleEchoes = (now: number): void => {
+			for (let index = pendingVisibleEchoes.length - 1; index >= 0; index--) {
+				const pending = pendingVisibleEchoes[index];
+				if (pending !== undefined && pending.expiresAt <= now) pendingVisibleEchoes.splice(index, 1);
+			}
+		};
+		/** Register a durable echo token before its write is admitted; bounding the table prevents leaks. */
+		const registerVisibleEcho = (token: string): void => {
+			const now = Date.now();
+			prunePendingVisibleEchoes(now);
+			while (pendingVisibleEchoes.length >= MAX_PENDING_VISIBLE_ECHOES) pendingVisibleEchoes.shift();
+			pendingVisibleEchoes.push({ token, expiresAt: now + VISIBLE_ECHO_TTL_MS });
+		};
+		const cancelVisibleEcho = (token: string): void => {
+			const index = pendingVisibleEchoes.findIndex((pending) => pending.token === token);
+			if (index !== -1) pendingVisibleEchoes.splice(index, 1);
+		};
+		const beginVisibleEcho = (): string => {
+			const token = randomUUID();
+			registerVisibleEcho(token);
+			return token;
+		};
+		const takePendingVisibleEcho = (token: string): boolean => {
+			prunePendingVisibleEchoes(Date.now());
+			const index = pendingVisibleEchoes.findIndex((pending) => pending.token === token);
+			if (index === -1) return false;
+			pendingVisibleEchoes.splice(index, 1);
+			return true;
+		};
+		const recordVisibleCustomMessage = (message: VisibleCustomMessage): void => {
+			sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			const eventMessage: CustomMessage = {
+				role: "custom",
+				customType: message.customType,
+				content: message.content,
+				display: message.display,
+				...(message.details === undefined ? {} : { details: message.details }),
+				timestamp: message.timestamp,
+			};
+			internals.emitSessionEvent({ type: "message_start", message: eventMessage });
+			internals.emitSessionEvent({ type: "message_end", message: eventMessage });
+		};
+		let seam!: DurableFacadeSeam;
+		let systemPromptIgnoredNotified = false;
+		const notifySystemPromptIgnored = (): void => {
+			if (systemPromptIgnoredNotified) return;
+			systemPromptIgnoredNotified = true;
+			const message = "before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效";
+			const runner = session.extensionRunner;
+			if (typeof runner.hasUI === "function" && runner.hasUI()) {
+				runner.getUIContext().notify(message, "warning");
+			} else {
+				console.error(`[durable-tui] ${message}`);
+			}
+		};
+		const expandInputText = (text: string, expand: boolean): string => {
+			if (!expand) return text;
+			const skills =
+				typeof services.resourceLoader.getSkills === "function" ? services.resourceLoader.getSkills().skills : [];
+			let expanded = expandSkillCommand(skills, text, (extensionPath, error) => {
+				session.extensionRunner.emitError({ extensionPath, event: "skill_expansion", error });
+			});
+			expanded = expandPromptTemplate(session.promptTemplates ?? [], expanded);
+			return expanded;
+		};
+		const runBeforeStart = async (
+			trigger: PromptTrigger,
+			prompt: string,
+			images: ImageContent[] | undefined,
+		): Promise<{ messages: BeforeAgentStartMessage[] } | undefined> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.emitBeforeAgentStart !== "function") return undefined;
+			const systemPromptOptions =
+				typeof runner.createCommandContext === "function"
+					? session.extensionRunner.createCommandContext().getSystemPromptOptions()
+					: { cwd: location.cwd };
+			const outcome = await runBeforeAgentStart(session.extensionRunner, {
+				trigger,
+				prompt,
+				...(images === undefined ? {} : { images }),
+				systemPromptOptions,
+			});
+			if (outcome.systemPromptIgnored) notifySystemPromptIgnored();
+			return { messages: outcome.messages };
+		};
+		// Write before_agent_start messages ahead of the user input; a busy
+		// conversation queues the write, and inbox boundaries place writes
+		// before user items.
+		const writeBeforeStartMessages = async (messages: readonly BeforeAgentStartMessage[]): Promise<number> => {
+			let written = 0;
+			for (const message of messages) {
+				const display = message.display === true;
+				const timestamp = Date.now();
+				const echoToken = display ? beginVisibleEcho() : undefined;
+				const data: JsonObject = {
+					customType: message.customType,
+					display,
+					...(message.details === undefined ? {} : { details: toJsonValue(message.details) }),
+					...(echoToken === undefined ? {} : { [ECHO_TOKEN_FIELD]: echoToken }),
+				};
+				try {
+					await root.submit(
+						{
+							type: "write",
+							entry: {
+								kind: "tui.custom-message",
+								data,
+								model: [{ role: "user", content: message.content ?? [], timestamp }],
+							},
+						},
+						context,
+					);
+				} catch (error) {
+					if (echoToken !== undefined) cancelVisibleEcho(echoToken);
+					if (written > 0) {
+						session.extensionRunner.emitError({
+							extensionPath: "<durable-tui>",
+							event: "before_agent_start",
+							error: `before_agent_start failed after writing ${written} message(s); the injected context remains orphaned: ${errorMessageOf(error)}`,
+						});
+					}
+					throw error;
+				}
+				written++;
+				if (display) {
+					recordVisibleCustomMessage({
+						customType: message.customType,
+						content: message.content ?? [],
+						display: true,
+						...(message.details === undefined ? {} : { details: message.details }),
+						timestamp,
+					});
+				}
+			}
+			return written;
+		};
+		const runInputHandlers = async (
+			text: string,
+			images: ImageContent[] | undefined,
+			source: InputSource,
+			streamingBehavior?: "steer" | "followUp",
+		): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.hasHandlers !== "function" || typeof runner.emitInput !== "function") {
+				return internals.runInputHandlers(text, source, streamingBehavior);
+			}
+			if (!runner.hasHandlers("input")) return { text, images };
+			const result = await runner.emitInput(text, images, source, streamingBehavior);
+			if (result.action === "handled") return undefined;
+			if (result.action === "transform") return { text: result.text, images: result.images ?? images };
+			return { text, images };
+		};
+		/** Mirror AgentSession's model/auth preflight so prompt() throws before a doomed durable run starts. */
+		const assertModelAndAuth = async (): Promise<void> => {
+			const model = session.model;
+			if (model === undefined) throw new Error(formatNoModelSelectedMessage());
+			const runtime = services.modelRuntime as {
+				hasConfiguredAuth?: (providerId: string) => boolean;
+				checkAuth?: (providerId: string) => Promise<unknown>;
+				isUsingOAuth?: (providerId: string) => boolean;
+			};
+			const hasConfiguredAuth =
+				runtime.hasConfiguredAuth?.(model.provider) === true ||
+				(runtime.checkAuth !== undefined && (await runtime.checkAuth(model.provider)) !== undefined);
+			if (hasConfiguredAuth) return;
+			if (runtime.isUsingOAuth?.(model.provider) === true) {
+				throw new Error(
+					`Authentication failed for "${model.provider}". ` +
+						`Credentials may have expired or network is unavailable. ` +
+						`Run '/login ${model.provider}' to re-authenticate.`,
+				);
+			}
+			throw new Error(formatNoApiKeyFoundMessage(model.provider));
+		};
+		// One idle prompt at a time prepares before_agent_start; a concurrent
+		// prompt waits for that preparation (bounded), then queues behind the
+		// started run. Nested calls from the same preparation chain (extension
+		// handlers) skip the gate and queue directly instead of deadlocking.
+		let idlePreparation: Promise<void> | undefined;
+		/** Count of claimed preparations that submitted their input (settled or not). */
+		let preparationSubmissions = 0;
+		type IdlePreparationClaim = {
+			claimed: boolean;
+			waited: boolean;
+			nested: boolean;
+			queued: boolean;
+			release: () => void;
+		};
+		const waitForIdlePreparation = async (pending: Promise<void>): Promise<boolean> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				return await Promise.race([
+					pending.then(() => false),
+					new Promise<boolean>((resolve) => {
+						timer = setTimeout(() => resolve(true), IDLE_PREPARATION_TIMEOUT_MS);
+					}),
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+		};
+		const acquireIdlePreparation = async (): Promise<IdlePreparationClaim> => {
+			let waited = false;
+			const submissionsBefore = preparationSubmissions;
+			while (idlePreparation !== undefined) {
+				if (idlePreparationContext.getStore() === true) {
+					return { claimed: false, waited, nested: true, queued: false, release: () => undefined };
+				}
+				waited = true;
+				const timedOut = await waitForIdlePreparation(idlePreparation);
+				if (timedOut) {
+					session.extensionRunner.emitError({
+						extensionPath: "<durable-tui>",
+						event: "before_agent_start",
+						error: `timed out waiting for idle preparation after ${IDLE_PREPARATION_TIMEOUT_MS}ms`,
+					});
+					return { claimed: false, waited, nested: true, queued: false, release: () => undefined };
+				}
+			}
+			const queuedBehindSubmit = waited && preparationSubmissions > submissionsBefore;
+			if (runState.running || queuedBehindSubmit) {
+				return {
+					claimed: false,
+					waited,
+					nested: false,
+					queued: queuedBehindSubmit,
+					release: () => undefined,
+				};
+			}
+			let resolve!: () => void;
+			const own = new Promise<void>((done) => {
+				resolve = done;
+			});
+			idlePreparation = own;
+			let released = false;
+			const release = (): void => {
+				if (released) return;
+				released = true;
+				if (idlePreparation === own) idlePreparation = undefined;
+				resolve();
+			};
+			return { claimed: true, waited, nested: false, queued: false, release };
+		};
+		const submitInputChecked = async (promise: Promise<void>, writtenInjection: number): Promise<void> => {
+			try {
+				await promise;
+			} catch (error) {
+				if (writtenInjection > 0) {
+					session.extensionRunner.emitError({
+						extensionPath: "<durable-tui>",
+						event: "before_agent_start",
+						error: `input submission failed after before_agent_start wrote ${writtenInjection} message(s); the injected context remains orphaned: ${errorMessageOf(error)}`,
+					});
+				}
+				throw error;
+			}
+		};
+		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
+			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
+			// Extension commands ("/name args") execute immediately, exactly
+			// like the base prompt path (e.g. /mcp from the MCP manager).
+			if (text.startsWith("/") && expandPromptTemplates) {
+				const handled = await internals.tryExecuteExtensionCommand(text);
+				if (handled) return;
+			}
+			if (runState.compacting) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
+			// Host-synthesized input events (ticket 009 resolution 5): run
+			// extension input handlers exactly like the base prompt path.
+			const handled = await runInputHandlers(
+				text,
+				promptOptions?.images,
+				promptOptions?.source ?? "interactive",
+				runState.running ? promptOptions?.streamingBehavior : undefined,
+			);
+			if (handled === undefined) return;
+			const expandedText = expandInputText(handled.text, expandPromptTemplates);
+			const images = handled.images ?? promptOptions?.images;
+			const queueNested = async (): Promise<void> => {
+				await seam.queueNestedInput({
+					text: expandedText,
+					...(images === undefined ? {} : { images }),
+					whenBusy: promptOptions?.streamingBehavior ?? "steer",
+				});
+			};
+			if (idlePreparationContext.getStore() === true) {
+				await queueNested();
+				return;
+			}
+			const prep = await acquireIdlePreparation();
+			if (prep.nested) {
+				await queueNested();
+				return;
+			}
+			let writtenInjection = 0;
+			let submitPromise: Promise<void> = Promise.resolve();
+			const prepareAndSubmit = async (): Promise<void> => {
+				try {
+					if (prep.claimed) {
+						// A prompt sent while a run streams is queued without requiring a model and auth.
+						await assertModelAndAuth();
+						const outcome = await runBeforeStart("prompt", expandedText, images);
+						if (outcome !== undefined && outcome.messages.length > 0) {
+							writtenInjection = await writeBeforeStartMessages(outcome.messages);
+						}
+					}
+				} catch (error) {
+					prep.release();
+					throw error;
+				}
+				// A concurrent submission may start a run while before_agent_start is
+				// awaited: queue this input instead of throwing, without emitting
+				// before_agent_start again.
+				const raced = prep.claimed && runState.running;
+				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
+				try {
+					submitPromise = seam.submitInput({
+						text: expandedText,
+						...(images === undefined ? {} : { images }),
+						whenBusy: queuedByRace
+							? (promptOptions?.streamingBehavior ?? "steer")
+							: promptOptions?.streamingBehavior,
+					});
+					if (prep.claimed) preparationSubmissions++;
+				} finally {
+					prep.release();
+				}
+			};
+			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+			await submitInputChecked(submitPromise, writtenInjection);
+		};
+		// The run's terminal conversation view is applied by the watch chain,
+		// which can trail the submission settlement. Wait for it with a bound.
+		const waitForRunSettled = async (runStartsBefore: number, settledRun: boolean): Promise<void> => {
+			if (!settledRun && runState.runStarts === runStartsBefore) return;
+			const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
+			while (runState.running && Date.now() < deadline) {
+				await new Promise<void>((resolve) => setTimeout(resolve, 10));
+			}
+		};
+		seam = createRuntimeSeam({
+			root,
+			context,
+			extensionRunner: session.extensionRunner,
+			prompt: promptOverride,
+			runState,
+			// Read the session's mirror arrays on every access: clearQueue()
+			// replaces them instead of mutating them in place.
+			get steeringMessages(): string[] {
+				return internals.steeringMessages;
+			},
+			get followUpMessages(): string[] {
+				return internals.followUpMessages;
+			},
+			emitQueueUpdate: () => internals.emitQueueUpdate(),
+			recordTitle,
+			pendingQueuedInputs,
+			recordVisibleCustomMessage,
+			beginVisibleEcho,
+			cancelVisibleEcho,
+			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
+			waitForRunSettled,
+		});
+		if (!internals.bindRuntimeSeam(seam)) {
+			console.error("[durable-tui] could not bind the runtime seam (upstream runner shape changed?)");
 		}
 
 		// v0.2 tool bridge: mirror every ACTIVE bridged stable tool (the
 		// built-in MCP extension's tools are the target case) into the durable
 		// registry, and forward durable tool calls as stable tool_call events.
-		const toolBridge = createStableToolBridge({ session, registry, cwd: location.cwd });
+		const toolBridge = createStableToolBridge({
+			session,
+			registry,
+			cwd: location.cwd,
+			hooks: {
+				emitToolCall: seam.emitToolCall.bind(seam),
+				emitToolResult: seam.emitToolResult.bind(seam),
+			},
+		});
 		internals.onToolRegistryRefresh(() => toolBridge.sync());
 		/** Re-sync the mirror; the active-set key gates redundant reinstalls. */
 		let lastSyncedActiveKey = "";
@@ -221,16 +683,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			toolBridge.sync();
 		};
 
-		// Facade state shared by the overrides and the event ingest path.
-		let running = false;
-		let compacting = false;
-		let abortRequested = false;
-		let runStarts = 0;
 		// Manual compaction: the compact() override materializes the result
 		// itself; the ingest path must not double-append.
 		let manualCompaction = false;
 		let manualCompactionEntry: EntryRecord | undefined;
-		const pendingQueuedInputs: QueuedInput[] = [];
 		// Tool-loadout cache for the sync tool surface (ticket 009 gap 6).
 		const toolRegistrations = new Map<string, ToolRegistration>();
 		let activeToolNames: string[] = [];
@@ -254,12 +710,22 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		reconcileToolBridge();
 		void refreshToolCacheFromRegistry();
 
-		const adapter = new DurableEventAdapter();
+		const adapter = new DurableEventAdapter(
+			snapshotEntries.map((entry) => String(entry.id)),
+			baselineThroughEntryId,
+		);
 		let chain: Promise<void> = Promise.resolve();
 		const watch = await root.watch(context);
+		// Headless events bypass the in-process agent that normally updates agent.state before emitting.
+		const refreshSessionContext = (): void => {
+			if (typeof session.refreshContext === "function") session.refreshContext();
+		};
 
 		/** Materialize a durable compaction entry into the session transcript. */
-		const materializeCompaction = (entry: EntryRecord, tokensBefore: number): CompactionResult => {
+		const materializeCompaction = (
+			entry: EntryRecord,
+			tokensBefore: number,
+		): { result: CompactionResult; sessionEntryId: string } => {
 			const message = entry.model?.[0];
 			const wrapped = message !== undefined && message.role === "user" ? contentText(message) : "";
 			const summaryStart = wrapped.indexOf("<summary>");
@@ -269,9 +735,12 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					? wrapped.slice(summaryStart + "<summary>".length, summaryEnd).trim()
 					: wrapped.trim();
 			const firstKept = entry.head === undefined ? null : (durableIdToSessionId.get(String(entry.head)) ?? null);
-			const entryId = sessionManager.appendCompaction(summary, firstKept, tokensBefore);
-			durableIdToSessionId.set(String(entry.id), entryId);
-			return { summary, firstKeptEntryId: firstKept ?? "", tokensBefore };
+			const sessionEntryId = sessionManager.appendCompaction(summary, firstKept, tokensBefore);
+			durableIdToSessionId.set(String(entry.id), sessionEntryId);
+			return {
+				result: { summary, firstKeptEntryId: firstKept ?? "", tokensBefore },
+				sessionEntryId,
+			};
 		};
 
 		// Session-layer progress the AgentEvent translation does not carry:
@@ -318,6 +787,285 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 		};
 
+		const pendingQueuedTexts = (): string[] => [...internals.steeringMessages, ...internals.followUpMessages];
+		/** Remove one mirrored text entry from the session's live queue display. */
+		const removeMirrorEntry = (behavior: "steer" | "followUp", text: string): void => {
+			const mirror = behavior === "followUp" ? internals.followUpMessages : internals.steeringMessages;
+			const index = mirror.indexOf(text);
+			if (index === -1) return;
+			mirror.splice(index, 1);
+			internals.emitQueueUpdate();
+		};
+
+		const reportBoundaryError = (message: string): void => {
+			session.extensionRunner.emitError({
+				extensionPath: "<boundary>",
+				event: "agent_before_settle",
+				error: message,
+			});
+		};
+
+		/** Append boundary drafts; visible custom messages are materialized once in memory. */
+		const appendBoundaryEntries = async (drafts: readonly SessionBoundaryDraft[]): Promise<void> => {
+			for (const draft of drafts) {
+				if (draft.type === "custom") {
+					const entryId = sessionManager.appendCustomEntry(draft.customType, draft.data);
+					const entry = sessionManager.getEntry(entryId);
+					if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
+					await seam.persistCustomEntry({ customType: draft.customType, data: draft.data });
+				} else if (draft.type === "custom_message") {
+					const timestamp = Date.now();
+					let echoToken: string | undefined;
+					if (draft.display) {
+						echoToken = beginVisibleEcho();
+					} else {
+						const entryId = sessionManager.appendCustomMessageEntry(
+							draft.customType,
+							draft.content,
+							draft.display,
+							draft.details,
+						);
+						const entry = sessionManager.getEntry(entryId);
+						if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
+					}
+					try {
+						await root.submit(
+							{
+								type: "write",
+								entry: {
+									kind: "tui.custom-message",
+									data: {
+										customType: draft.customType,
+										display: draft.display,
+										...(draft.details === undefined ? {} : { details: toJsonValue(draft.details) }),
+										...(echoToken === undefined ? {} : { [ECHO_TOKEN_FIELD]: echoToken }),
+									},
+									model: [{ role: "user", content: draft.content, timestamp }],
+								},
+							},
+							context,
+						);
+					} catch (error) {
+						if (echoToken !== undefined) cancelVisibleEcho(echoToken);
+						throw error;
+					}
+					if (draft.display) {
+						// Prewrite the visible message only after the durable write
+						// succeeds; the TUI renders it from the message_start pair.
+						recordVisibleCustomMessage({
+							customType: draft.customType,
+							content: draft.content,
+							display: true,
+							...(draft.details === undefined ? {} : { details: draft.details }),
+							timestamp,
+						});
+					}
+				} else {
+					throw new Error(`durable-tui: unsupported agent_before_settle draft type "${draft.type}"`);
+				}
+			}
+		};
+
+		const buildBoundaryContext = (drafts: readonly SessionBoundaryDraft[]): BoundaryContextPreview => {
+			const now = Date.now();
+			const contextEntries: BoundaryContextPreview["contextEntries"] = [];
+			let baseMessages: AgentMessage[] = [];
+			if (typeof sessionManager.buildSessionProjection === "function") {
+				const projection = sessionManager.buildSessionProjection();
+				contextEntries.push(...projection.entries);
+				baseMessages = projection.messages;
+			} else if (typeof sessionManager.getBranch === "function") {
+				baseMessages = branchToContextMessages(sessionManager.getBranch());
+			}
+			const draftMessages: AgentMessage[] = [];
+			drafts.forEach((draft, index) => {
+				const timestamp = new Date(now).toISOString();
+				if (draft.type === "custom_message") {
+					const sourceEntry: SessionEntry = {
+						type: "custom_message",
+						id: `boundary-draft-${index}`,
+						parentId: null,
+						timestamp,
+						customType: draft.customType,
+						content: draft.content,
+						display: draft.display,
+						...(draft.details === undefined ? {} : { details: draft.details }),
+					};
+					const message: CustomMessage = {
+						role: "custom",
+						customType: draft.customType,
+						content: draft.content,
+						display: draft.display,
+						...(draft.details === undefined ? {} : { details: draft.details }),
+						timestamp: now,
+					};
+					contextEntries.push({ sourceEntry, messages: [message] });
+					draftMessages.push(message);
+				} else if (draft.type === "custom") {
+					const sourceEntry: SessionEntry = {
+						type: "custom",
+						id: `boundary-draft-${index}`,
+						parentId: null,
+						timestamp,
+						customType: draft.customType,
+						...(draft.data === undefined ? {} : { data: draft.data }),
+					};
+					contextEntries.push({ sourceEntry, messages: [] });
+				}
+			});
+			const contextMessages: AgentMessage[] = [...baseMessages, ...draftMessages];
+			const pendingTexts = pendingQueuedTexts();
+			const pendingMessages: AgentMessage[] = pendingTexts.map((text) => ({
+				role: "user",
+				content: [{ type: "text", text }],
+				timestamp: now,
+			}));
+			const llmMessages: Message[] = convertToLlm(contextMessages);
+			const finalRole = llmMessages[llmMessages.length - 1]?.role;
+			const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
+			return {
+				contextEntries,
+				contextMessages,
+				llmMessages,
+				pendingMessages,
+				canContinue: (hasNonSystemContext && finalRole !== "assistant") || pendingTexts.length > 0,
+			};
+		};
+
+		const runBeforeSettleBoundary = async (
+			outcome: AgentActivityOutcome,
+			continuationLimitReached: boolean,
+		): Promise<boolean> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.hasHandlers !== "function" || !runner.hasHandlers("agent_before_settle")) {
+				return false;
+			}
+			if (typeof runner.emitBoundary !== "function") {
+				return false;
+			}
+			const result = await runner.emitBoundary({ type: "agent_before_settle", outcome }, (entries) =>
+				buildBoundaryContext(entries),
+			);
+			const entries = result.entries ?? [];
+			const requestedContinue = result.continue === true;
+			const pendingInputs = pendingQueuedTexts().length > 0;
+			const shouldContinue = requestedContinue || pendingInputs;
+			// Reject at the limit before drafts are persisted or shown: nobody
+			// would answer them once the continuation chain stops.
+			if (shouldContinue && continuationLimitReached) {
+				reportBoundaryError(`agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`);
+				return false;
+			}
+			await appendBoundaryEntries(entries);
+			if (shouldContinue && !buildBoundaryContext([]).canContinue) {
+				if (requestedContinue) {
+					reportBoundaryError("agent_before_settle requested continuation without runnable model context");
+				}
+				return false;
+			}
+			return shouldContinue;
+		};
+
+		const queueContinuationFollowUp = async (): Promise<Submission> => {
+			return root.submit(
+				{
+					type: "input",
+					content: CONTINUATION_FOLLOW_UP_TEXT,
+					whenBusy: "followUp",
+					entry: {
+						kind: "tui.custom-message",
+						data: { customType: "durable-tui:continue", display: false },
+					},
+				},
+				context,
+			);
+		};
+
+		const continueRunAfterBoundary = async (): Promise<Submission | undefined> => {
+			try {
+				return await root.submit({ type: "continue" }, context);
+			} catch (error) {
+				if (!isConversationBusyError(error)) {
+					reportBoundaryError(`agent_before_settle continuation failed: ${errorMessageOf(error)}`);
+					return undefined;
+				}
+			}
+			// A run still holds the conversation: queue a follow-up to continue after it.
+			try {
+				return await queueContinuationFollowUp();
+			} catch (error) {
+				reportBoundaryError(`agent_before_settle continuation followUp failed: ${errorMessageOf(error)}`);
+				return undefined;
+			}
+		};
+
+		const outcomeFromAgentEnd = (messages: readonly unknown[] | undefined): AgentActivityOutcome => {
+			if (runState.abortRequested) return "aborted";
+			let stopReason: string | undefined;
+			for (let index = (messages?.length ?? 0) - 1; index >= 0; index--) {
+				const message = messages?.[index] as { role?: string; stopReason?: string } | undefined;
+				if (message?.role === "assistant") {
+					stopReason = message.stopReason;
+					break;
+				}
+			}
+			if (stopReason === "aborted") return "aborted";
+			if (stopReason === "error") return "error";
+			return "completed";
+		};
+
+		let consecutiveContinuations = 0;
+		let continuationPending = false;
+		let pendingContinuationSubmission: Submission | undefined;
+		/** Whether the latest view still carries a live durable run. */
+		let viewHasLiveRun = false;
+
+		const settleRun = async (): Promise<void> => {
+			runState.running = false;
+			consecutiveContinuations = 0;
+			continuationPending = false;
+			const aborted = runState.abortRequested;
+			await internals.emitExtensionEvent({ type: "agent_settled", aborted });
+			internals.emitSessionEvent({ type: "agent_settled", aborted });
+			runState.abortRequested = false;
+		};
+
+		// Continuation state follows the submission's settle: a busy fallback
+		// followUp may be consumed without a new agent_start, and a continue
+		// that ends `nothing_to_answer` may never surface a terminal view.
+		const trackContinuationSubmission = (submission: Submission): void => {
+			pendingContinuationSubmission = submission;
+			void Promise.resolve()
+				.then(() => submission.wait(context))
+				.then(
+					async (settled) => {
+						const record = settled as { status?: unknown; reason?: unknown };
+						const wasCurrent = pendingContinuationSubmission === submission;
+						if (wasCurrent) {
+							pendingContinuationSubmission = undefined;
+							if (record.status === "done" || record.status === "unanswered") continuationPending = false;
+						}
+						if (!wasCurrent || record.status !== "unanswered") return;
+						if (runState.running && !viewHasLiveRun) {
+							const reason = typeof record.reason === "string" ? record.reason : "unknown";
+							if (reason !== "aborted") {
+								reportBoundaryError(`agent_before_settle continuation ended unanswered: ${reason}`);
+							}
+							await settleRun();
+						}
+					},
+					(error) => {
+						if (pendingContinuationSubmission === submission) {
+							pendingContinuationSubmission = undefined;
+							reportBoundaryError(
+								`agent_before_settle continuation settlement failed: ${errorMessageOf(error)}`,
+							);
+						}
+					},
+				)
+				.catch((error) => console.error("[durable-tui] continuation settlement handling failed:", error));
+		};
+
 		watch.start(async (call) => {
 			if (call.kind !== "value") return;
 			const view = call.value;
@@ -326,10 +1074,77 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			const run = chain.then(async () => {
 				if (closed) return;
 				const step = adapter.translate(view);
+				let events = step.events;
 				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
-				if (step.events.some((event) => event.type === "agent_start")) {
-					running = true;
-					runStarts++;
+				viewHasLiveRun = live?.run !== undefined;
+				// A visible custom message already materialized in memory must not
+				// replay through the adapter when its durable entry arrives. Each
+				// prewritten message carries a unique echo token in its durable data,
+				// so only that exact entry is suppressed.
+				const displayCustomEntries: EntryRecord[] = [];
+				const suppressedDurableEntries = new Set<string>();
+				const suppressedPairIndexes = new Set<number>();
+				for (const entry of step.appendedEntries) {
+					if (entry.kind !== "tui.custom-message") continue;
+					if (customMessageDisplay(entry) !== true) continue;
+					displayCustomEntries.push(entry);
+				}
+				displayCustomEntries.forEach((entry, index) => {
+					const token = customMessageEchoToken(entry);
+					if (token === undefined || !takePendingVisibleEcho(token)) return;
+					suppressedDurableEntries.add(String(entry.id));
+					suppressedPairIndexes.add(index);
+				});
+				if (suppressedPairIndexes.size > 0) {
+					const customStartIndexes: number[] = [];
+					for (let index = 0; index < events.length; index++) {
+						const event = events[index];
+						if (event?.type !== "message_start") continue;
+						const message = event.message as { role?: unknown };
+						if (message.role === "custom") customStartIndexes.push(index);
+					}
+					// The adapter emits one custom message_start/message_end pair per
+					// display:true durable entry, in appended order, while announced.
+					if (customStartIndexes.length === displayCustomEntries.length) {
+						const removed = new Set<number>();
+						for (const pairIndex of suppressedPairIndexes) {
+							const startIndex = customStartIndexes[pairIndex];
+							if (startIndex === undefined) continue;
+							const message = (events[startIndex] as { message?: unknown }).message;
+							removed.add(startIndex);
+							for (let index = startIndex + 1; index < events.length; index++) {
+								const candidate = events[index];
+								if (
+									candidate?.type === "message_end" &&
+									(candidate as { message?: unknown }).message === message
+								) {
+									removed.add(index);
+									break;
+								}
+							}
+						}
+						if (removed.size > 0) events = events.filter((_, index) => !removed.has(index));
+					}
+				}
+				// A placed queued input joins the live run's inputs; drop its pending
+				// record so clearQueue only withdraws inputs still in the inbox.
+				const placedIds = new Set((live?.run?.inputs ?? []).map((id) => String(id)));
+				if (placedIds.size > 0) {
+					for (let index = pendingQueuedInputs.length - 1; index >= 0; index--) {
+						const queued = pendingQueuedInputs[index];
+						if (queued?.submission !== undefined && placedIds.has(String(queued.submission.id))) {
+							pendingQueuedInputs.splice(index, 1);
+							if (queued.mirrored === true && queued.behavior !== undefined) {
+								removeMirrorEntry(queued.behavior, queued.text);
+							}
+						}
+					}
+				}
+				if (events.some((event) => event.type === "agent_start")) {
+					runState.running = true;
+					runState.runStarts++;
+					if (continuationPending) continuationPending = false;
+					else consecutiveContinuations = 0;
 					// Cheap reconciliation: a silently-drifted stable tool set
 					// (e.g. setActiveTools without a registry refresh) would
 					// otherwise freeze the mirror (oldfox review #4).
@@ -343,7 +1158,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						} else {
 							// Auto/background compaction during a run: mirror the
 							// summary into the transcript and deliver the result.
-							const result = materializeCompaction(entry, 0);
+							const { result } = materializeCompaction(entry, 0);
 							const reason =
 								(entry.data as { reason?: "manual" | "threshold" | "overflow" } | undefined)?.reason ??
 								"threshold";
@@ -357,36 +1172,83 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						}
 					}
 				}
-				for (const event of step.events) {
+				// The adapter emits deep copies of durable records, so match each
+				// message_end to the next appended entry by content and order
+				// instead of object identity.
+				let durableEntryCursor = 0;
+				const takeDurableEntry = (message: unknown): EntryRecord | undefined => {
+					for (let index = durableEntryCursor; index < step.appendedEntries.length; index++) {
+						const candidate = step.appendedEntries[index];
+						if (candidate === undefined || suppressedDurableEntries.has(String(candidate.id))) continue;
+						if (durableEntryMatchesMessage(candidate, message)) {
+							durableEntryCursor = index + 1;
+							return candidate;
+						}
+					}
+					return undefined;
+				};
+				for (const event of events) {
 					await internals.ingestAgentEvent(event);
 					if (event.type === "message_end") {
 						// Keep durable entry ids resolvable to session entry ids
 						// (compaction heads reference them).
-						const durable = step.appendedEntries.find((candidate) => candidate.model?.[0] === event.message);
+						const durable = takeDurableEntry(event.message);
 						if (durable !== undefined) {
 							const sessionId = internals.sessionEntryIdOf(event.message);
 							if (sessionId !== undefined) {
 								durableIdToSessionId.set(String(durable.id), sessionId);
 							}
 						}
+						refreshSessionContext();
 					}
 				}
-				if (step.events.some((event) => event.type === "agent_end")) {
-					running = false;
-					await internals.emitExtensionEvent({ type: "agent_settled", aborted: abortRequested });
-					internals.emitSessionEvent({ type: "agent_settled", aborted: abortRequested });
-					abortRequested = false;
+				let agentEndMessages: readonly unknown[] | undefined;
+				let hasAgentEnd = false;
+				for (const event of events) {
+					if (event.type === "agent_end") {
+						hasAgentEnd = true;
+						agentEndMessages = event.messages;
+						break;
+					}
+				}
+				if (hasAgentEnd) {
+					let shouldContinue = false;
+					// Abort-triggered ends skip the settle boundary, like the base session.
+					if (!runState.abortRequested) {
+						try {
+							shouldContinue = await runBeforeSettleBoundary(
+								outcomeFromAgentEnd(agentEndMessages),
+								consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS,
+							);
+						} catch (error) {
+							console.error("[durable-tui] agent_before_settle failed:", error);
+						}
+						if (shouldContinue && !runState.abortRequested) {
+							const submission = await continueRunAfterBoundary();
+							if (submission === undefined) {
+								shouldContinue = false;
+							} else {
+								consecutiveContinuations++;
+								continuationPending = true;
+								trackContinuationSubmission(submission);
+							}
+						} else {
+							shouldContinue = false;
+						}
+					}
+					if (shouldContinue) {
+						runState.running = true;
+					} else {
+						// agent_end with no live run in the view must not leave a
+						// stale running flag behind.
+						if (!viewHasLiveRun) runState.running = false;
+						await settleRun();
+					}
 				}
 				syncSessionProgress(view, live);
 			});
 			chain = run.catch((error) => console.error("[durable-tui] event ingestion failed:", error));
 		});
-
-		const recordTitle = (text: string): void => {
-			if (titleRecorded) return;
-			titleRecorded = true;
-			void updateMeta(location.directory, { title: text.slice(0, 120) });
-		};
 
 		/** Queueing a registered extension command is an error, as in base. */
 		const rejectQueuedExtensionCommand = async (text: string): Promise<void> => {
@@ -398,86 +1260,131 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 		};
 
-		const queueInput = async (text: string, behavior: "steer" | "followUp"): Promise<void> => {
-			// The parent's queue display: durable delivers the input as a user
-			// entry, whose message_start de-queues it again in the pipeline.
-			(behavior === "followUp" ? internals.followUpMessages : internals.steeringMessages).push(text);
-			internals.emitQueueUpdate();
-			const submission = await root.submit({ type: "input", content: text, whenBusy: behavior }, context);
-			pendingQueuedInputs.push({ text, submission });
-			recordTitle(text);
-			await submission.wait(context);
-		};
-		const submitIdle = async (text: string): Promise<void> => {
-			running = true;
-			abortRequested = false;
-			const before = runStarts;
-			recordTitle(text);
-			const submission = await root.submit({ type: "input", content: text, whenBusy: "steer" }, context);
-			await submission.wait(context);
-			// If no run ever started (input dropped before a run began), clear
-			// the busy flag here; otherwise the agent_end translation clears it.
-			if (runStarts === before) {
-				await sleep(200);
-				if (runStarts === before) running = false;
-			}
-		};
-
 		const overrides: Record<string, unknown> = {
-			prompt: async (text: string, promptOptions?: PromptOptions): Promise<void> => {
-				if (promptOptions?.images !== undefined && promptOptions.images.length > 0) {
-					throw new Error("durable-tui: images are not supported yet (upstream tools/read limitation)");
-				}
-				// Extension commands ("/name args") execute immediately, exactly
-				// like the base prompt path (e.g. /mcp from the MCP manager).
-				// `expandPromptTemplates: false` disables the dispatch, as in base.
-				if (text.startsWith("/") && promptOptions?.expandPromptTemplates !== false) {
-					const handled = await internals.tryExecuteExtensionCommand(text);
-					if (handled) return;
-				}
-				if (compacting) {
-					throw new Error(
-						"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-					);
-				}
-				// Host-synthesized input events (ticket 009 resolution 5): run
-				// extension input handlers exactly like the base prompt path.
-				const handled = await internals.runInputHandlers(
-					text,
-					promptOptions?.source ?? "interactive",
-					promptOptions?.streamingBehavior,
-				);
-				if (handled === undefined) return;
-				if (running) {
-					if (promptOptions?.streamingBehavior === undefined) {
-						throw new Error(
-							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-						);
-					}
-					await queueInput(handled.text, promptOptions.streamingBehavior);
-					return;
-				}
-				await submitIdle(handled.text);
-			},
+			prompt: promptOverride,
 			steer: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
-				const handled = await internals.runInputHandlers(text, "interactive", "steer");
+				const handled = await runInputHandlers(
+					text,
+					undefined,
+					"interactive",
+					runState.running ? "steer" : undefined,
+				);
 				if (handled === undefined) return "handled";
-				if (running) await queueInput(handled.text, "steer");
-				else await submitIdle(handled.text);
+				const expandedText = expandInputText(handled.text, true);
+				const queueNested = async (): Promise<QueuedInputDisposition> => {
+					await seam.queueNestedInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "steer",
+					});
+					return "queued";
+				};
+				if (idlePreparationContext.getStore() === true) return queueNested();
+				if (runState.running) {
+					// Busy queueing never waits on the idle preparation gate.
+					const submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "steer",
+					});
+					await submitInputChecked(submitPromise, 0);
+					return "queued";
+				}
+				const prep = await acquireIdlePreparation();
+				if (prep.nested || prep.queued) return queueNested();
+				let writtenInjection = 0;
+				let submitPromise: Promise<void> = Promise.resolve();
+				const prepareAndSubmit = async (): Promise<void> => {
+					try {
+						if (prep.claimed) {
+							const outcome = await runBeforeStart("steer", expandedText, handled.images);
+							if (outcome !== undefined && outcome.messages.length > 0) {
+								writtenInjection = await writeBeforeStartMessages(outcome.messages);
+							}
+						}
+					} catch (error) {
+						prep.release();
+						throw error;
+					}
+					try {
+						submitPromise = seam.submitInput({
+							text: expandedText,
+							...(handled.images === undefined ? {} : { images: handled.images }),
+							whenBusy: "steer",
+						});
+						if (prep.claimed) preparationSubmissions++;
+					} finally {
+						prep.release();
+					}
+				};
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			followUp: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
-				const handled = await internals.runInputHandlers(text, "interactive", "followUp");
+				const handled = await runInputHandlers(
+					text,
+					undefined,
+					"interactive",
+					runState.running ? "followUp" : undefined,
+				);
 				if (handled === undefined) return "handled";
-				if (running) await queueInput(handled.text, "followUp");
-				else await submitIdle(handled.text);
+				const expandedText = expandInputText(handled.text, true);
+				const queueNested = async (): Promise<QueuedInputDisposition> => {
+					await seam.queueNestedInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "followUp",
+					});
+					return "queued";
+				};
+				if (idlePreparationContext.getStore() === true) return queueNested();
+				if (runState.running) {
+					// Busy queueing never waits on the idle preparation gate.
+					const submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "followUp",
+					});
+					await submitInputChecked(submitPromise, 0);
+					return "queued";
+				}
+				const prep = await acquireIdlePreparation();
+				if (prep.nested || prep.queued) return queueNested();
+				let writtenInjection = 0;
+				let submitPromise: Promise<void> = Promise.resolve();
+				const prepareAndSubmit = async (): Promise<void> => {
+					try {
+						if (prep.claimed) {
+							const outcome = await runBeforeStart("followUp", expandedText, handled.images);
+							if (outcome !== undefined && outcome.messages.length > 0) {
+								writtenInjection = await writeBeforeStartMessages(outcome.messages);
+							}
+						}
+					} catch (error) {
+						prep.release();
+						throw error;
+					}
+					try {
+						submitPromise = seam.submitInput({
+							text: expandedText,
+							...(handled.images === undefined ? {} : { images: handled.images }),
+							whenBusy: "followUp",
+						});
+						if (prep.claimed) preparationSubmissions++;
+					} finally {
+						prep.release();
+					}
+				};
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
-				if (!running && !compacting) return;
-				abortRequested = true;
+				if (!runState.running && !runState.compacting) return;
+				runState.abortRequested = true;
 				await root.abort(context);
 			},
 			abortCompaction: (): void => {
@@ -486,8 +1393,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				void root.abort(context);
 			},
 			compact: async (customInstructions?: string): Promise<CompactionResult> => {
-				if (running) await (overrides.abort as () => Promise<void>)();
-				compacting = true;
+				if (runState.running) await (overrides.abort as () => Promise<void>)();
+				runState.compacting = true;
 				manualCompaction = true;
 				manualCompactionEntry = undefined;
 				// Mirror the base ordering: compaction_start fires before any
@@ -525,7 +1432,27 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						entry = page.items.find((candidate) => candidate.kind === "pi.compaction");
 					}
 					if (entry === undefined) throw new Error("durable-tui: compaction summary entry not found");
-					const result = materializeCompaction(entry, tokensBefore);
+					const { result, sessionEntryId } = materializeCompaction(entry, tokensBefore);
+					const stored = sessionManager.getEntry(sessionEntryId);
+					const compactionEntry: CompactionEntry =
+						stored?.type === "compaction"
+							? stored
+							: {
+									type: "compaction",
+									id: sessionEntryId,
+									parentId: null,
+									timestamp: new Date().toISOString(),
+									summary: result.summary,
+									firstKeptEntryId: result.firstKeptEntryId,
+									tokensBefore: result.tokensBefore,
+								};
+					await internals.emitExtensionEvent({
+						type: "session_compact",
+						compactionEntry,
+						fromExtension: false,
+						reason: "manual",
+						willRetry: false,
+					});
 					internals.emitSessionEvent({
 						type: "compaction_end",
 						reason: "manual",
@@ -536,17 +1463,27 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					return result;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
+					const aborted = message === "Compaction cancelled";
+					const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
 					internals.emitSessionEvent({
 						type: "compaction_end",
 						reason: "manual",
 						result: undefined,
-						aborted: message === "Compaction cancelled",
+						aborted,
 						willRetry: false,
 						errorMessage: message,
 					});
+					await internals.emitExtensionEvent({
+						type: "session_compact_failed",
+						reason: "manual",
+						...(errorMessage === undefined ? {} : { errorMessage }),
+						aborted,
+						willRetry: false,
+						fromExtension: false,
+					});
 					throw error;
 				} finally {
-					compacting = false;
+					runState.compacting = false;
 					manualCompaction = false;
 					manualCompactionEntry = undefined;
 				}
@@ -601,19 +1538,48 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			},
 			getActiveToolNames: (): string[] => [...activeToolNames],
 			getCallableToolNames: (): string[] => [...activeToolNames],
-			getAllTools: (): ToolInfo[] =>
-				[...toolRegistrations.values()].map((tool) => ({
-					name: tool.name,
-					description: tool.description,
-					parameters: tool.parameters,
-				})) as ToolInfo[],
+			getAllTools: (): ToolInfo[] => {
+				const stableInfos = new Map<string, ToolInfo>();
+				for (const info of session.getAllTools()) stableInfos.set(info.name, info);
+				return [...toolRegistrations.values()].map((tool) => {
+					const original = stableInfos.get(tool.name);
+					// A stable tool that is not this name's builtin path is a
+					// bridged extension tool: keep the original definition metadata.
+					const bridged =
+						original !== undefined && original.sourceInfo.path !== `${BUILTIN_PATH_PREFIX}${tool.name}`;
+					if (bridged) {
+						return {
+							name: tool.name,
+							description: tool.description,
+							parameters: tool.parameters as ToolInfo["parameters"],
+							...(original.outputSchema === undefined ? {} : { outputSchema: original.outputSchema }),
+							...(original.promptGuidelines === undefined
+								? {}
+								: { promptGuidelines: [...original.promptGuidelines] }),
+							exposure: original.exposure,
+							...(original.namespace === undefined ? {} : { namespace: original.namespace }),
+							...(original.annotations === undefined ? {} : { annotations: { ...original.annotations } }),
+							...(original.reachesTools === undefined ? {} : { reachesTools: original.reachesTools }),
+							sourceInfo: original.sourceInfo,
+						};
+					}
+					return {
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters as ToolInfo["parameters"],
+						exposure: "direct",
+						sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
+					};
+				});
+			},
 			getToolDefinition: (name: string): ToolDefinition | undefined =>
 				toolRegistrations.get(name) as unknown as ToolDefinition | undefined,
 			setActiveToolsByName: (names: readonly string[]): void => {
 				const snapshot = registry.snapshot();
 				const all = snapshot.tools().map((pair) => pair.tool);
 				const removals = all.filter((tool) => !names.includes(tool.name));
-				if (removals.length === 0) return;
+				// The stored `{ remove }` filter is replaced as a whole, so an
+				// empty removal list re-enables tools removed earlier.
 				void root
 					.configure({ tools: { remove: removals } }, context)
 					.then(() => {
@@ -625,7 +1591,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					.catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
 			},
 			waitForIdle: async (): Promise<void> => {
-				while (running || compacting) await sleep(100);
+				while (runState.running || runState.compacting) await sleep(100);
 			},
 			// /extensions append-only loading: /reload re-resolves this exact array
 			// (the loader has no public mutator and no remove channel), so
@@ -646,14 +1612,36 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		};
 		const proxy = new Proxy(session, {
 			get: (t, prop) => {
-				if (prop === "isStreaming") return running;
-				if (prop === "isIdle") return !running && !compacting && t.isIdle;
-				if (prop === "isCompacting") return compacting || t.isCompacting;
+				if (prop === "isStreaming") return runState.running;
+				if (prop === "isIdle") return !runState.running && !runState.compacting && t.isIdle;
+				if (prop === "isCompacting") return runState.compacting || t.isCompacting;
 				if (prop in overrides) return overrides[prop as string];
 				const value = Reflect.get(t, prop, t);
 				return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(t) : value;
 			},
 		}) as unknown as AgentSession;
+
+		// The runner was bound to the raw session before the facade overrides
+		// existed; route its tool surface through the proxy so extensions see it.
+		const extensionRuntime = (
+			session.extensionRunner as unknown as {
+				runtime?: {
+					getAllTools?: () => ToolInfo[];
+					getActiveTools?: () => string[];
+					setActiveTools?: (toolNames: string[]) => void;
+				};
+			}
+		).runtime;
+		if (
+			extensionRuntime !== undefined &&
+			typeof extensionRuntime.getAllTools === "function" &&
+			typeof extensionRuntime.getActiveTools === "function" &&
+			typeof extensionRuntime.setActiveTools === "function"
+		) {
+			extensionRuntime.getAllTools = () => proxy.getAllTools();
+			extensionRuntime.getActiveTools = () => proxy.getActiveToolNames();
+			extensionRuntime.setActiveTools = (toolNames) => proxy.setActiveToolsByName(toolNames);
+		}
 
 		async function closeDurable(): Promise<void> {
 			if (closed) return;
@@ -696,6 +1684,585 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			await location.release().catch(() => {});
 		}
 		throw error;
+	}
+}
+
+/** Mutable facade state shared by the runtime seam and the session overrides. */
+export interface DurableFacadeRunState {
+	running: boolean;
+	compacting: boolean;
+	abortRequested: boolean;
+	runStarts: number;
+}
+
+/** The extension-runner surface the seam dispatches; structural so tests can fake it. */
+type SeamExtensionRunner = {
+	emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined>;
+	emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined>;
+	emitError(error: ExtensionError): void;
+};
+
+export interface DurableRuntimeSeamDeps {
+	root: Pick<Conversation, "submit">;
+	context: Context;
+	extensionRunner: SeamExtensionRunner;
+	/** The facade's prompt override, so pi.sendUserMessage keeps its dispatch defaults. */
+	prompt: (text: string, promptOptions?: PromptOptions) => Promise<void>;
+	runState: DurableFacadeRunState;
+	steeringMessages: string[];
+	followUpMessages: string[];
+	emitQueueUpdate: () => void;
+	recordTitle: (text: string) => void;
+	pendingQueuedInputs: QueuedInput[];
+	/** Show a display:true custom message in the live session (in-memory append + message events). */
+	recordVisibleCustomMessage?: (message: VisibleCustomMessage) => void;
+	/** Allocate a unique durable echo token before writing a visible custom message. */
+	beginVisibleEcho?: () => string;
+	/** Discard a token whose durable write failed. */
+	cancelVisibleEcho?: (token: string) => void;
+	reportError: (message: string, error: unknown) => void;
+	/** Wait until the watch chain has applied the terminal view of a run started after `runStartsBefore`. */
+	waitForRunSettled?: (runStartsBefore: number, settledRun: boolean) => Promise<void>;
+}
+
+export type VisibleCustomMessage = {
+	customType: string;
+	content: UserInput;
+	display: boolean;
+	details?: unknown;
+	timestamp: number;
+};
+
+export type DurableFacadeSeam = DurableRuntimeSeam & {
+	/** Queue a nested input from inside before_agent_start without waiting on the idle preparation gate. */
+	queueNestedInput(input: {
+		text: string;
+		images?: readonly ImageContent[];
+		whenBusy: "steer" | "followUp";
+	}): Promise<void>;
+};
+
+/**
+ * Map the seven stable extension-facing entry points onto the durable root
+ * conversation (ticket 014 section 4). The compacting/queueing rules mirror
+ * the facade prompt override; the tool events map the durable tool hooks.
+ */
+export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSeam {
+	const { root, context, runState } = deps;
+
+	const removePendingQueued = (queued: QueuedInput): void => {
+		const index = deps.pendingQueuedInputs.indexOf(queued);
+		if (index !== -1) deps.pendingQueuedInputs.splice(index, 1);
+	};
+
+	/** Report a queued input that settled without being delivered, without an unhandled rejection. */
+	const watchQueuedSettlement = (queued: QueuedInput, submission: Submission): void => {
+		void Promise.resolve()
+			.then(() => submission.wait(context))
+			.then(
+				(settled) => {
+					const record = settled as { status?: unknown; reason?: unknown; detail?: unknown };
+					if (record.status === "done" || record.status === "unanswered") removePendingQueued(queued);
+					if (record.status !== "unanswered") return;
+					// User-requested aborts (run abort, clearQueue) are not failures.
+					if (record.reason === "aborted") return;
+					const reason = typeof record.reason === "string" ? record.reason : "unknown";
+					const detail = typeof record.detail === "string" && record.detail.length > 0 ? record.detail : undefined;
+					deps.extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "queue_input",
+						error: detail ?? `queued input was not delivered (${reason})`,
+					});
+				},
+				(error) => {
+					removePendingQueued(queued);
+					deps.extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "queue_input",
+						error: errorMessageOf(error),
+					});
+				},
+			)
+			.catch(() => undefined);
+	};
+
+	const queueInput = async (
+		content: UserInput,
+		text: string,
+		behavior: "steer" | "followUp",
+		entry: InputEntry | undefined,
+		recordTitle: boolean,
+	): Promise<void> => {
+		// The parent's queue display mirrors user input only: a custom-message
+		// entry is placed as a custom message and, like upstream sendCustomMessage,
+		// never enters the steering/followUp text mirrors.
+		const isCustomMessage = entry?.kind === "tui.custom-message";
+		const mirror = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
+		const mirrorIndex = mirror.length;
+		if (!isCustomMessage) {
+			mirror.push(text);
+			deps.emitQueueUpdate();
+		}
+		let submission: Submission;
+		try {
+			submission = await root.submit(
+				{
+					type: "input",
+					content,
+					whenBusy: behavior,
+					...(entry === undefined ? {} : { entry }),
+				},
+				context,
+			);
+		} catch (error) {
+			// Roll back the queue mirror: nothing was admitted. Re-read the
+			// current array in case clearQueue replaced it while submitting.
+			if (!isCustomMessage) {
+				const current = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
+				if (current === mirror) {
+					const index = current[mirrorIndex] === text ? mirrorIndex : current.lastIndexOf(text);
+					if (index !== -1 && current[index] === text) current.splice(index, 1);
+				}
+				deps.emitQueueUpdate();
+			}
+			throw error;
+		}
+		if (recordTitle) deps.recordTitle(text);
+		// Queued input returns at admission, like the stable steer()/followUp();
+		// durable settles it only when the run ends, and failures surface later.
+		const queued: QueuedInput = { text, submission, behavior, mirrored: !isCustomMessage };
+		deps.pendingQueuedInputs.push(queued);
+		watchQueuedSettlement(queued, submission);
+	};
+
+	const submitIdle = async (
+		content: UserInput,
+		text: string,
+		entry: InputEntry | undefined,
+		recordTitle: boolean,
+	): Promise<void> => {
+		const wasRunning = runState.running;
+		const previousAbortRequested = runState.abortRequested;
+		runState.running = true;
+		runState.abortRequested = false;
+		const before = runState.runStarts;
+		let submission: Submission;
+		try {
+			submission = await root.submit(
+				{
+					type: "input",
+					content,
+					whenBusy: "steer",
+					...(entry === undefined ? {} : { entry }),
+				},
+				context,
+			);
+		} catch (error) {
+			// Roll back the busy flag so a rejected submit does not wedge the facade.
+			if (runState.runStarts === before) {
+				runState.running = wasRunning;
+				runState.abortRequested = previousAbortRequested;
+			}
+			throw error;
+		}
+		if (recordTitle) deps.recordTitle(text);
+		let settledRun = false;
+		try {
+			const settled = await submission.wait(context);
+			if (settled.status === "unanswered" && settled.reason === "no_model") {
+				throw new Error(formatNoModelSelectedMessage());
+			}
+			settledRun = settled.status === "done" || settled.status === "unanswered";
+		} catch (error) {
+			if (runState.runStarts === before) runState.running = wasRunning;
+			throw error;
+		}
+		// The submission can settle before the watch chain applies the run's
+		// final view; prompt() must resolve with that view already ingested.
+		await deps.waitForRunSettled?.(before, settledRun);
+		// If no run ever started (input dropped before a run began), clear
+		// the busy flag here; otherwise the agent_end translation clears it.
+		if (runState.runStarts === before) {
+			await sleep(200);
+			if (runState.runStarts === before) {
+				runState.running = wasRunning;
+			} else {
+				await deps.waitForRunSettled?.(before, settledRun);
+			}
+		}
+	};
+
+	const resolveWhenBusy = (whenBusy: "steer" | "followUp" | undefined): "steer" | "followUp" => {
+		if (runState.running && whenBusy === undefined) {
+			throw new Error(
+				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+			);
+		}
+		return whenBusy ?? "steer";
+	};
+
+	const submitPreparedInput = async (
+		content: UserInput,
+		text: string,
+		whenBusy: "steer" | "followUp" | undefined,
+		entry: InputEntry | undefined,
+	): Promise<void> => {
+		if (runState.compacting) {
+			throw new Error(
+				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+			);
+		}
+		if (runState.running) {
+			await queueInput(content, text, resolveWhenBusy(whenBusy), entry, true);
+			return;
+		}
+		await submitIdle(content, text, entry, true);
+	};
+
+	const writeContextMessage = async (data: JsonObject, content: UserInput): Promise<number> => {
+		const timestamp = Date.now();
+		await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data,
+					model: [{ role: "user", content, timestamp }],
+				},
+			},
+			context,
+		);
+		return timestamp;
+	};
+
+	return {
+		async submitInput(input) {
+			await submitPreparedInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined);
+		},
+		async queueNestedInput(input) {
+			await queueInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined, true);
+		},
+		async submitWrite(entry) {
+			if (entry.kind.startsWith("pi.")) {
+				throw new Error(
+					`durable-tui: entry kind "${entry.kind}" is reserved (the "pi." prefix belongs to pi core)`,
+				);
+			}
+			const draft: SubmissionDraft = {
+				type: "write",
+				entry: { kind: entry.kind, ...(entry.data === undefined ? {} : { data: entry.data }) },
+			};
+			await root.submit(draft, context);
+		},
+		async emitToolCall(call) {
+			const input = cloneArguments(call.input);
+			const before = serializeInput(input);
+			try {
+				const result = await deps.extensionRunner.emitToolCall({
+					type: "tool_call",
+					toolName: call.toolName,
+					toolCallId: call.toolCallId,
+					...(call.parentToolCallId === undefined ? {} : { parentToolCallId: call.parentToolCallId }),
+					input,
+				} as ToolCallEvent);
+				if (result?.block) return { block: result.reason ?? "blocked by extension" };
+				if (before !== undefined && serializeInput(input) !== before) {
+					return { arguments: input as JsonObject };
+				}
+				return {};
+			} catch (error) {
+				return { block: error instanceof Error ? error.message : String(error) };
+			}
+		},
+		async emitToolResult(call, result) {
+			const event = {
+				type: "tool_result",
+				toolName: call.toolName,
+				toolCallId: call.toolCallId,
+				...(call.parentToolCallId === undefined ? {} : { parentToolCallId: call.parentToolCallId }),
+				input: call.input,
+				content: result.output ?? [],
+				...(result.details === undefined ? {} : { details: result.details }),
+				...(result.structuredOutput === undefined ? {} : { structuredContent: result.structuredOutput }),
+				isError: result.isError === true,
+				usage: result.usage,
+			} as ToolResultEvent;
+			let change: ToolResultEventResult | undefined;
+			try {
+				change = await deps.extensionRunner.emitToolResult(event);
+			} catch (error) {
+				deps.reportError("tool_result dispatch failed", error);
+				return result;
+			}
+			if (change === undefined) return result;
+			const next: Record<string, unknown> = { ...result };
+			if (change.content !== undefined) {
+				next.output = change.content;
+				// Replacing content drops structured output unless replaced too.
+				if (change.structuredContent === undefined) delete next.structuredOutput;
+			}
+			if (change.structuredContent !== undefined) next.structuredOutput = change.structuredContent;
+			if (change.details !== undefined) next.details = toJsonValue(change.details);
+			if (change.isError !== undefined) next.isError = change.isError;
+			if (change.usage !== undefined) next.usage = change.usage;
+			return next as unknown as ToolExecutionResult;
+		},
+		async persistCustomEntry(entry) {
+			try {
+				const data: JsonObject = {
+					customType: entry.customType,
+					...(entry.data === undefined ? {} : { data: toJsonValue(entry.data) }),
+				};
+				await root.submit({ type: "write", entry: { kind: "tui.custom-entry", data } }, context);
+			} catch (error) {
+				// Memory persistence already happened in the runtime binding; the
+				// entry just stays visible for this process only.
+				deps.extensionRunner.emitError({
+					extensionPath: "<runtime>",
+					event: "append_entry",
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		},
+		async sendUserMessage(content, options) {
+			const { text, images } = splitContent(content);
+			await deps.prompt(text, {
+				expandPromptTemplates: options?.expandPromptTemplates ?? false,
+				...(options?.deliverAs === undefined ? {} : { streamingBehavior: options.deliverAs }),
+				...(images === undefined ? {} : { images }),
+				source: "extension",
+			});
+		},
+		async sendMessage(message, options) {
+			if (runState.compacting) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
+			const { text, images } = splitContent(message.content);
+			const content = buildInputContent(text, images);
+			const data: JsonObject = {
+				customType: message.customType,
+				...(message.display === undefined ? {} : { display: message.display }),
+				...(message.details === undefined ? {} : { details: toJsonValue(message.details) }),
+			};
+			const entry: InputEntry = { kind: "tui.custom-message", data };
+			const writeContextOnly = async (): Promise<void> => {
+				const echoToken = message.display === true ? deps.beginVisibleEcho?.() : undefined;
+				const writeData: JsonObject = echoToken === undefined ? data : { ...data, [ECHO_TOKEN_FIELD]: echoToken };
+				let timestamp: number;
+				try {
+					timestamp = await writeContextMessage(writeData, content);
+				} catch (error) {
+					if (echoToken !== undefined) deps.cancelVisibleEcho?.(echoToken);
+					throw error;
+				}
+				if (message.display === true) {
+					deps.recordVisibleCustomMessage?.({
+						customType: message.customType,
+						content,
+						display: true,
+						...(message.details === undefined ? {} : { details: message.details }),
+						timestamp,
+					});
+				}
+			};
+			if (runState.running) {
+				if (options?.triggerTurn === false) {
+					// Busy context-only message: durable queues the write in the
+					// inbox and places it at the next boundary, so the same run's
+					// later generations see it. A display:true record is mirrored
+					// into the live session now; its durable echo is suppressed.
+					await writeContextOnly();
+					return;
+				}
+				const behavior =
+					options?.deliverAs === "followUp" || options?.deliverAs === "nextTurn" ? "followUp" : "steer";
+				await queueInput(content, text, behavior, entry, false);
+				return;
+			}
+			if (options?.triggerTurn !== true || options?.deliverAs === "nextTurn") {
+				await writeContextOnly();
+				return;
+			}
+			await submitIdle(content, text, entry, false);
+		},
+	};
+}
+
+type PendingVisibleEcho = {
+	token: string;
+	expiresAt: number;
+};
+
+/**
+ * Upstream SessionManager keeps `sessionFile` private and only populates it
+ * for persisted managers. Durable sessions persist in SQLite, so this names
+ * the session's carrier path on the in-memory manager instead; the single
+ * structural write, guarded by the facade session-identity tests.
+ */
+type SessionFileInternals = {
+	sessionFile?: string;
+};
+
+function attachSessionFileIdentity(manager: SessionManager, sessionFile: string): void {
+	(manager as unknown as SessionFileInternals).sessionFile = sessionFile;
+}
+
+/** Retag the rebuilt transcript header with this durable session's directory id. */
+function withRebuiltSessionId(entries: readonly FileEntry[], id: string): FileEntry[] {
+	const [header, ...rest] = entries;
+	if (header?.type !== "session") return [...entries];
+	return [{ ...header, id }, ...rest];
+}
+
+function customMessageData(entry: EntryRecord): JsonObject | undefined {
+	const data = entry.data;
+	if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+	return data as JsonObject;
+}
+
+function customMessageDisplay(entry: EntryRecord): boolean {
+	return customMessageData(entry)?.display === true;
+}
+
+function customMessageEchoToken(entry: EntryRecord): string | undefined {
+	const token = customMessageData(entry)?.[ECHO_TOKEN_FIELD];
+	return typeof token === "string" ? token : undefined;
+}
+
+function branchToContextMessages(entries: readonly SessionEntry[]): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			messages.push({
+				role: "custom",
+				customType: entry.customType,
+				content: entry.content ?? [],
+				display: entry.display,
+				...(entry.details === undefined ? {} : { details: entry.details }),
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		} else if (entry.type === "compaction") {
+			messages.push({
+				role: "compactionSummary",
+				summary: entry.summary,
+				tokensBefore: entry.tokensBefore,
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		} else if (entry.type === "branch_summary") {
+			messages.push({
+				role: "branchSummary",
+				summary: entry.summary,
+				fromId: entry.fromId,
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		}
+	}
+	return messages;
+}
+
+/** Whether an appended durable entry produced the given message_end payload (possibly a clone). */
+function durableEntryMatchesMessage(entry: EntryRecord, message: unknown): boolean {
+	if (entry.kind === "tui.custom-message") {
+		const data = entry.data;
+		if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
+		const record = data as { customType?: unknown; display?: unknown; details?: unknown };
+		if (typeof record.customType !== "string" || record.display !== true) return false;
+		const source = entry.model?.[0];
+		if (source === undefined) return false;
+		const content = (source as { content?: unknown }).content;
+		if (typeof content !== "string" && !Array.isArray(content)) return false;
+		const candidate = message as {
+			role?: unknown;
+			customType?: unknown;
+			content?: unknown;
+			display?: unknown;
+			details?: unknown;
+		};
+		return (
+			candidate.role === "custom" &&
+			candidate.customType === record.customType &&
+			candidate.display === true &&
+			sameJson(candidate.content, content) &&
+			sameJson(candidate.details, record.details)
+		);
+	}
+	const source = entry.model?.[0];
+	if (source === undefined) return false;
+	const role = (source as { role?: unknown }).role;
+	if (role === "system") return false;
+	const candidate = message as { role?: unknown; content?: unknown };
+	if (candidate.role !== role) return false;
+	if (role === "user" && typeof (source as { content?: unknown }).content === "string") {
+		return sameJson(candidate.content, [{ type: "text", text: (source as { content: string }).content }]);
+	}
+	return sameJson(source, message);
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+	try {
+		return JSON.stringify(left) === JSON.stringify(right);
+	} catch {
+		return false;
+	}
+}
+
+function isConversationBusyError(error: unknown): boolean {
+	if (error instanceof ConversationBusy) return true;
+	return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "ConversationBusy";
+}
+
+function errorMessageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function buildInputContent(text: string, images: readonly ImageContent[] | undefined): UserInput {
+	if (images === undefined || images.length === 0) return text;
+	return [{ type: "text", text }, ...images];
+}
+
+function splitContent(content: string | readonly (TextContent | ImageContent)[]): {
+	text: string;
+	images: ImageContent[] | undefined;
+} {
+	if (typeof content === "string") return { text: content, images: undefined };
+	const textParts: string[] = [];
+	const images: ImageContent[] = [];
+	for (const part of content) {
+		if (part.type === "text") textParts.push(part.text);
+		else images.push(part);
+	}
+	return { text: textParts.join("\n"), images: images.length === 0 ? undefined : images };
+}
+
+function toJsonValue(value: unknown): JsonValue {
+	if (isJsonValue(value)) return value;
+	try {
+		const serialized = JSON.stringify(value);
+		if (serialized === undefined) return null;
+		const parsed: unknown = JSON.parse(serialized);
+		return isJsonValue(parsed) ? parsed : null;
+	} catch {
+		return String(value);
+	}
+}
+
+function cloneArguments(input: Record<string, unknown>): Record<string, unknown> {
+	try {
+		return structuredClone(input) as Record<string, unknown>;
+	} catch {
+		return { ...input };
+	}
+}
+
+function serializeInput(input: Record<string, unknown>): string | undefined {
+	try {
+		return JSON.stringify(input);
+	} catch {
+		return undefined;
 	}
 }
 

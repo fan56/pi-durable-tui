@@ -1,6 +1,6 @@
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { describe, expect, test } from "vitest";
-import { SessionManager } from "../src/core/session-manager.ts";
+import { SessionManager, sessionEntryToContextMessages } from "../src/core/session-manager.ts";
 import { rebuildTranscript, unwrapCompactionSummary } from "../src/experimental/durable-tui/transcript-rebuild.ts";
 
 /** Minimal durable EntryRecord fixture (loose fields on purpose: the branded
@@ -58,14 +58,14 @@ describe("rebuildTranscript", () => {
 			Record<string, unknown>,
 			...Record<string, unknown>[],
 		];
-		expect(header["type"]).toBe("session");
-		expect(header["id"]).toBe("conv-1");
-		expect(header["cwd"]).toBe("/tmp/lab");
+		expect(header.type).toBe("session");
+		expect(header.id).toBe("conv-1");
+		expect(header.cwd).toBe("/tmp/lab");
 
-		expect(chain.map((item) => item["type"])).toEqual(["message", "message", "message"]);
-		expect(chain[0]!["parentId"]).toBe(null);
-		expect(chain[1]!["parentId"]).toBe(chain[0]!["id"]);
-		expect(chain[2]!["parentId"]).toBe(chain[1]!["id"]);
+		expect(chain.map((item) => item.type)).toEqual(["message", "message", "message"]);
+		expect(chain[0]!.parentId).toBe(null);
+		expect(chain[1]!.parentId).toBe(chain[0]!.id);
+		expect(chain[2]!.parentId).toBe(chain[1]!.id);
 		// Entry ids are reused so durable head references stay valid.
 		expect(rebuilt.idMap.get("e2")).toBe("e2");
 	});
@@ -117,6 +117,231 @@ describe("rebuildTranscript", () => {
 		const entries = [entry({ id: "e1", kind: "pi.reset", model: [userMessage("handoff text")] })];
 		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
 		expect(rebuilt.stats.mapped).toBe(1);
-		expect(rebuilt.fileEntries[1]!["type"]).toBe("message");
+		expect(rebuilt.fileEntries[1]!.type).toBe("message");
+	});
+
+	test("replays tui.custom-entry records as custom entries in transcript order", () => {
+		const entries = [
+			entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] }),
+			entry({ id: "e2", kind: "tui.custom-entry", data: { customType: "ext.todo", data: { count: 2 } } }),
+			entry({ id: "e3", kind: "pi.assistant", model: [assistantMessage("hi there")] }),
+			entry({ id: "e4", kind: "tui.custom-entry", data: { customType: "ext.note" } }),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		expect(rebuilt.stats).toEqual({ mapped: 4, skipped: 0 });
+
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		expect(chain.map((item) => item.id)).toEqual(["e1", "e2", "e3", "e4"]);
+		expect(chain[1]).toMatchObject({
+			type: "custom",
+			customType: "ext.todo",
+			data: { count: 2 },
+			id: "e2",
+			parentId: "e1",
+		});
+		expect(chain[3]).toMatchObject({ type: "custom", customType: "ext.note", id: "e4", parentId: "e3" });
+		expect(chain[3]!.data).toBeUndefined();
+
+		const manager = SessionManager.inMemory("/tmp/lab", {}, rebuilt.fileEntries);
+		const branch = manager.getBranch();
+		expect(branch.map((item) => item.type)).toEqual(["message", "custom", "message", "custom"]);
+		const custom = branch.filter((item) => item.type === "custom");
+		expect(custom.map((item) => (item.type === "custom" ? item.customType : ""))).toEqual(["ext.todo", "ext.note"]);
+	});
+
+	test("drops unknown kinds and malformed tui.custom-entry payloads", () => {
+		const entries = [
+			entry({ id: "e1", kind: "tui.unknown", data: { customType: "x" } }),
+			entry({ id: "e2", kind: "tui.custom-entry", data: { data: 1 } }),
+			entry({ id: "e3", kind: "tui.custom-entry" }),
+			entry({ id: "e4", kind: "tui.custom-entry", data: { customType: "ok" } }),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		expect(rebuilt.stats).toEqual({ mapped: 1, skipped: 3 });
+		expect((rebuilt.fileEntries[1] as unknown as { id: string }).id).toBe("e4");
+	});
+
+	test("replays tui.custom-message records as custom_message entries in transcript order", () => {
+		const entries = [
+			entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] }),
+			entry({
+				id: "e2",
+				kind: "tui.custom-message",
+				data: { customType: "topic-memory", display: false },
+				model: [userMessage("hidden context")],
+			}),
+			entry({ id: "e3", kind: "pi.assistant", model: [assistantMessage("hi there")] }),
+			entry({
+				id: "e4",
+				kind: "tui.custom-message",
+				data: { customType: "ext.note", display: true },
+				model: [{ role: "user", content: "visible note", timestamp: 1 }],
+			}),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		expect(rebuilt.stats).toEqual({ mapped: 4, skipped: 0 });
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		expect(chain.map((item) => item.id)).toEqual(["e1", "e2", "e3", "e4"]);
+		expect(chain[1]).toMatchObject({
+			type: "custom_message",
+			customType: "topic-memory",
+			content: [{ type: "text", text: "hidden context" }],
+			display: false,
+			id: "e2",
+			parentId: "e1",
+		});
+		expect(chain[3]).toMatchObject({
+			type: "custom_message",
+			customType: "ext.note",
+			content: "visible note",
+			display: true,
+			id: "e4",
+			parentId: "e3",
+		});
+
+		const manager = SessionManager.inMemory("/tmp/lab", {}, rebuilt.fileEntries);
+		const branch = manager.getBranch();
+		expect(branch.map((item) => item.type)).toEqual(["message", "custom_message", "message", "custom_message"]);
+		const custom = branch.filter((item) => item.type === "custom_message");
+		expect(custom.map((item) => (item.type === "custom_message" ? [item.customType, item.display] : []))).toEqual([
+			["topic-memory", false],
+			["ext.note", true],
+		]);
+		// Hidden custom messages still enter model context as custom-role messages.
+		const context = custom.map((item) => sessionEntryToContextMessages(item)[0]);
+		expect(context[0]).toMatchObject({ role: "custom", customType: "topic-memory", display: false });
+		expect(context[1]).toMatchObject({ role: "custom", customType: "ext.note", display: true });
+	});
+
+	test("drops malformed tui.custom-message payloads", () => {
+		const entries = [
+			entry({ id: "e1", kind: "tui.custom-message", data: { customType: "ext.x", display: true } }),
+			entry({ id: "e2", kind: "tui.custom-message", data: { display: false }, model: [userMessage("x")] }),
+			entry({
+				id: "e3",
+				kind: "tui.custom-message",
+				data: { customType: "ext.ok", display: false },
+				model: [userMessage("ok")],
+			}),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		expect(rebuilt.stats).toEqual({ mapped: 1, skipped: 2 });
+		expect((rebuilt.fileEntries[1] as unknown as { id: string }).id).toBe("e3");
+	});
+
+	test("repeated rebuild keeps custom_message entries without duplicating them", () => {
+		const entries = [
+			entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] }),
+			entry({
+				id: "e2",
+				kind: "tui.custom-message",
+				data: { customType: "ext.note", display: true },
+				model: [userMessage("note")],
+			}),
+		];
+		const first = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const second = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const idsOf = (rebuilt: ReturnType<typeof rebuildTranscript>) =>
+			(rebuilt.fileEntries.slice(1) as unknown as { id: string }[]).map((item) => item.id);
+		expect(idsOf(first)).toEqual(["e1", "e2"]);
+		expect(idsOf(second)).toEqual(idsOf(first));
+		const manager = SessionManager.inMemory("/tmp/lab", {}, second.fileEntries);
+		const branch = manager.getBranch();
+		expect(branch).toHaveLength(2);
+		expect(branch.filter((item) => item.type === "custom_message")).toHaveLength(1);
+	});
+
+	test("repeated rebuild does not duplicate entries", () => {
+		const entries = [
+			entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] }),
+			entry({ id: "e2", kind: "tui.custom-entry", data: { customType: "mark", data: 1 } }),
+		];
+		const first = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const second = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const idsOf = (rebuilt: ReturnType<typeof rebuildTranscript>) =>
+			(rebuilt.fileEntries.slice(1) as unknown as { id: string }[]).map((item) => item.id);
+		expect(idsOf(first)).toEqual(["e1", "e2"]);
+		expect(idsOf(second)).toEqual(idsOf(first));
+
+		const manager = SessionManager.inMemory("/tmp/lab", {}, second.fileEntries);
+		const branch = manager.getBranch();
+		expect(branch).toHaveLength(2);
+		expect(branch.filter((item) => item.type === "custom")).toHaveLength(1);
+	});
+
+	test("carries tui.custom-message details into custom_message entries", () => {
+		const entries = [
+			entry({
+				id: "e1",
+				kind: "tui.custom-message",
+				data: { customType: "ext.note", display: true, details: { count: 2, tags: ["a"] } },
+				model: [userMessage("note")],
+			}),
+			entry({
+				id: "e2",
+				kind: "tui.custom-message",
+				data: { customType: "ext.hidden", display: false },
+				model: [userMessage("hidden")],
+			}),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		expect(chain[0]).toMatchObject({
+			type: "custom_message",
+			customType: "ext.note",
+			details: { count: 2, tags: ["a"] },
+		});
+		expect(chain[1]!.details).toBeUndefined();
+	});
+
+	test("rebuilt messages and metadata are mutable copies of frozen durable entries", () => {
+		const deepFreeze = <T>(value: T): T => {
+			if (value !== null && typeof value === "object") {
+				for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+				Object.freeze(value);
+			}
+			return value;
+		};
+		const entries = [
+			deepFreeze(entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] })),
+			deepFreeze(entry({ id: "e2", kind: "pi.assistant", model: [assistantMessage("hi")] })),
+			deepFreeze(
+				entry({ id: "e3", kind: "tui.custom-entry", data: { customType: "ext.todo", data: { count: 2 } } }),
+			),
+			deepFreeze(
+				entry({
+					id: "e4",
+					kind: "tui.custom-message",
+					data: { customType: "ext.note", display: true, details: { count: 2 } },
+					model: [userMessage("note")],
+				}),
+			),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		for (const item of chain) {
+			expect(Object.isFrozen(item)).toBe(false);
+			if (item.type === "message") {
+				const message = item.message as Record<string, unknown> & { content: Record<string, unknown>[] };
+				expect(Object.isFrozen(message)).toBe(false);
+				expect(Object.isFrozen(message.content)).toBe(false);
+				expect(Object.isFrozen(message.content[0])).toBe(false);
+				message.errorMessage = "Operation aborted";
+				expect(message.errorMessage).toBe("Operation aborted");
+			}
+			if (item.type === "custom") {
+				expect(Object.isFrozen(item.data)).toBe(false);
+				(item.data as { count: number }).count = 3;
+				expect((item.data as { count: number }).count).toBe(3);
+			}
+			if (item.type === "custom_message") {
+				expect(Object.isFrozen(item.content)).toBe(false);
+				expect(Object.isFrozen((item.content as Record<string, unknown>[])[0])).toBe(false);
+				expect(Object.isFrozen(item.details)).toBe(false);
+				((item.content as Record<string, unknown>[])[0] as { text: string }).text = "changed";
+				(item.details as { count: number }).count = 3;
+				expect((item.details as { count: number }).count).toBe(3);
+			}
+		}
 	});
 });

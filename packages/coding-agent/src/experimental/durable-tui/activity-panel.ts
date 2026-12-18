@@ -38,6 +38,15 @@
 // VISIBLE, so yielding renders zero rows and the tool phase (🔧 band, its
 // done band, the 1s reply hide gate) is unaffected. The setting is re-read
 // when a thinking phase starts, so a live toggle takes effect next phase.
+//
+// Live thinking has a single owner. Precedence: `/activity off` disables the
+// whole panel; `/activity think activity|off` forces the owner; auto (default)
+// yields thinking to pi-think-panel, detected per session_start by a command
+// whose sourceInfo.path sits under a `pi-think-panel` directory; otherwise the
+// panel owns thinking (with the native-thinking yield above). When the panel
+// does not own thinking it becomes tool-only: thinking phases render zero rows
+// and the transcript's hidden-thinking placeholder label is left to the stock
+// behavior.
 
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -54,10 +63,13 @@ const HIDE_AFTER_MS = 1000;
 // default viewport height for BOTH modes (user spec: 7 rows)
 const DEFAULT_ROWS = 7;
 const ALLOWED_ROWS = [1, 3, 5, 7] as const;
+const THINKING_SETTINGS = ["auto", "activity", "off"] as const;
+const THINK_PANEL_DIR = "pi-think-panel";
 const CONFIG_PATH = () => join(getAgentDir(), "durable-tui-activity.json");
 
 type Mode = "idle" | "thinking" | "tool" | "done";
 type DoneFrom = "think" | "tool";
+type ThinkingSetting = (typeof THINKING_SETTINGS)[number];
 
 let tui: TUI | undefined;
 let mode: Mode = "idle";
@@ -76,6 +88,8 @@ let elapsedTicker: ReturnType<typeof setInterval> | undefined;
 // Whether the transcript renders thinking natively (hideThinkingBlock: false);
 // refreshed per thinking phase from the host's effective settings.
 let nativeThinkingVisible = false;
+let thinkingSetting: ThinkingSetting = "auto";
+let thinkPanelDetected = false;
 
 function requestRender(): void {
 	tui?.requestRender();
@@ -117,11 +131,23 @@ function reset(): void {
 }
 
 async function loadConfig(): Promise<void> {
+	// Reset to defaults synchronously so a missing config (or /reload) does not
+	// keep state from an earlier session.
+	enabled = true;
+	rows = DEFAULT_ROWS;
+	thinkingSetting = "auto";
 	try {
-		const parsed = JSON.parse(await readFile(CONFIG_PATH(), "utf8")) as { rows?: unknown; enabled?: unknown };
+		const parsed = JSON.parse(await readFile(CONFIG_PATH(), "utf8")) as {
+			rows?: unknown;
+			enabled?: unknown;
+			thinking?: unknown;
+		};
 		if (parsed.enabled === false) enabled = false;
 		if (typeof parsed.rows === "number" && (ALLOWED_ROWS as readonly number[]).includes(parsed.rows)) {
 			rows = parsed.rows;
+		}
+		if (typeof parsed.thinking === "string" && (THINKING_SETTINGS as readonly string[]).includes(parsed.thinking)) {
+			thinkingSetting = parsed.thinking as ThinkingSetting;
 		}
 	} catch {
 		// no config yet — defaults apply
@@ -131,9 +157,25 @@ async function loadConfig(): Promise<void> {
 async function saveConfig(): Promise<void> {
 	await writeFile(
 		CONFIG_PATH(),
-		`${JSON.stringify({ rows, enabled, savedAt: new Date().toISOString() }, null, "\t")}\n`,
+		`${JSON.stringify({ rows, enabled, thinking: thinkingSetting, savedAt: new Date().toISOString() }, null, "\t")}\n`,
 		"utf8",
 	).catch(() => {});
+}
+
+/** Whether the panel owns live thinking display (excluding tool-only fallback). */
+function activityOwnsThinking(): boolean {
+	if (thinkingSetting === "activity") return true;
+	if (thinkingSetting === "off") return false;
+	return !thinkPanelDetected;
+}
+
+/** Detect pi-think-panel by where an extension command's source file lives. */
+function detectThinkPanel(pi: ExtensionAPI): boolean {
+	try {
+		return pi.getCommands().some((command) => command.sourceInfo.path.split(/[\\/]/).includes(THINK_PANEL_DIR));
+	} catch {
+		return false;
+	}
 }
 
 function bandBgKey(): ThemeBg {
@@ -151,10 +193,10 @@ function bandRows(theme: Theme, width: number): string[] {
 	if (mode === "idle" || !enabled) return [];
 
 	const showingTool = mode === "tool" || (mode === "done" && doneFrom === "tool");
-	// The transcript owns thinking display when it renders thinking blocks
-	// natively (hideThinkingBlock: false): yield the whole viewport so thinking
-	// is never on screen twice. Tool phases keep the panel.
-	if (!showingTool && nativeThinkingVisible) return [];
+	// Thinking has one owner: yield the viewport when the panel is tool-only,
+	// or in auto mode when the transcript renders thinking natively
+	// (hideThinkingBlock: false). Tool phases keep the panel.
+	if (!showingTool && (!activityOwnsThinking() || (thinkingSetting === "auto" && nativeThinkingVisible))) return [];
 
 	const row = (s: string) => theme.bg(bandBgKey(), truncateToWidth(s, width, "…", true));
 	const out: string[] = [];
@@ -238,10 +280,11 @@ function outcomeOf(
 	return { mark: errored ? "✗" : "✓", fgKey: errored ? "error" : "success", suffix: "" };
 }
 
-/** The panel is the only thinking view while enabled: blank the transcript's
- * collapsed "Thinking..." placeholder (empty label renders no rows). */
+/** While the panel owns thinking, blank the transcript's collapsed
+ * "Thinking..." placeholder (empty label renders no rows). Otherwise restore
+ * the stock label and leave the placeholder to the native/think-panel owner. */
 function applyTranscriptThinkingVisibility(ctx: { ui: { setHiddenThinkingLabel(label?: string): void } }): void {
-	ctx.ui.setHiddenThinkingLabel(enabled ? "" : undefined);
+	ctx.ui.setHiddenThinkingLabel(enabled && activityOwnsThinking() ? "" : undefined);
 }
 
 /** Re-read hideThinkingBlock from the HOST's effective settings (global and
@@ -279,6 +322,7 @@ export default function activityPanelExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx?.mode !== "tui") return;
 		reset();
+		thinkPanelDetected = detectThinkPanel(pi);
 		ctx.ui.setWidget(WIDGET_KEY, (t, theme) => {
 			tui = t;
 			return {
@@ -392,11 +436,28 @@ export default function activityPanelExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("activity", {
-		description: "活动面板（think+tool 视口）：/activity [1|3|5|7|off|status]（持久化）",
+		description:
+			"活动面板（think+tool 视口）：/activity [1|3|5|7|off|status] | /activity think [auto|activity|off]（持久化）",
 		handler: async (args, ctx) => {
 			const raw = (args ?? "").trim().toLowerCase();
 			if (raw === "" || raw === "status") {
-				ctx.ui.notify(`活动面板: ${enabled ? `${rows} 行` : "off"}。用法 /activity [1|3|5|7|off]`, "info");
+				ctx.ui.notify(
+					`活动面板: ${enabled ? `${rows} 行` : "off"}，思考属主 ${thinkingSetting}。用法 /activity [1|3|5|7|off|status] | /activity think [auto|activity|off]`,
+					"info",
+				);
+				return;
+			}
+			if (raw === "think" || raw.startsWith("think ")) {
+				const value = raw.slice(5).trim();
+				if (!(THINKING_SETTINGS as readonly string[]).includes(value)) {
+					ctx.ui.notify(`未知参数 "${raw}"。用法 /activity think [auto|activity|off]`, "warning");
+					return;
+				}
+				thinkingSetting = value as ThinkingSetting;
+				applyTranscriptThinkingVisibility(ctx);
+				requestRender();
+				await saveConfig();
+				ctx.ui.notify(`活动面板: 思考属主 ${thinkingSetting}`, "info");
 				return;
 			}
 			if (raw === "off") {

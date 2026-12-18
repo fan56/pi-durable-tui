@@ -5,27 +5,50 @@
 // A deliberate subset of stable's flags:
 //   --continue, -c          attach the newest durable session for this cwd
 //   --provider P --model M  explicit initial model
-//   --no-extensions, -ne    skip user/project extensions entirely
+//   --no-extensions, -ne    load no global settings package; manifest untouched
+//   --with-extensions       ignore the disabled list and load every global package
 //   -e, --extension PATH    load one extra extension (repeatable)
+//   -p, --print             one-shot print mode (upstream flags; --mode json too)
 //   --list                  print the sessions recorded for this cwd and exit
+//   --version, -v           print the durable-tui version and exit
 //   -h, --help              usage
+//
+// Extension modes: the default loads every global settings package minus the
+// ones disabled through /extensions (no manifest means all packages, matching
+// upstream pi). With nothing disabled upstream loads the settings packages
+// itself, exactly like --with-extensions. --no-extensions restores upstream
+// semantics: global packages are skipped without reading the manifest.
+// --with-extensions is the escape hatch: it ignores the disabled list and lets
+// upstream load everything.
 
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
+import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
+import { VERSION } from "../../config.ts";
 import {
 	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
 	type CreateAgentSessionRuntimeResult,
 } from "../../core/agent-session-runtime.ts";
-import { InteractiveMode } from "../../modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
-import { loadSelection, readGlobalPackages, resolveSelection } from "./extension-picker.ts";
+import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
+import { resolveExtensionBootMode } from "./extensions-manager.ts";
+import {
+	type DurableEntryFlags,
+	type DurablePrintArgs,
+	parsePrintArgs,
+	resolveEntryDecision,
+	resolveSiblingExtensionPath,
+	runDurablePrintMode,
+} from "./print-mode-entry.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { listSessions } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
+import { checkForDurableTuiUpdate } from "./update-check.ts";
 
 /**
  * Fork layer: resolve a bundling-agnostic path to one of the entry's sibling
@@ -38,13 +61,7 @@ import { durableIdFromCarrierPath } from "./sessions-extension.ts";
  * working, and the `.js` sibling is what the release archive relies on.
  */
 function resolveSiblingExtension(relativeBase: string): string {
-	for (const candidate of [
-		new URL(`${relativeBase}.ts`, import.meta.url),
-		new URL(`${relativeBase}.js`, import.meta.url),
-	]) {
-		if (existsSync(candidate)) return candidate.pathname;
-	}
-	throw new Error(`durable-tui: cannot locate the bundled extension ${relativeBase}.{ts,js}`);
+	return resolveSiblingExtensionPath(relativeBase, import.meta.url);
 }
 
 type TuiSession = Awaited<ReturnType<typeof createDurableTuiSession>>;
@@ -64,6 +81,7 @@ interface TuiArgs {
 	provider: string | undefined;
 	model: string | undefined;
 	noExtensions: boolean;
+	withExtensions: boolean;
 	extraExtensions: string[];
 	list: boolean;
 }
@@ -75,6 +93,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 		provider: undefined,
 		model: undefined,
 		noExtensions: false,
+		withExtensions: false,
 		extraExtensions: [],
 		list: false,
 	};
@@ -103,6 +122,9 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-ne":
 				args.noExtensions = true;
 				break;
+			case "--with-extensions":
+				args.withExtensions = true;
+				break;
 			case "--extension":
 			case "-e":
 				args.extraExtensions.push(value());
@@ -116,7 +138,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [-e PATH]... [--list]\n",
+					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
+						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
 				break;
@@ -132,52 +155,107 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 	return args;
 }
 
-const args = parseArgs(process.argv.slice(2));
+// Fork startup notice: check the fork's own npm release line, never upstream
+// pi's. Upstream's check is disabled in the interactive path through the
+// supported PI_SKIP_VERSION_CHECK env flag.
+class DurableTuiInteractiveMode extends InteractiveMode {
+	private readonly skipUpdateCheck: boolean;
+
+	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions, skipUpdateCheck: boolean) {
+		super(runtimeHost, options);
+		this.skipUpdateCheck = skipUpdateCheck;
+	}
+
+	override async run(): Promise<void> {
+		await this.init();
+		void checkForDurableTuiUpdate(VERSION, { skip: this.skipUpdateCheck })
+			.then((update) => {
+				if (update !== undefined) this.showWarning(update.notice);
+			})
+			.catch(() => {});
+		return super.run();
+	}
+}
+
+const rawArgv = process.argv.slice(2);
+// Version takes precedence over every other mode and must not touch sessions,
+// extensions, or the network.
+if (parseUpstreamArgs(rawArgv).version) {
+	process.stdout.write(`pi-durable-tui ${VERSION}\n`);
+	process.exit(0);
+}
+const entry = resolveEntryDecision(await parsePrintArgs(rawArgv));
 const cwd = realpathSync(process.cwd());
 // Carry pre-rename sessions (durable-p1-sessions) over before anything reads
 // the sessions root — --list, clean boots, and full-mode boots all attach.
 migrateLegacySessionsRoot();
 
-// --- startup extension selection ---------------------------------------------
-// First boot: no selection file → none of the global packages load (clean
-// base + builtin MCP). Once /extensions has saved a selection, clean-mode boots
-// resolve its names against the global settings packages and append each as
-// an extra extension. Full mode (--with-extensions, i.e. no -ne) loads
-// everything and ignores the selection entirely.
-let appliedExtensionPaths: string[] = [];
-if (!args.list && args.noExtensions) {
-	const globalPackages = await readGlobalPackages();
-	const saved = await loadSelection();
-	if (saved !== undefined && saved.length > 0) {
-		const resolved = resolveSelection(saved, globalPackages);
-		for (const dropped of saved.filter((n) => !resolved.some((r) => r.name === n))) {
-			console.error(`durable-tui: saved extension "${dropped}" is not in global settings anymore — skipped`);
+let bootFlags: DurableEntryFlags;
+let printArgs: DurablePrintArgs | null = null;
+if (entry.path === "print") {
+	printArgs = entry.printArgs;
+	bootFlags = entry.flags;
+} else {
+	const args = parseArgs(rawArgv);
+	if (args.list) {
+		const sessions = await listSessions(tuiSessionsRoot(cwd));
+		if (sessions.length === 0) {
+			console.log(`No durable-tui sessions recorded for ${cwd}`);
+		} else {
+			for (const session of sessions) {
+				const name = session.name === undefined ? "" : `  name: ${session.name}`;
+				const title = session.title === undefined ? "" : `  ${session.title.slice(0, 60)}`;
+				console.log(`${session.createdAt}  ${session.id}${name}${title}`);
+			}
 		}
-		appliedExtensionPaths = resolved.map((r) => r.path);
-		args.extraExtensions.push(...appliedExtensionPaths);
+		process.exit(0);
 	}
+	bootFlags = args;
 }
 
-if (args.list) {
-	const sessions = await listSessions(tuiSessionsRoot(cwd));
-	if (sessions.length === 0) {
-		console.log(`No durable-tui sessions recorded for ${cwd}`);
-	} else {
-		for (const session of sessions) {
-			const name = session.name === undefined ? "" : `  name: ${session.name}`;
-			const title = session.title === undefined ? "" : `  ${session.title.slice(0, 60)}`;
-			console.log(`${session.createdAt}  ${session.id}${name}${title}`);
-		}
+// --- startup extensions ------------------------------------------------------
+// Default mode loads every global settings package minus the manifest's
+// disabled list. With nothing disabled it leaves upstream discovery on
+// (identical to --with-extensions). When packages are disabled, upstream skips
+// settings packages and the enabled set rides on additionalExtensionPaths:
+// local directories by path and installed npm packages by their managed
+// directory (same directory settings resolution uses, so resources register
+// once); uninstalled npm specs keep their raw `npm:` source.
+// --no-extensions skips global packages without touching the manifest;
+// --with-extensions ignores the manifest and lets upstream load all.
+const extensionMode = resolveExtensionBootMode(bootFlags);
+let packageBootSources: string[] = [];
+let appliedExtensionSources: string[] = [];
+let skipUpstreamExtensions = extensionMode === "none";
+if (extensionMode === "enabled") {
+	const { all, enabled, legacyManifestMigration } = await loadEnabledPackages();
+	const plan = await resolveExtensionBootPlan({ mode: "enabled", packages: all, enabled });
+	packageBootSources = plan.additionalExtensionPaths ?? [];
+	appliedExtensionSources = plan.appliedSources;
+	skipUpstreamExtensions = plan.noExtensions;
+	if (legacyManifestMigration !== undefined) {
+		console.error(
+			`[durable-tui] legacy extension selection retired (backup: ${legacyManifestMigration.backupPath}); loading all settings packages; re-disable via /extensions`,
+		);
 	}
-	process.exit(0);
+	console.error(`[durable-tui] extensions: ${enabled.length} loaded, ${all.length - enabled.length} skipped`);
+} else if (extensionMode === "all") {
+	const all = await readGlobalPackages();
+	const plan = await resolveExtensionBootPlan({ mode: "all", packages: all });
+	appliedExtensionSources = plan.appliedSources;
+	console.error(`[durable-tui] extensions: ${all.length} loaded (disabled list ignored)`);
+} else {
+	console.error("[durable-tui] extensions: 0 loaded (--no-extensions)");
 }
 
 const sessionFlags = {
 	cwd,
-	...(args.model === undefined
+	...(bootFlags.model === undefined
 		? {}
-		: { model: { ...(args.provider ? { provider: args.provider } : {}), model: args.model } }),
-	...(args.noExtensions ? { noExtensions: true } : {}),
+		: { model: { ...(bootFlags.provider ? { provider: bootFlags.provider } : {}), model: bootFlags.model } }),
+	// Only a filtered boot set asks upstream to skip settings packages; the
+	// default with nothing disabled and --with-extensions leave it on.
+	...(skipUpstreamExtensions ? { noExtensions: true } : {}),
 	// The /sessions picker ships with the entry itself; explicit CLI paths
 	// (and even --no-extensions) keep it loaded.
 	//
@@ -187,7 +265,8 @@ const sessionFlags = {
 	// as sibling .js. Try the sibling of the running file first, then both
 	// extensions, so one build artifact serves both layouts.
 	extraExtensions: [
-		...(args.extraExtensions.length > 0 ? args.extraExtensions : []),
+		...bootFlags.extraExtensions,
+		...packageBootSources,
 		resolveSiblingExtension("./sessions-extension"),
 		resolveSiblingExtension("./extensions-manager"),
 		resolveSiblingExtension("./activity-panel"),
@@ -196,14 +275,14 @@ const sessionFlags = {
 };
 const tui = await createDurableTuiSession({
 	...sessionFlags,
-	continueSession: args.continueSession,
-	...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
+	continueSession: bootFlags.continueSession,
+	...(bootFlags.sessionId === undefined ? {} : { sessionId: bootFlags.sessionId }),
 });
 // The /extensions command (jiti module) reaches back for append-only extension
 // loading through this seam — objects cannot travel via process.env.
 (globalThis as { __durableTui?: unknown }).__durableTui = {
 	session: tui.session,
-	appliedExtensionPaths: new Set(appliedExtensionPaths),
+	appliedExtensionPaths: new Set(appliedExtensionSources),
 };
 setThemeJsonValidator(validateThemeJson);
 initTheme(tui.services.settingsManager.getTheme(), true);
@@ -221,10 +300,13 @@ for (const diagnostic of tui.services.diagnostics) {
 let currentLocationId = tui.locationId;
 // InteractiveMode's quit path ends in process.exit(0), so a finally block
 // would never run. Node runs synchronous "exit" listeners on process.exit —
-// that's our only reliable hook for the resume hint.
-process.on("exit", () => {
-	printResumeHint(currentLocationId);
-});
+// that's our only reliable hook for the resume hint. Print mode keeps stdout
+// for the response only.
+if (printArgs === null) {
+	process.on("exit", () => {
+		printResumeHint(currentLocationId);
+	});
+}
 const runtimeFactory: CreateAgentSessionRuntimeFactory = async (options) => {
 	const reason = options.sessionStartEvent?.reason;
 	if (reason === "resume") {
@@ -248,12 +330,28 @@ const runtimeFactory: CreateAgentSessionRuntimeFactory = async (options) => {
 	return toRuntimeResult(next);
 };
 const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
-try {
-	const interactiveMode = new InteractiveMode(runtime, { modelFallbackMessage: tui.modelFallbackMessage });
-	await interactiveMode.run();
-} finally {
+if (printArgs !== null) {
+	process.exitCode = await runDurablePrintMode(runtime, printArgs.options);
 	await tui.close();
 	stopThemeWatcher();
+} else {
+	try {
+		const skipDurableUpdateCheck = process.env.PI_SKIP_VERSION_CHECK !== undefined;
+		// Upstream's version check compares this fork's VERSION against the
+		// upstream pi release line and tells users to run `pi update`, which
+		// would reinstall upstream pi. Disable it via the supported env flag and
+		// let DurableTuiInteractiveMode check @aiwayds/pi-durable-tui instead.
+		process.env.PI_SKIP_VERSION_CHECK = "1";
+		const interactiveMode = new DurableTuiInteractiveMode(
+			runtime,
+			{ modelFallbackMessage: tui.modelFallbackMessage },
+			skipDurableUpdateCheck,
+		);
+		await interactiveMode.run();
+	} finally {
+		await tui.close();
+		stopThemeWatcher();
+	}
 }
 
 /** Mirror stable's exit line: the exact command that reattaches this session. */

@@ -9,13 +9,20 @@
 //   pi.reset with a handoff user message → { type: "message" }; without → skipped
 //   pi.system (positional prompt) → skipped: stable has no transcript
 //     counterpart, so rebuilt context estimates run slightly low.
+//   tui.custom-entry (display-only write with data { customType, data? })
+//     → { type: "custom", customType, data } (pi.appendEntry parity)
+//   tui.custom-message (extension custom message: data { customType, display },
+//     model [user message carrying its content]) → { type: "custom_message",
+//     customType, content, display } (pi.sendMessage / before_agent_start
+//     parity). Hidden messages (display: false) still contribute to model
+//     context, so they are replayed too and the TUI hides them by display.
 // Session entry ids reuse the durable entry ids, so `pi.compaction`'s `head`
 // reference (the first kept entry) is valid in the rebuilt chain as-is.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
-import { normalizeUserMessage } from "./event-adapter.ts";
+import type { CustomMessageEntry, FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
+import { cloneValue, normalizeUserMessage } from "./event-adapter.ts";
 
 const SUMMARY_OPEN = "<summary>";
 const SUMMARY_CLOSE = "</summary>";
@@ -46,7 +53,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined) return undefined;
 			return {
 				type: "message",
-				message: normalizeUserMessage(message),
+				message: normalizeUserMessage(cloneValue(message)),
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -57,7 +64,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined) return undefined;
 			return {
 				type: "message",
-				message: message as AgentMessage,
+				message: cloneValue(message) as AgentMessage,
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -69,7 +76,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined || message.role !== "user") return undefined;
 			return {
 				type: "message",
-				message: normalizeUserMessage(message),
+				message: normalizeUserMessage(cloneValue(message)),
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -88,10 +95,65 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 				timestamp,
 			};
 		}
+		case "tui.custom-message": {
+			const payload = customMessagePayload(entry);
+			if (payload === undefined) return undefined;
+			return {
+				type: "custom_message",
+				customType: payload.customType,
+				content: payload.content,
+				...(payload.details === undefined ? {} : { details: payload.details }),
+				display: payload.display,
+				id: String(entry.id),
+				parentId: null,
+				timestamp,
+			};
+		}
+		case "tui.custom-entry": {
+			const payload = customEntryPayload(entry);
+			if (payload === undefined) return undefined;
+			return {
+				type: "custom",
+				customType: payload.customType,
+				...(payload.data === undefined ? {} : { data: payload.data }),
+				id: String(entry.id),
+				parentId: null,
+				timestamp,
+			};
+		}
 		default:
 			// pi.system and unknown/future kinds: display-only here.
 			return undefined;
 	}
+}
+
+/** Validate the stored `tui.custom-message` payload and content at the durable boundary. */
+function customMessagePayload(
+	entry: EntryRecord,
+): Pick<CustomMessageEntry, "customType" | "content" | "display" | "details"> | undefined {
+	const value = entry.data;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const customType = (value as { customType?: unknown }).customType;
+	if (typeof customType !== "string") return undefined;
+	const content = entry.model?.[0]?.content;
+	if (typeof content !== "string" && !Array.isArray(content)) return undefined;
+	const details = (value as { details?: unknown }).details;
+	return {
+		customType,
+		content: cloneValue(content as CustomMessageEntry["content"]),
+		display: (value as { display?: unknown }).display === true,
+		...(details === undefined ? {} : { details: cloneValue(details) }),
+	};
+}
+
+/** Validate the stored `tui.custom-entry` payload at the durable storage boundary. */
+function customEntryPayload(entry: EntryRecord): { customType: string; data?: unknown } | undefined {
+	const value = entry.data;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const customType = (value as { customType?: unknown }).customType;
+	if (typeof customType !== "string") return undefined;
+	const data = (value as { data?: unknown }).data;
+	return data === undefined ? { customType } : { customType, data: cloneValue(data) };
 }
 
 /** Rebuild the active transcript of a durable conversation view. */

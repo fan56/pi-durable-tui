@@ -16,6 +16,7 @@ import { applyHttpProxySettings, configureHttpDispatcher } from "../../core/http
 import { findInitialModel, resolveCliModel } from "../../core/model-resolver.ts";
 import type { ModelRuntime } from "../../core/model-runtime.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
+import { type ContextEventsRunnerSource, createContextEventsExtension } from "./context-events.ts";
 import { createPiPrompt } from "./prompt.ts";
 
 /** pi's HTTP setup: proxy, idle timeouts, and one undici for fetch. Without it, some provider streams break off. */
@@ -51,11 +52,21 @@ export function createHarnessSettings(settingsManager: SettingsManager): Harness
 	};
 }
 
-/** A registry with pi's coding tools and system prompt. */
-export function createCodingRegistry(settingsManager: SettingsManager, cwd: string): Registry {
+export interface CodingRegistryOptions {
+	/** Stable runner that dispatches request-time context events; read on every model request. */
+	readonly contextEventsRunner?: ContextEventsRunnerSource;
+}
+
+/** A registry with pi's coding tools, system prompt, and request-time context events. */
+export function createCodingRegistry(
+	settingsManager: SettingsManager,
+	cwd: string,
+	options: CodingRegistryOptions = {},
+): Registry {
 	const registry = createRegistry();
 	registry.install(CodingTools);
 	registry.install(createPiPrompt(settingsManager, cwd));
+	registry.install(createContextEventsExtension(options.contextEventsRunner ?? (() => undefined)));
 	return registry;
 }
 

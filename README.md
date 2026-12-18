@@ -35,8 +35,14 @@ Requirements: **Node ≥ 24** on **macOS or Linux** (arm64 or x64).
 > built-in `node:sqlite`. [Bun does not implement that module](https://bun.sh/docs/runtime/sqlite),
 > which is also why this project ships a bundle rather than a single-file binary.
 
-Download the archive for your platform from
-[Releases](https://github.com/fan56/pi-durable-tui/releases), then:
+用 npm 安装：
+
+```bash
+npm i -g @aiwayds/pi-durable-tui   # 命令名：pi-durable-tui
+pi-durable-tui --version           # 查看版本（等同 -v）
+```
+
+也可以从 [Releases](https://github.com/fan56/pi-durable-tui/releases) 下载对应平台的归档：
 
 ```bash
 tar -xzf pi-durable-tui-<version>-<platform>.tar.gz
@@ -45,32 +51,50 @@ npm install --omit=dev
 ./pi-durable-tui
 ```
 
-That is the whole install: unpack, install the pinned runtime packages, run.
+两种方式等价：解包、安装固定版本的运行时依赖、运行。
 
 ## Use
 
 ```bash
-./pi-durable-tui                     # new session; your global-settings extensions load
+./pi-durable-tui                     # 新会话；默认全量加载 settings 里的扩展包，减去禁用清单
 ./pi-durable-tui -c                  # continue the newest session for this cwd
 ./pi-durable-tui --list              # list sessions recorded for this cwd
 ./pi-durable-tui --session <id>      # attach a specific session
 ./pi-durable-tui -e <path>           # additionally load one extension (repeatable)
-./pi-durable-tui --no-extensions     # clean base; the saved /extensions selection applies instead
+./pi-durable-tui --no-extensions     # 不加载任何 settings 扩展包（不读禁用清单）
+./pi-durable-tui --with-extensions   # 忽略禁用清单，全量加载
 ./pi-durable-tui --provider P --model M
+./pi-durable-tui -p "prompt"         # print 模式（一次输出）
+./pi-durable-tui --mode json         # print 模式输出 JSON
 ./pi-durable-tui --help
 ```
 
-Roughly the same flags as `pi`, minus its print/JSON/RPC modes and its `/login`.
+Flags 与 `pi` 基本一致，缺少 RPC 模式。
+
+### 启动时的扩展模式
+
+- **默认**：加载 `~/.pi/agent/settings.json` 里全部扩展包，减去 `/extensions` 记录的禁用清单；没有保存过清单（或禁用清单为空）时全量加载，加载方式与原版 `pi` 完全一致（交给上游自行发现 settings 包）。禁用清单非空时，启用集的本地目录按路径加载，已安装的 `npm:` 包解析到 `~/.pi/agent/npm/node_modules/<name>`，未安装才回退 `npm:` 源。
+- **`--no-extensions` / `-ne`**：不加载任何 settings 扩展包，也不读取禁用清单（上游语义）。
+- **`--with-extensions`**：忽略禁用清单，全量加载（逃生口）。
+
+`/extensions` 是禁用勾选清单：被勾掉（`[ ]`）的包下次启动不再加载，重新开启的包立即追加并在本次会话生效（已安装的 `npm:` 包同样解析到已安装目录）；清单覆盖 settings 里的本地目录包与 `npm:` 包。旧版 v1 清单（`selected` 允许清单）首次迁移时原文件备份为 `.v1.bak`，按全量加载处理，并在 stderr 打一行提示，需要重新用 `/extensions` 禁用。禁用某个包不会屏蔽它提供的主题。
+
+**更新检查**：启动时对比 npm 上 `@aiwayds/pi-durable-tui` 的最新版本，24 小时最多检查一次（缓存于 `~/.pi/agent/durable-tui-update-check.json`）；有新版时提示 `npm i -g @aiwayds/pi-durable-tui`。包未发布、离线（`PI_OFFLINE`）或网络失败时静默。上游 pi 的更新提示（`Run pi update`）已禁用，避免把用户装回上游 pi。
+
+### 打印模式
+
+`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 不支持。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
 
 ### In the TUI
 
 | Command | What it does |
 | --- | --- |
-| `/extensions` | Pick which of your globally configured extensions load at startup. Newly checked ones apply to the running session immediately; the selection persists across boots. |
+| `/extensions` | 勾选要禁用的全局 settings 扩展包（支持本地目录与 npm 包）。重新开启的包立即生效；禁用的包下次启动生效；选择持久化。 |
 | `/sessions` | Switch to another durable session for this cwd, newest first. |
 | `/new` | Start a fresh durable session. |
 | `/model` | Switch model (takes effect on the next request). |
 | `/compact` | Manually compact the conversation. |
+| `/activity` | 活动面板开关与高度（`/activity [1|3|5|7|off]`）；思考属主：`/activity think auto|activity|off`，默认 `auto`，检测到 `pi-think-panel` 时自动让出思考显示，由 think-panel 独占。 |
 
 ### Credentials and state
 
@@ -102,28 +126,37 @@ Verified against a real model:
   `@aiwayds/pi-powerline-footer`.
 - Steering mid-run, `/compact`, `/model` switching.
 
-## Not wired (by design, per the current phasing)
+## Not wired（按当前阶段的设计）
 
-- `/fork` and `/tree` — durable forks are new conversations in another store;
-  the cross-store mapping needs its own design.
-- `/resume` over stable JSONL sessions (refused with a clear error — use
-  `/sessions`).
-- Images, `/login`, prompt templates, and `/skill:name` expansion.
-- Extension `tool_result` events (stable emits those from the real tool pipeline
-  only; harmless for pure-UI extensions).
-- `tool_call` argument mutation by extension handlers (block/wait is bridged;
-  in-place `input` mutation is not).
-- MCP exposure modes other than `direct`.
-- Extension `before_agent_start` injection — engine-side prompts belong to the
-  durable `pi-prompt` extension.
+- `/fork` 与 `/tree` —— durable 没有会话内分支树；两者都会被守卫拒绝并提示，留在当前会话；用 `/sessions` 切换已有会话、`/new` 开新会话代替。
+- `/import` —— 尚未接线。
+- `/resume` 打开普通 JSONL 会话 —— 明确拒绝，改用 `/sessions` 选择 durable 会话。
+- `rpc` 模式。
+- `before_agent_start` 的 `systemPrompt` 覆盖 —— 不应用，只向用户提示该项不生效。
+
+## 已知差异
+
+- `tool_result` 事件里的 `input` 是模型原始参数，不反映扩展改写或参数校验后的结果。
+- 非 `direct` 曝光的工具（`codemode` / `deferred` / `model-only`）按 `direct` 镜像进模型工具面：提示词会变大；`hidden` 工具跳过。
+- 禁用某个扩展包不会屏蔽它提供的主题。
+- 运行中 `triggerTurn: false` 的 `sendMessage` 不在当前轮立即生效，而是在下一个上下文边界落地。
+- idle 状态下 `deliverAs: "nextTurn"` 的 `sendMessage` 写入上下文但不触发 run。
+- `context_with_system` 里系统消息的 `content` 为空，内容在 `sections` 字段（与原版形态不同）。
+- `--no-extensions` 与 `--with-extensions` 同时出现时以 `--no-extensions` 为准。
+- 忙时续跑回退会往上下文写入一条模型可见的 `Continue.`（隐藏条目）。
+- `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
+- 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
+- footer 等插件的消息计数口径可能与原版差 1（统计的事件面不同）。
+- 转录里的工具只保留一行审计（`✓/✗/⚡ 工具名 + 参数摘要`），完整输出在 activity 面板显示，模型开始输出回复后 1 秒自动隐藏（既有设计，不是工具输出丢失）。
 
 ## Relationship to upstream
 
 This repository is a fork of [`earendil-works/pi`](https://github.com/earendil-works/pi).
 Upstream's README is preserved verbatim at
 [`README-UPSTREAM.md`](README-UPSTREAM.md); upstream packages and the release
-process are unchanged. Nothing here is published to npm — releases are GitHub
-Releases carrying the self-contained archive described above.
+process are unchanged. This fork's own line is distributed as the npm package
+[`@aiwayds/pi-durable-tui`](https://www.npmjs.com/package/@aiwayds/pi-durable-tui)
+and as GitHub Releases carrying the self-contained archive described above.
 
 More detail:
 
@@ -136,8 +169,17 @@ More detail:
 
 ```bash
 npm ci --ignore-scripts
-./scripts/build-durable-tui-release.sh          # → release/pi-durable-tui-<version>-<platform>.tar.gz
+./scripts/build-durable-tui-release.sh          # → release/pi-durable-tui-<version>-<platform>.tar.gz 与 release/aiwayds-pi-durable-tui-<version>.tgz
 ```
+
+脚本默认执行完整构建门禁：`npm run build`（workspace 包）→
+`npx tsc -p packages/coding-agent/tsconfig.build.durable.json`（编译
+`src/experimental`；`npm run build` 不含它）→
+`node scripts/build-coding-agent-bundle.mjs`。打包前会断言
+`packages/coding-agent/dist/bundle/durable-tui.js` 与入口启动时加载的四个 sibling
+扩展（`activity-panel.js`、`extensions-manager.js`、`session-guard.js`、
+`sessions-extension.js`）都已生成，缺一即报错退出。`--skip-build` 复用已有的
+workspace 构建产物，仍重编 durable-tui 并重建 bundle。
 
 For development against the source tree (no bundle, no packaging):
 
