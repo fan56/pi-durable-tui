@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -21,7 +21,12 @@ import type {
 	SkipReason,
 } from "../src/experimental/durable-tui/session-import-types.ts";
 import { ImportVerificationError } from "../src/experimental/durable-tui/session-import-write.ts";
-import type { TuiSessionLocation } from "../src/experimental/durable-tui/session-location.ts";
+import {
+	selectTuiSession,
+	selectTuiSessionById,
+	type TuiSessionLocation,
+	tuiSessionsRoot,
+} from "../src/experimental/durable-tui/session-location.ts";
 import { writeInitialMeta } from "../src/experimental/durable-tui/session-meta.ts";
 
 vi.mock("../src/utils/sleep.ts", () => ({
@@ -38,6 +43,7 @@ const h = vi.hoisted(() => ({
 	services: undefined as unknown,
 	sessionFactory: undefined as unknown,
 	location: undefined as unknown as TuiSessionLocation,
+	realLocation: false,
 	rootEntries: [] as EntryRecord[],
 	agentState: {
 		model: undefined as ModelRef | undefined,
@@ -99,10 +105,20 @@ vi.mock("../src/experimental/durable-tui/harness-setup.ts", () => ({
 		return h.initialModel;
 	}),
 }));
-vi.mock("../src/experimental/durable-tui/session-location.ts", () => ({
-	selectTuiSession: vi.fn(async () => h.location),
-	selectTuiSessionById: vi.fn(async () => h.location),
-}));
+vi.mock("../src/experimental/durable-tui/session-location.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/experimental/durable-tui/session-location.ts")>();
+	return {
+		...actual,
+		selectTuiSession: vi.fn(
+			async (...args: Parameters<typeof actual.selectTuiSession>): Promise<TuiSessionLocation> =>
+				h.realLocation ? actual.selectTuiSession(...args) : h.location,
+		),
+		selectTuiSessionById: vi.fn(
+			async (...args: Parameters<typeof actual.selectTuiSessionById>): Promise<TuiSessionLocation> =>
+				h.realLocation ? actual.selectTuiSessionById(...args) : h.location,
+		),
+	};
+});
 vi.mock("../src/experimental/durable-tui/session-meta.ts", () => ({
 	readMeta: vi.fn(async () => ({})),
 	setCurrentTuiSessionId: vi.fn(),
@@ -738,5 +754,125 @@ describe("durable-tui facade import seeding", () => {
 		expect(h.rootEntries).toEqual([]);
 		expect(created.session.sessionManager.getSessionId()).toBe(SESSION_ID_A);
 		expect(created.session.sessionManager.getBranch()).toEqual([]);
+	});
+});
+
+describe("durable-tui facade close and failed creation cleanup", () => {
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+	beforeEach(() => {
+		process.env.PI_CODING_AGENT_DIR = makeTempDir();
+		h.realLocation = true;
+	});
+
+	afterEach(() => {
+		h.realLocation = false;
+		if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	});
+
+	async function openRealFacade(
+		cwd: string,
+		options: Partial<DurableTuiSessionFacadeOptions> = {},
+		prepare?: () => void,
+	): Promise<{ created: DurableTuiSessionFacade; directory: string }> {
+		const realCwd = realpathSync(cwd);
+		const placeholder: TuiSessionLocation = {
+			id: "placeholder",
+			directory: join(cwd, "placeholder"),
+			database: join(cwd, "placeholder", "session.sqlite"),
+			cwd: realCwd,
+			created: true,
+			release: vi.fn(async () => undefined),
+		};
+		setupSession({ location: placeholder });
+		prepare?.();
+		const created = await createDurableTuiSession({ cwd, continueSession: false, ...options });
+		createdSessions.push(created);
+		return { created, directory: join(tuiSessionsRoot(realCwd), created.locationId) };
+	}
+
+	test("concurrent close calls share one in-flight promise and release the directory lock", async () => {
+		const cwd = makeTempDir();
+		let openGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			openGate = resolve;
+		});
+		const { created, directory } = await openRealFacade(cwd, {}, () => {
+			const harness = h.harness as { close: ReturnType<typeof vi.fn> };
+			harness.close = vi.fn(async () => {
+				await gate;
+			});
+		});
+		expect(existsSync(`${directory}.lock`)).toBe(true);
+
+		const first = created.close();
+		const second = created.close();
+		expect(second).toBe(first);
+		let settled = false;
+		void first.then(() => {
+			settled = true;
+		});
+		await Promise.resolve();
+		expect(settled).toBe(false);
+
+		openGate?.();
+		await Promise.all([first, second]);
+		expect(existsSync(`${directory}.lock`)).toBe(false);
+		expect(existsSync(directory)).toBe(true);
+
+		const reopened = await openRealFacade(cwd, { sessionId: created.locationId });
+		expect(reopened.created.locationId).toBe(created.locationId);
+	});
+
+	test("a post-create failure removes the new session directory and continue skips it", async () => {
+		const cwd = makeTempDir();
+		await expect(
+			openRealFacade(cwd, {}, () => {
+				const root = h.root as { watch: ReturnType<typeof vi.fn> };
+				root.watch = vi.fn(async () => {
+					throw new Error("watch boom");
+				});
+			}),
+		).rejects.toThrow("watch boom");
+
+		const root = tuiSessionsRoot(realpathSync(cwd));
+		expect(readdirSync(root)).toEqual([]);
+		await expect(selectTuiSession(cwd, true)).rejects.toThrow("No durable-tui session exists");
+	});
+
+	test("a post-create failure on an existing session directory keeps the directory", async () => {
+		const cwd = makeTempDir();
+		const { created, directory } = await openRealFacade(cwd);
+		await created.close();
+		createdSessions.pop();
+
+		await expect(
+			openRealFacade(cwd, { sessionId: created.locationId }, () => {
+				const root = h.root as { watch: ReturnType<typeof vi.fn> };
+				root.watch = vi.fn(async () => {
+					throw new Error("watch boom");
+				});
+			}),
+		).rejects.toThrow("watch boom");
+
+		expect(existsSync(directory)).toBe(true);
+		expect(existsSync(`${directory}.lock`)).toBe(false);
+		const reopened = await selectTuiSessionById(cwd, created.locationId);
+		expect(reopened.id).toBe(created.locationId);
+		expect(reopened.created).toBe(false);
+		await reopened.release();
+	});
+
+	test("a failing close step rejects close while still releasing the directory lock", async () => {
+		const cwd = makeTempDir();
+		const { created, directory } = await openRealFacade(cwd);
+		const harness = h.harness as { close: ReturnType<typeof vi.fn> };
+		harness.close.mockRejectedValueOnce(new Error("harness close boom"));
+
+		await expect(created.close()).rejects.toThrow("harness close boom");
+		createdSessions.pop();
+		expect(existsSync(`${directory}.lock`)).toBe(false);
+		expect(existsSync(directory)).toBe(true);
 	});
 });

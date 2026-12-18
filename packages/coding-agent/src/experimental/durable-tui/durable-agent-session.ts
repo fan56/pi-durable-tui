@@ -94,7 +94,7 @@ import type {
 	SeedAgentConfig,
 } from "./session-import-types.ts";
 import { verifyImport, writeImportPlan } from "./session-import-write.ts";
-import { selectTuiSession, selectTuiSessionById } from "./session-location.ts";
+import { discardCreatedLocation, selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
 import { createStableToolBridge } from "./tool-bridge.ts";
@@ -151,6 +151,8 @@ export interface DurableTuiSession {
 	/** A factory that throws: /new, /resume, /fork, and import stay out of v0.1 scope. */
 	throwingRuntimeFactory: () => Promise<never>;
 	close(): Promise<void>;
+	/** Delete this facade's directory when this facade created it (WP4b). */
+	discardCreated?(): Promise<void>;
 }
 
 /** One queued input plus the submission handle that can withdraw it and its queue mirror linkage. */
@@ -170,6 +172,7 @@ export async function createDurableTuiSession(
 			? await selectTuiSession(options.cwd, options.continueSession === true)
 			: await selectTuiSessionById(options.cwd, options.sessionId);
 	let closed = false;
+	let closePromise: Promise<void> | undefined;
 	let target: AgentSession | undefined;
 	let harnessClose: (() => Promise<void>) | undefined;
 	let envsCleanup: (() => Promise<void>) | undefined;
@@ -1632,7 +1635,7 @@ export async function createDurableTuiSession(
 			},
 			dispose: (): void => {
 				session.dispose();
-				void closeDurable();
+				void closeDurable().catch((error) => console.error("[durable-tui] close failed:", error));
 			},
 		};
 		const proxy = new Proxy(session, {
@@ -1668,21 +1671,29 @@ export async function createDurableTuiSession(
 			extensionRuntime.setActiveTools = (toolNames) => proxy.setActiveToolsByName(toolNames);
 		}
 
-		async function closeDurable(): Promise<void> {
-			if (closed) return;
+		function closeDurable(): Promise<void> {
+			if (closePromise !== undefined) return closePromise;
 			closed = true;
-			for (const step of [
-				() => watch.stop(),
-				() => harness.close(context),
-				() => envs.cleanup(context),
-				() => location.release(),
-			]) {
-				try {
-					await step();
-				} catch (error) {
-					console.error("[durable-tui] close step failed:", error);
+			closePromise = (async () => {
+				const errors: unknown[] = [];
+				const steps: [string, () => unknown][] = [
+					["watch.stop", () => watch.stop()],
+					["harness.close", () => harness.close(context)],
+					["envs.cleanup", () => envs.cleanup(context)],
+					["location.release", () => location.release()],
+				];
+				for (const [label, step] of steps) {
+					try {
+						await step();
+					} catch (error) {
+						errors.push(error);
+						console.error(`[durable-tui] close step ${label} failed:`, error);
+					}
 				}
-			}
+				if (errors.length === 1) throw errors[0];
+				if (errors.length > 1) throw new AggregateError(errors, "durable-tui: session close failed");
+			})();
+			return closePromise;
 		}
 
 		// Recovered work from an interrupted turn continues now.
@@ -1709,15 +1720,37 @@ export async function createDurableTuiSession(
 			},
 			throwingRuntimeFactory,
 			close: closeDurable,
+			discardCreated: async (): Promise<void> => {
+				await discardCreatedLocation(location);
+			},
 		};
 	} catch (error) {
 		// Best-effort teardown: a later step may have failed after the harness opened.
 		if (!closed) {
 			closed = true;
-			await target?.dispose();
-			await envsCleanup?.().catch(() => {});
-			await harnessClose?.().catch(() => {});
-			await location.release().catch(() => {});
+			const teardownSteps: [string, (() => unknown) | undefined][] = [
+				["session dispose", target === undefined ? undefined : () => target?.dispose()],
+				["envs cleanup", envsCleanup],
+				["harness close", harnessClose],
+				["location release", () => location.release()],
+			];
+			for (const [label, step] of teardownSteps) {
+				if (step === undefined) continue;
+				try {
+					await step();
+				} catch (teardownError) {
+					console.error(`[durable-tui] ${label} failed during create failure teardown:`, teardownError);
+				}
+			}
+		} else if (closePromise !== undefined) {
+			await closePromise.catch((closeError) => console.error("[durable-tui] close failed:", closeError));
+		}
+		if (location.created) {
+			try {
+				await discardCreatedLocation(location);
+			} catch (discardError) {
+				console.error("[durable-tui] discarding created session failed:", discardError);
+			}
 		}
 		throw error;
 	}

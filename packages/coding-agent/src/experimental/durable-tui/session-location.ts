@@ -3,8 +3,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, renameSync, statSync } from "node:fs";
-import { mkdir, readdir, realpath, stat } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { lockSessionDirectory } from "./lock.ts";
 
@@ -90,6 +90,37 @@ export async function selectTuiSessionById(cwdInput: string, sessionId: string):
 		throw new Error(`durable-tui: no session ${sessionId} for ${cwd}`);
 	}
 	return lockLocation(cwd, directory, false);
+}
+
+const SESSION_DIRECTORY_ID = /^\d{13}-[0-9a-f-]{36}$/u;
+const SESSION_PARTITION_ID = /^[0-9a-f]{24}$/u;
+
+/**
+ * Delete a session directory this process created, after its lock is released
+ * (ticket 016 §4.0). Refuses anything outside the durable-tui-sessions root,
+ * any directory whose name is not a session id, and any existing location.
+ */
+export async function discardCreatedLocation(location: TuiSessionLocation): Promise<void> {
+	if (!location.created) return;
+	const root = join(getAgentDir(), "experimental", "durable-tui-sessions");
+	const directory = resolve(location.directory);
+	const relativePath = relative(root, directory);
+	const segments = relativePath.split(sep);
+	if (
+		relativePath.length === 0 ||
+		relativePath === ".." ||
+		relativePath.startsWith(`..${sep}`) ||
+		isAbsolute(relativePath) ||
+		segments.length !== 2 ||
+		!SESSION_PARTITION_ID.test(segments[0] ?? "") ||
+		!SESSION_DIRECTORY_ID.test(segments[1] ?? "") ||
+		segments[1] !== location.id
+	) {
+		throw new Error(
+			`durable-tui: refusing to discard session directory outside the sessions root: ${location.directory}`,
+		);
+	}
+	await rm(directory, { recursive: true, force: true });
 }
 
 async function lockLocation(cwd: string, directory: string, created: boolean): Promise<TuiSessionLocation> {
