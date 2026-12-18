@@ -197,6 +197,10 @@ export class DurableEventAdapter {
 						this.turnMessage = message;
 					}
 				} else {
+					// The committed entry is authoritative: the stored partial can
+					// lag it (a fast tool round settles before the last args
+					// commit reaches pi.live.generation).
+					this.partial.content = cloneValue(message.content);
 					events.push(...this.closeStreamingBlocks());
 					this.turnMessage = message;
 				}

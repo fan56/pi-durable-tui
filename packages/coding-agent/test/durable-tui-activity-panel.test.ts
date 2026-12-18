@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext } from "../src/core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ToolRendererResolver } from "../src/core/extensions/types.ts";
 import activityPanelExtension from "../src/experimental/durable-tui/activity-panel.ts";
+import { DurableEventAdapter } from "../src/experimental/durable-tui/event-adapter.ts";
 
 type Handler<E> = (event: E, ctx: ExtensionContext) => unknown;
 type AnyHandler = Handler<never>;
@@ -42,13 +43,16 @@ function harness(settings: Record<string, unknown>, options: { commands?: Comman
 	const registeredCommands = new Map<string, CommandHandler>();
 	const getSettings = vi.fn(() => settings);
 	const getCommands = vi.fn(() => options.commands ?? []);
+	const toolRenderers: ToolRendererResolver[] = [];
 	const notify = vi.fn();
 	const api = {
 		on: (event: string, handler: Handler<never>) => {
 			handlers.set(event, handler);
 			return () => handlers.delete(event);
 		},
-		registerToolRenderer: vi.fn(),
+		registerToolRenderer: (resolver: ToolRendererResolver) => {
+			toolRenderers.push(resolver);
+		},
 		registerCommand: (name: string, command: { handler: CommandHandler }) => {
 			registeredCommands.set(name, command.handler);
 		},
@@ -87,7 +91,18 @@ function harness(settings: Record<string, unknown>, options: { commands?: Comman
 		);
 	};
 	const runCommand = (args: string): Promise<void> => registeredCommands.get("activity")!(args, ctx);
-	return { ctx, handlers, getSettings, getCommands, hiddenLabels, notify, render, update, runCommand };
+	return {
+		ctx,
+		handlers,
+		getSettings,
+		getCommands,
+		hiddenLabels,
+		notify,
+		render,
+		update,
+		runCommand,
+		toolRenderers,
+	};
 }
 
 describe("durable-tui activity panel thinking yield", () => {
@@ -302,6 +317,86 @@ describe("durable-tui activity panel thinking yield", () => {
 		expect((JSON.parse(readFileSync(configPath(), "utf8")) as { thinking?: unknown }).thinking).toBe("activity");
 		update("thinking_delta", "more thought");
 		expect(render(40).length).toBe(7);
+	});
+
+	test("transcript audit line keeps the full args of a fast tool settled in one view", () => {
+		const { toolRenderers } = harness({ hideThinkingBlock: true });
+		const renderers = toolRenderers[0]!("bash", () => undefined);
+		expect(renderers).toBeDefined();
+
+		const adapter = new DurableEventAdapter();
+		const makeView = (entries: unknown[], docs: Record<string, unknown> = {}) =>
+			({ conversation: { id: "c1" }, entries, docs }) as unknown as Parameters<DurableEventAdapter["translate"]>[0];
+		const run = { taskId: "t1", inputs: [], turns: 0 };
+		const partialMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo V2" } }],
+			timestamp: "",
+		};
+		const finalMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo V2A-TOOL-OK" } }],
+			timestamp: "",
+		};
+		const resultMessage = {
+			role: "toolResult",
+			content: [{ type: "text", text: "V2A-TOOL-OK\n" }],
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+		};
+		const events = [
+			...adapter.translate(makeView([])).events,
+			...adapter.translate(
+				makeView([], {
+					"pi.live": { run, generation: { attempt: 1, message: partialMessage } },
+				}),
+			).events,
+			...adapter.translate(
+				makeView(
+					[
+						{ id: "e1", kind: "pi.assistant", model: [finalMessage] },
+						{ id: "e2", kind: "pi.tool-result", model: [resultMessage] },
+					],
+					{
+						"pi.live": {
+							run,
+							tools: [{ callId: "tc1", name: "bash", status: "done", entry: "e2" }],
+						},
+					},
+				),
+			).events,
+		];
+
+		// Mirror how ToolExecutionComponent takes new toolCall args from
+		// message_update; tool_execution_start only seeds a missing component.
+		let componentArgs: unknown;
+		let componentCreated = false;
+		let auditLine = "";
+		for (const event of events as Array<Record<string, unknown>>) {
+			if (event.type === "message_update") {
+				const message = event.message as { content?: Array<{ type?: string; arguments?: unknown }> } | undefined;
+				for (const content of message?.content ?? []) {
+					if (content.type !== "toolCall") continue;
+					componentArgs = content.arguments;
+					componentCreated = true;
+				}
+			} else if (event.type === "tool_execution_start") {
+				if (!componentCreated) {
+					componentArgs = event.args;
+					componentCreated = true;
+				}
+			} else if (event.type === "tool_execution_end") {
+				const component = renderers!.renderResult!(
+					event.result as never,
+					{ expanded: false, isPartial: false },
+					THEME as never,
+					{ args: componentArgs } as never,
+				);
+				auditLine = component.render(120).join("\n");
+			}
+		}
+		expect(auditLine).toContain("✓ bash · echo V2A-TOOL-OK");
 	});
 
 	test("config file: missing thinking field defaults to auto and thinking=off forces tool-only", async () => {

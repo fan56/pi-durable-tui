@@ -419,6 +419,52 @@ describe("DurableEventAdapter", () => {
 		expect(second.appendedEntries.map((entry) => entry.id)).toEqual(["s1", "c1", "e1"]);
 	});
 
+	test("a fast tool settled in one view emits final toolcall_end arguments from the committed entry", () => {
+		const adapter = new DurableEventAdapter();
+		const partialArgs = { command: "echo V2" };
+		const finalArgs = { command: "echo V2A-TOOL-OK" };
+		const streamedPartial = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: partialArgs }],
+			timestamp: "",
+		};
+		const finalMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: finalArgs }],
+			timestamp: "",
+		};
+		const resultMessage = {
+			role: "toolResult",
+			content: [{ type: "text", text: "V2A-TOOL-OK\n" }],
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+		};
+		const resultEntry = { id: "e2", kind: "pi.tool-result", model: [resultMessage] } as unknown as EntryRecord;
+		const events = translateViews(adapter, [
+			view([]),
+			view([], live({ run: { ...RUN }, generation: { attempt: 1, message: streamedPartial } })),
+			// The assistant entry and the done slot arrive together: no separate
+			// running view ever showed the final arguments.
+			view(
+				[assistantEntry("e1", finalMessage), resultEntry],
+				live({ run: { ...RUN }, tools: [{ callId: "tc1", name: "bash", status: "done", entry: "e2" }] }),
+			),
+		]);
+		const toolcallEnd = events.find(
+			(event) =>
+				event.type === "message_update" &&
+				(event.assistantMessageEvent as AnyEvent | undefined)?.type === "toolcall_end",
+		);
+		expect(toolcallEnd).toBeDefined();
+		const endMessage = toolcallEnd!.message as {
+			content: Array<{ type?: string; arguments?: unknown }>;
+		};
+		expect(endMessage.content[0]!.arguments).toEqual(finalArgs);
+		const start = events.find((event) => event.type === "tool_execution_start");
+		expect(start!.args).toEqual(finalArgs);
+	});
+
 	test("a real compaction summary in a live run emits no message events", () => {
 		const adapter = new DurableEventAdapter();
 		adapter.translate(view([]));
