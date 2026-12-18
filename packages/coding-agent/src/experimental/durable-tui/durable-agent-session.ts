@@ -434,8 +434,14 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			extensionRunner: session.extensionRunner,
 			prompt: promptOverride,
 			runState,
-			steeringMessages: internals.steeringMessages,
-			followUpMessages: internals.followUpMessages,
+			// Read the session's mirror arrays on every access: clearQueue()
+			// replaces them instead of mutating them in place.
+			get steeringMessages(): string[] {
+				return internals.steeringMessages;
+			},
+			get followUpMessages(): string[] {
+				return internals.followUpMessages;
+			},
 			emitQueueUpdate: () => internals.emitQueueUpdate(),
 			recordTitle,
 			pendingQueuedInputs,
@@ -713,7 +719,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			const requestedContinue = result.continue === true;
 			const pendingInputs = pendingQueuedTexts().length > 0;
 			const shouldContinue = requestedContinue || pendingInputs;
-			if (shouldContinue && !(boundaryDraftsCarryModelContext(entries) || pendingInputs)) {
+			if (shouldContinue && !buildBoundaryContext([]).canContinue) {
 				if (requestedContinue) {
 					reportBoundaryError("agent_before_settle requested continuation without runnable model context");
 				}
@@ -787,6 +793,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				// A visible custom message already materialized in memory must not
 				// replay through the adapter when its durable entry arrives.
 				const suppressedVisibleEchoes: PendingVisibleEcho[] = [];
+				const suppressedDurableEntries = new Set<string>();
 				for (const entry of step.appendedEntries) {
 					if (entry.kind !== "tui.custom-message") continue;
 					const data = entry.data;
@@ -805,6 +812,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					);
 					if (index === -1) continue;
 					pendingVisibleEchoes.splice(index, 1);
+					suppressedDurableEntries.add(String(entry.id));
 					suppressedVisibleEchoes.push({ customType, timestamp: source.timestamp, contentKey });
 				}
 				if (suppressedVisibleEchoes.length > 0) {
@@ -870,12 +878,27 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						}
 					}
 				}
+				// The adapter emits deep copies of durable records, so match each
+				// message_end to the next appended entry by content and order
+				// instead of object identity.
+				let durableEntryCursor = 0;
+				const takeDurableEntry = (message: unknown): EntryRecord | undefined => {
+					for (let index = durableEntryCursor; index < step.appendedEntries.length; index++) {
+						const candidate = step.appendedEntries[index];
+						if (candidate === undefined || suppressedDurableEntries.has(String(candidate.id))) continue;
+						if (durableEntryMatchesMessage(candidate, message)) {
+							durableEntryCursor = index + 1;
+							return candidate;
+						}
+					}
+					return undefined;
+				};
 				for (const event of events) {
 					await internals.ingestAgentEvent(event);
 					if (event.type === "message_end") {
 						// Keep durable entry ids resolvable to session entry ids
 						// (compaction heads reference them).
-						const durable = step.appendedEntries.find((candidate) => candidate.model?.[0] === event.message);
+						const durable = takeDurableEntry(event.message);
 						if (durable !== undefined) {
 							const sessionId = internals.sessionEntryIdOf(event.message);
 							if (sessionId !== undefined) {
@@ -1409,9 +1432,13 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 				context,
 			);
 		} catch (error) {
-			// Roll back the queue mirror: nothing was admitted.
-			const index = mirror[mirrorIndex] === text ? mirrorIndex : mirror.lastIndexOf(text);
-			if (index !== -1 && mirror[index] === text) mirror.splice(index, 1);
+			// Roll back the queue mirror: nothing was admitted. Re-read the
+			// current array in case clearQueue replaced it while submitting.
+			const current = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
+			if (current === mirror) {
+				const index = current[mirrorIndex] === text ? mirrorIndex : current.lastIndexOf(text);
+				if (index !== -1 && current[index] === text) current.splice(index, 1);
+			}
 			deps.emitQueueUpdate();
 			throw error;
 		}
@@ -1717,8 +1744,50 @@ function branchToContextMessages(entries: readonly SessionEntry[]): AgentMessage
 	return messages;
 }
 
-function boundaryDraftsCarryModelContext(drafts: readonly SessionBoundaryDraft[]): boolean {
-	return drafts.some((draft) => draft.type === "custom_message" && draft.content.length > 0);
+/** Whether an appended durable entry produced the given message_end payload (possibly a clone). */
+function durableEntryMatchesMessage(entry: EntryRecord, message: unknown): boolean {
+	if (entry.kind === "tui.custom-message") {
+		const data = entry.data;
+		if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
+		const record = data as { customType?: unknown; display?: unknown; details?: unknown };
+		if (typeof record.customType !== "string" || record.display !== true) return false;
+		const source = entry.model?.[0];
+		if (source === undefined) return false;
+		const content = (source as { content?: unknown }).content;
+		if (typeof content !== "string" && !Array.isArray(content)) return false;
+		const candidate = message as {
+			role?: unknown;
+			customType?: unknown;
+			content?: unknown;
+			display?: unknown;
+			details?: unknown;
+		};
+		return (
+			candidate.role === "custom" &&
+			candidate.customType === record.customType &&
+			candidate.display === true &&
+			sameJson(candidate.content, content) &&
+			sameJson(candidate.details, record.details)
+		);
+	}
+	const source = entry.model?.[0];
+	if (source === undefined) return false;
+	const role = (source as { role?: unknown }).role;
+	if (role === "system") return false;
+	const candidate = message as { role?: unknown; content?: unknown };
+	if (candidate.role !== role) return false;
+	if (role === "user" && typeof (source as { content?: unknown }).content === "string") {
+		return sameJson(candidate.content, [{ type: "text", text: (source as { content: string }).content }]);
+	}
+	return sameJson(source, message);
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+	try {
+		return JSON.stringify(left) === JSON.stringify(right);
+	} catch {
+		return false;
+	}
 }
 
 function isConversationBusyError(error: unknown): boolean {

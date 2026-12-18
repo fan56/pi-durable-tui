@@ -135,6 +135,7 @@ class FakeFacadeSession {
 	_steeringMessages: string[] = [];
 	_followUpMessages: string[] = [];
 	_entryIdsByMessage = new WeakMap<object, string>();
+	_entryCount = 0;
 	isIdle = true;
 	isCompacting = false;
 	model: unknown = undefined;
@@ -142,7 +143,15 @@ class FakeFacadeSession {
 	stableInfos: ToolInfo[] = [];
 	_emit = vi.fn();
 	_emitQueueUpdate = vi.fn();
-	_handleAgentEvent = vi.fn(async (_event: unknown) => undefined);
+	_handleAgentEvent = vi.fn(async (event: unknown) => {
+		if (typeof event === "object" && event !== null && (event as { type?: unknown }).type === "message_end") {
+			const message = (event as { message?: unknown }).message;
+			if (typeof message === "object" && message !== null) {
+				this._entryCount++;
+				this._entryIdsByMessage.set(message, `session-${this._entryCount}`);
+			}
+		}
+	});
 	_tryExecuteExtensionCommand = vi.fn(async (_text: string) => false);
 	_runInputHandlers = vi.fn(async (text: string) => ({ text, images: undefined }));
 	dispose = vi.fn(async () => undefined);
@@ -178,6 +187,23 @@ class FakeFacadeSession {
 	}
 	getToolDefinition(): undefined {
 		return undefined;
+	}
+	get pendingMessageCount(): number {
+		return this._steeringMessages.length + this._followUpMessages.length;
+	}
+	getSteeringMessages(): readonly string[] {
+		return this._steeringMessages;
+	}
+	getFollowUpMessages(): readonly string[] {
+		return this._followUpMessages;
+	}
+	clearQueue(): { steering: string[]; followUp: string[] } {
+		const steering = [...this._steeringMessages];
+		const followUp = [...this._followUpMessages];
+		this._steeringMessages = [];
+		this._followUpMessages = [];
+		this._emitQueueUpdate();
+		return { steering, followUp };
 	}
 	getContextUsage(): { tokens: number } {
 		return { tokens: 42 };
@@ -249,6 +275,21 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 				timestamp: "",
 				message: { role: "assistant", content: [{ type: "text", text: "done" }] },
 			},
+			...[...entries.values()].map((entry) => {
+				if (entry.type === "custom_message") {
+					return {
+						type: "custom_message",
+						id: entry.id,
+						parentId: "m1",
+						timestamp: "2026-01-01T00:00:00.000Z",
+						customType: entry.customType,
+						content: entry.content,
+						display: entry.display,
+						...(entry.details === undefined ? {} : { details: entry.details }),
+					};
+				}
+				return entry;
+			}),
 		]),
 	};
 	h.sessionManager = sessionManager;
@@ -264,6 +305,7 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 		wait: vi.fn(async () => ({})),
 		abort: vi.fn(async () => "aborted" as const),
 	};
+	let submissionCount = 0;
 	const root = {
 		id: "conv-1",
 		configure: vi.fn(async (change: { tools?: { remove?: readonly { name: string }[] } }) => {
@@ -283,7 +325,8 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 		})),
 		submit: vi.fn(async (draft: SubmissionDraft, _context: Context) => {
 			submitted.push(draft);
-			return submission as unknown as Submission;
+			submissionCount++;
+			return { ...submission, id: `sub-${submissionCount}` } as unknown as Submission;
 		}),
 		abort: vi.fn(async () => undefined),
 		compact: vi.fn(async () => "task-1"),
@@ -599,6 +642,44 @@ describe("durable-tui facade compaction events", () => {
 			willRetry: false,
 			fromExtension: false,
 		});
+	});
+
+	test("resolves compaction heads through cloned adapter messages", async () => {
+		const { sessionManager } = await setupFacade();
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const messageEntry = {
+			id: "durable-entry-1",
+			kind: "pi.assistant",
+			model: [
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "earlier answer" }],
+					timestamp: 10,
+				},
+			],
+		};
+		const liveDocs = { "pi.live": { run: {} } };
+		callback({ kind: "value", value: { docs: {}, entries: [] } });
+		callback({ kind: "value", value: { docs: liveDocs, entries: [messageEntry] } });
+		await vi.waitFor(() => expect(h.session).toBeDefined());
+		callback({
+			kind: "value",
+			value: {
+				docs: liveDocs,
+				entries: [
+					messageEntry,
+					{
+						id: "durable-compaction-1",
+						kind: "pi.compaction",
+						head: "durable-entry-1",
+						data: { reason: "threshold" },
+					},
+				],
+			},
+		});
+
+		await vi.waitFor(() => expect(sessionManager.appendCompaction).toHaveBeenCalledWith("", "session-1", 0));
 	});
 });
 
@@ -938,5 +1019,107 @@ describe("durable-tui facade agent_before_settle", () => {
 		expect(
 			afterEcho.filter(([event]) => event.type === "message_end" && event.message?.customType === "ctx"),
 		).toHaveLength(1);
+	});
+
+	test("continue: true is allowed when the final context ends in a tool result", async () => {
+		const { created, runner, root, sessionManager } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		sessionManager.getBranch.mockReturnValue([
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "",
+				message: { role: "user", content: [{ type: "text", text: "run" }] },
+			},
+			{
+				type: "message",
+				id: "m2",
+				parentId: "m1",
+				timestamp: "",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }],
+				},
+			},
+			{
+				type: "message",
+				id: "m3",
+				parentId: "m2",
+				timestamp: "",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "read",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+				},
+			},
+		]);
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(root.submit).toHaveBeenCalledWith({ type: "continue" }, BACKGROUND_CONTEXT));
+		expect(runner.emitError).not.toHaveBeenCalled();
+		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(created.session.isStreaming).toBe(true);
+	});
+
+	test("queued input after clearQueue updates the current mirror and satisfies the boundary gate", async () => {
+		const { created, runner, root, session } = await setupFacade();
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		await vi.waitFor(() => expect(created.session.isStreaming).toBe(true));
+
+		created.session.clearQueue();
+		await created.session.followUp("after clear");
+
+		expect(session._followUpMessages).toEqual(["after clear"]);
+		expect(session._steeringMessages).toEqual([]);
+		expect(created.session.pendingMessageCount).toBe(1);
+		expect(created.session.getFollowUpMessages()).toEqual(["after clear"]);
+
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(root.submit).toHaveBeenCalledWith({ type: "continue" }, BACKGROUND_CONTEXT));
+		expect(runner.emitError).not.toHaveBeenCalled();
+	});
+
+	test("failed admission rolls the queue mirror back on the current array after clearQueue", async () => {
+		const { created, root, session } = await setupFacade();
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		await vi.waitFor(() => expect(created.session.isStreaming).toBe(true));
+
+		created.session.clearQueue();
+		await created.session.followUp("keep");
+		root.submit.mockRejectedValueOnce(new Error("admission rejected"));
+		await expect(created.session.followUp("rejected")).rejects.toThrow("admission rejected");
+
+		expect(session._followUpMessages).toEqual(["keep"]);
+		expect(created.session.pendingMessageCount).toBe(1);
 	});
 });

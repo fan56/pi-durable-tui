@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -17,6 +17,7 @@ import {
 	createRuntimeSeam,
 	type DurableFacadeRunState,
 	type DurableRuntimeSeamDeps,
+	type DurableTuiSession,
 } from "../src/experimental/durable-tui/durable-agent-session.ts";
 import { findInitialAgentModel } from "../src/experimental/durable-tui/harness-setup.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -328,6 +329,264 @@ describe("durable-tui facade prompt with a real durable harness", () => {
 			await expect(created.session.prompt("Reply with exactly GATES-PRINT-OK")).rejects.toThrow(
 				"No API key found for the selected model.\n\nUse /login to log into a provider via OAuth or API key.",
 			);
+		} finally {
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+async function createFauxFacade(
+	responses: FauxResponseStep[],
+): Promise<{ created: DurableTuiSession; session: AgentSession; dir: string; faux: ReturnType<typeof fauxProvider> }> {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-mirror-"));
+	const sessionDir = join(dir, "session");
+	mkdirSync(sessionDir, { recursive: true });
+	const faux = fauxProvider();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	faux.setResponses(responses);
+	const fauxModel = models.getModel("faux", "faux-1");
+	if (fauxModel === undefined) throw new Error("faux model missing");
+	const modelRuntime = getModelRuntime(await createInMemoryModelRegistry(AuthStorage.inMemory()));
+	h.location = { ...h.location, cwd: dir, directory: sessionDir, database: join(sessionDir, "session.sqlite") };
+	h.registry = createRegistry();
+	h.services = {
+		cwd: dir,
+		agentDir: sessionDir,
+		modelRuntime: models,
+		settingsManager: {
+			getRetrySettings: () => ({ maxRetries: 0 }),
+			getCompactionSettings: () => ({}),
+			getSteeringMode: () => "one-at-a-time",
+			getFollowUpMode: () => "one-at-a-time",
+		},
+		resourceLoader: {
+			getSkills: () => ({ skills: [], diagnostics: [] }),
+			getPrompts: () => ({ prompts: [], diagnostics: [] }),
+		},
+		diagnostics: [],
+	};
+	h.sessionFactory = async (options: unknown) => {
+		const { sessionManager } = options as { sessionManager: SessionManager };
+		return new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				streamFn: streamSimple,
+				initialState: {
+					model: fauxModel,
+					systemPrompt: "You are a helpful assistant.",
+					tools: [],
+					thinkingLevel: "off",
+				},
+			}),
+			sessionManager,
+			settingsManager: SettingsManager.inMemory(),
+			cwd: dir,
+			modelRuntime,
+			resourceLoader: createTestResourceLoader(),
+		});
+	};
+	const created = await createDurableTuiSession({ cwd: dir, continueSession: false });
+	return { created, session: h.session as AgentSession, dir, faux };
+}
+
+describe("durable-tui facade: queue mirror cleanup through the AgentSession event path", () => {
+	test("user message_start clears the queue mirror, pending count, and emits queue_update", async () => {
+		let reachedResolve!: () => void;
+		const reached = new Promise<void>((resolve) => {
+			reachedResolve = resolve;
+		});
+		const { created, session, dir } = await createFauxFacade([
+			(_request, options) => {
+				reachedResolve();
+				return new Promise((_, reject) => {
+					const signal = options?.signal;
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			},
+		]);
+		try {
+			const events: AgentSessionEvent[] = [];
+			created.session.subscribe((event) => events.push(event));
+			const promptPromise = created.session.prompt("start");
+			promptPromise.catch(() => undefined);
+			await reached;
+			await created.session.followUp("queued");
+			expect(created.session.getFollowUpMessages()).toEqual(["queued"]);
+			expect(created.session.pendingMessageCount).toBe(1);
+
+			// Simulate the adapter's user message_start flowing through the real
+			// AgentSession event handler (upstream dequeue path).
+			const raw = session as unknown as { _handleAgentEvent: (event: unknown) => Promise<void> };
+			await raw._handleAgentEvent({
+				type: "message_start",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "queued" }],
+					timestamp: Date.now(),
+				},
+			});
+
+			expect(created.session.getFollowUpMessages()).toEqual([]);
+			expect(created.session.getSteeringMessages()).toEqual([]);
+			expect(created.session.pendingMessageCount).toBe(0);
+			expect(
+				events.some(
+					(event) => event.type === "queue_update" && event.steering.length === 0 && event.followUp.length === 0,
+				),
+			).toBe(true);
+
+			await created.session.abort();
+			await promptPromise.catch(() => undefined);
+		} finally {
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a released queued input no longer continues an assistant-ending run without drafts", async () => {
+		let reachedResolve!: () => void;
+		const reached = new Promise<void>((resolve) => {
+			reachedResolve = resolve;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let extraRequests = 0;
+		const { created, session, dir } = await createFauxFacade([
+			async (_request, options) => {
+				reachedResolve();
+				const signal = options?.signal;
+				if (signal?.aborted) throw signal.reason;
+				await Promise.race([
+					released,
+					new Promise<never>((_, reject) => {
+						signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+					}),
+				]);
+				return fauxAssistantMessage("FINAL");
+			},
+			() => {
+				extraRequests++;
+				return fauxAssistantMessage("EXTRA");
+			},
+		]);
+		try {
+			const events: AgentSessionEvent[] = [];
+			created.session.subscribe((event) => events.push(event));
+			const promptPromise = created.session.prompt("start");
+			await reached;
+
+			const raw = session as unknown as {
+				_followUpMessages: string[];
+				_handleAgentEvent: (event: unknown) => Promise<void>;
+			};
+			raw._followUpMessages.push("placed queued input");
+			expect(created.session.pendingMessageCount).toBe(1);
+			await raw._handleAgentEvent({
+				type: "message_start",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "placed queued input" }],
+					timestamp: Date.now(),
+				},
+			});
+			expect(created.session.getFollowUpMessages()).toEqual([]);
+			expect(created.session.pendingMessageCount).toBe(0);
+
+			const emitError = vi.fn();
+			const runner = session.extensionRunner as unknown as {
+				hasHandlers: (eventType: string) => boolean;
+				emitBoundary: (event: unknown, buildContext: unknown) => Promise<unknown>;
+				emitError: (error: unknown) => void;
+			};
+			runner.hasHandlers = (eventType) => eventType === "agent_before_settle";
+			runner.emitBoundary = async () => ({
+				entries: [],
+				continue: true,
+				context: {
+					contextEntries: [],
+					contextMessages: [],
+					llmMessages: [],
+					pendingMessages: [],
+					canContinue: false,
+				},
+				valid: true,
+			});
+			runner.emitError = emitError;
+
+			release();
+			await promptPromise;
+			await vi.waitFor(() =>
+				expect(emitError).toHaveBeenCalledWith(
+					expect.objectContaining({
+						extensionPath: "<boundary>",
+						event: "agent_before_settle",
+						error: "agent_before_settle requested continuation without runnable model context",
+					}),
+				),
+			);
+			expect(extraRequests).toBe(0);
+			expect(events.filter((event) => event.type === "agent_settled")).toHaveLength(1);
+		} finally {
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("queued steer mirror stores expanded text and clears through the real adapter dequeue path", async () => {
+		let reachedResolve!: () => void;
+		const reached = new Promise<void>((resolve) => {
+			reachedResolve = resolve;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { created, dir } = await createFauxFacade([
+			async (_request, options) => {
+				reachedResolve();
+				const signal = options?.signal;
+				if (signal?.aborted) throw signal.reason;
+				await Promise.race([
+					released,
+					new Promise<never>((_, reject) => {
+						signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+					}),
+				]);
+				return fauxAssistantMessage("FIRST");
+			},
+			() => fauxAssistantMessage("SECOND"),
+		]);
+		try {
+			const skillPath = join(dir, "review.md");
+			writeFileSync(skillPath, "Check the diff.\n");
+			const resourceLoader = created.services.resourceLoader as unknown as {
+				getSkills: () => { skills: unknown[]; diagnostics: unknown[] };
+			};
+			resourceLoader.getSkills = () => ({
+				skills: [{ name: "review", filePath: skillPath, baseDir: dir }],
+				diagnostics: [],
+			});
+			const events: AgentSessionEvent[] = [];
+			created.session.subscribe((event) => events.push(event));
+			const promptPromise = created.session.prompt("start");
+			promptPromise.catch(() => undefined);
+			await reached;
+			await expect(created.session.steer("/skill:review queued")).resolves.toBe("queued");
+			const mirror = created.session.getSteeringMessages();
+			expect(mirror).toHaveLength(1);
+			expect(mirror[0]).toContain('<skill name="review"');
+			expect(mirror[0]).toContain("Check the diff.");
+			expect(mirror[0]).toContain("queued");
+
+			release();
+			await vi.waitFor(() => expect(created.session.getSteeringMessages()).toEqual([]), { timeout: 3000 });
+			expect(created.session.pendingMessageCount).toBe(0);
+			expect(events.some((event) => event.type === "queue_update" && event.steering.length === 0)).toBe(true);
+			await promptPromise.catch(() => undefined);
 		} finally {
 			await created.close();
 			rmSync(dir, { recursive: true, force: true });
