@@ -135,12 +135,13 @@ Verified against a real model:
 
 - `tool_result` 事件里的 `input` 是模型原始参数，不反映扩展改写或参数校验后的结果。
 - 非 `direct` 曝光的工具（`codemode` / `deferred` / `model-only`）按 `direct` 镜像进模型工具面：提示词会变大；`hidden` 工具跳过。
-- `agent_before_settle` 的上下文预览字段为空数组 / `false`。
 - 禁用某个扩展包不会屏蔽它提供的主题。
 - 运行中 `triggerTurn: false` 的 `sendMessage` 不在当前轮立即生效，而是在下一个上下文边界落地。
 - idle 状态下 `deliverAs: "nextTurn"` 的 `sendMessage` 写入上下文但不触发 run。
 - `context_with_system` 里系统消息的 `content` 为空，内容在 `sections` 字段（与原版形态不同）。
 - `--no-extensions` 与 `--with-extensions` 同时出现时以 `--no-extensions` 为准。
+- `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
+- 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
 
 ## Relationship to upstream
 

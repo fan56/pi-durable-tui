@@ -1,6 +1,6 @@
 # 014 — 差距修复并行开工：DurableRuntimeSeam 契约与全量加载共存规则
 
-日期：2026-12-18。状态：已按 oldfox 评审修订，并与已落地提交对齐；WP2a-2 / WP9 / WP11 进行中（本文只含契约与排期，不含实现代码）。
+日期：2026-12-18。状态：已按 oldfox 评审修订，并与已落地提交及修复后的实际行为对齐（见 §7；本文只含契约与排期，不含实现代码）。
 
 ## 1. 背景
 
@@ -17,18 +17,18 @@
 
 | # | 事实 | 出处 |
 | --- | --- | --- |
-| 1 | stable 的扩展事件 `tool_result` 只在 `AgentSession._afterToolCall` 里发；durable 引擎不走这里。fork 桥现已带 `hooks` 选项与 `afterTool`（WP3），facade 侧传入 hooks 的接线在 WP2a-2 进行中。 | core/agent-session.ts:772-812；fork/tool-bridge.ts:96-167 |
+| 1 | stable 的扩展事件 `tool_result` 只在 `AgentSession._afterToolCall` 里发；durable 引擎不走这里。fork 桥现已带 `hooks` 选项与 `afterTool`（WP3），facade 侧传入 hooks 的接线已落地（WP2a-2，a656a4555）。 | core/agent-session.ts:772-812；fork/tool-bridge.ts:96-167 |
 | 2 | durable `afterTool` 钩子签名是 `(call, result: ToolExecutionResult, api, context) => ToolExecutionResult \| undefined`；`isPark = kind !== undefined`（parks.ts:7-11）。合法 park 直接返回、不经 `afterTool`；非法 park 变成 `invalid_park` 错误结果后才经 `afterTool`。harness 自写的错误结果（`tool_unavailable` / `invalid_arguments` / `blocked` / `invalid_park`）经 `afterTool`；但 `interrupted` / `restart_limit` / `aborted` / `abandoned` 可能跳过钩子（`settleFromSlot` 无 hooks 时）。 | harness/types.ts:1245-1250；harness/tool.ts:267-326、423-430、676-688、1109-1148、1192-1216；harness/parks.ts:7-11 |
 | 3 | durable `beforeTool` 收到的是每钩一份的 `{ ...call, arguments: args }`，返回 `{ arguments?, block?, sleep? }`；首个 `block` 或 `sleep` 停链；改写后的参数**会重新校验**。stable 的 `tool_call` 是同一引用原地改写且**不重校验**。 | harness/tool.ts:205-224；core/extensions/types.ts:1302-1303 |
 | 4 | `ToolPark` 是 tagged union（`kind: "sleep" \| "wait"`），结果没有 `kind`（`kind?: never`）。`isPark` 以 `kind !== undefined` 判定。 | harness/types.ts:217-284；harness/parks.ts:5-8 |
-| 5 | facade 的 `prompt` 覆盖绕开 `_prepareRun`，因此 `before_agent_start` 不发。`extensionRunner.emitBeforeAgentStart` 是公开方法。 | fork/durable-agent-session.ts:427-461；core/agent-session.ts:2057-2108；core/extensions/runner.ts:1440-1490 |
+| 5 | facade 的 `prompt`/`steer`/`followUp` 在 idle 起点调用公开的 `extensionRunner.emitBeforeAgentStart` 发出 `before_agent_start`（WP2a-2，a656a4555；顺序与落地形态见 4.5）。 | fork/durable-agent-session.ts:297-339、380-395；core/agent-session.ts:2057-2108；core/extensions/runner.ts:1440-1490 |
 | 6 | 上游 `sendUserMessage` 的实现就是 `this.prompt(...)`；runner 通过 `bindCore` 把 `pi.sendMessage` / `pi.sendUserMessage` 绑到**真实 session（target）**。所以只覆盖 facade 代理上的 `prompt` 不够，`pi.sendUserMessage` 会落到基类 `prompt`，点亮永不运行的进程内 agent。fork 现在把两者都换成抛错。 | core/agent-session.ts:2619-2649、3629-3648；core/extensions/runner.ts:422-449；fork/headless-session.ts:118-134 |
 | 7 | 上游 `sendCustomMessage` 四种情况：streaming 时入队（`deliverAs` 决定 steer/followUp）；`deliverAs:"nextTurn"` 挂到下一次 run；idle + `triggerTurn` 起新 run；idle 且无 trigger 只追加。 | core/agent-session.ts:2547-2583 |
 | 8 | durable **没有 custom 角色消息**的模型侧表示（`packages/durable/src` 内无 `customType` / `role: "custom"` 处理）。可用的载体：`input` 提交可带应用 `entry: { kind, data }`（其模型消息仍是 user 消息）；`write` 提交里只有 `kind`+`data` 的条目**即时追加**，带 `model` 的条目按上下文边界放置。`pi.` 前缀的 kind 保留给核心。 | harness/types.ts:68-131；harness/submissions.ts:126-136；`Conversation.submit` 注释 types.ts:955-962 |
 | 9 | `pi.appendEntry` 的上游绑定是「写内存 SessionManager + 发 `entry_appended`」，不落 durable sqlite。fork 的回放器把未知 kind 的条目丢弃。 | core/agent-session.ts:3649-3655；fork/transcript-rebuild.ts:91-94 |
-| 10 | durable `AgentChange.tools` 有数组形态与 `{ remove }` 形态，`modelTools` 有 `{ add, remove }`。fork 的 `setActiveToolsByName` 只用 `{ remove }`；`getAllTools` 覆盖只回 name/description/parameters。 | harness/types.ts:623-634；fork/durable-agent-session.ts:604-626 |
-| 11 | facade 对带图片的 `prompt` 主动抛错，文案说的是 "upstream tools/read limitation"（工具结果图片）。durable 的 `UserInput = UserMessage["content"]`，类型上接受含 image 的数组。 | fork/durable-agent-session.ts:428-430；harness/types.ts:68 |
-| 12 | `expandPromptTemplate` 公开；`_expandSkillCommand` 是 private。facade 的 prompt/steer/followUp 都没做 skill 与模板展开。 | core/agent-session.ts:123、2281-2309、2386-2410；fork/durable-agent-session.ts:445-477 |
+| 10 | durable `AgentChange.tools` 有数组形态与 `{ remove }` 形态，`modelTools` 有 `{ add, remove }`。fork 的 `setActiveToolsByName` 以整表替换的 `{ remove }` 实现加回（空 remove 列表会重新启用此前移除的工具）；`getAllTools` 覆盖补 `sourceInfo` / `exposure`（WP9，12489bc22 + cfe41c28f）。 | harness/types.ts:623-634；fork/durable-agent-session.ts:1109-1160 |
+| 11 | facade 的 `prompt` / `sendUserMessage` / `sendMessage` 接受图片输入（WP2a-2，a656a4555；H1 端到端实跑仍标未验证）。durable 的 `UserInput = UserMessage["content"]`。 | fork/durable-agent-session.ts:1680-1697；harness/types.ts:68 |
+| 12 | `expandPromptTemplate` 公开；`_expandSkillCommand` 是 private。facade 的 `prompt` 默认做 skill 与模板展开，`sendUserMessage` 沿用原版默认 `expandPromptTemplates:false`，`steer`/`followUp` 也做展开（WP2a-2，a656a4555）。 | core/agent-session.ts:123、2281-2309、2386-2410；fork/durable-agent-session.ts:287-296、356-395、907-952 |
 | 13 | `/extensions` 的 `readGlobalPackages` 读 settings.json 的字符串源与 `{ source }` 对象源；本地目录源解析为路径，`npm:` 源保留原始 source 交由上游加载器解析。 | fork/extension-picker.ts:165-225 |
 | 14 | 默认启动行为历史上由 launcher 决定；WP6（9df09df5e）后 main.ts 默认按「全量 settings 包 − 禁用清单」启动，`--no-extensions` 恢复上游「不加载任何 settings 包」语义。worktree 外的 `~/.local/bin/pi-durable-tui` 现有文件仍默认传 `--no-extensions`，部署侧待翻转。 | fork/main.ts:186-235；fork/extensions-manager.ts:35-41；`~/.local/bin/pi-durable-tui` 第 7-13、30-48 行 |
 | 15 | print 模式与 rpc 模式上游已有：`runPrintMode(runtimeHost: AgentSessionRuntime, options)`、`runRpcMode(runtimeHost)`。fork 的 print 入口已接（WP8/WP6b），rpc 尚未接。 | core/modes/print-mode.ts:34；core/modes/rpc/rpc-mode.ts:55；fork/print-mode-entry.ts |
@@ -48,7 +48,7 @@
 
 - H1 `UserInput` 里的图片能经 durable 上下文到达模型（类型层支持，**未实跑**）。
 - H2 **已验证**：stable 的 custom message 经 `convertToLlm` 转为 user 角色、content 原样（字符串包成单个 text 块）（core/messages.ts:171-181）；durable 记录与回放见 4.5。
-- H3 `AgentChange.tools` 的数组形态是「加回工具」（**未验证**加性语义；WP9 优先走 `modelTools.add`）。
+- H3 **已确认（WP9，cfe41c28f）**：`AgentChange.tools` 是整表替换语义；`setActiveToolsByName` 用 `{ remove: 不在激活集中的全部工具 }` 的整表替换实现加回（空 remove 列表会重新启用此前移除的工具）。
 - H4 **已确认关闭（R1 关闭）**：主题加载只受 `noThemes` 控制、不受 `noExtensions` 影响（resource-loader.ts:578、602、679-681）；「不加载扩展 + 显式路径」下 awesome-pi-themes 的主题仍加载，禁用包不屏蔽其提供的主题。
 - H5 **已确认**：`SlashCommandInfo.sourceInfo.path` 指向注册命令的扩展文件路径，类型是 `core/source-info.ts` 的 `SourceInfo`（loader.ts:662 生成）；B1 按路径段匹配（见 5.1）。
 
@@ -71,7 +71,11 @@ type SeamToolCall = {
 };
 
 interface DurableRuntimeSeam {
-  /** 承认（admit）后即返回；不等 run 结束。忙碌时按 whenBusy 入队；未给时沿用 prompt 覆盖层现有行为。 */
+  /**
+   * 提交用户输入。运行中（steer / followUp / 流式期间的 prompt）：提交被接纳（入队）即返回，
+   * 不等 settle；后续投递失败或未投递经 runner.emitError 异步上报（event `queue_input`）。
+   * 空闲：与原版 prompt 一样等待本轮 run 结束才返回。接纳错误 reject。
+   */
   submitInput(input: {
     text: string;
     images?: readonly ImageContent[];
@@ -112,19 +116,19 @@ interface DurableRuntimeSeam {
 }
 ```
 
-`submitInput` 不携带 `contextMessages`：durable 没有「把 `before_agent_start` 的 message 与本次用户输入放进同一事务」的原子原语——`SubmissionDraft` 的 `input` 只有 `content` + `entry`，同一事务内第二次 admission 会被拒绝（types.ts:955-962、submissions.ts:64-67）。`whenBusy` 可选，未给时沿用 prompt 覆盖层现有行为（忙碌时沿用现有拒绝/默认规则），消除「必填 vs 未指定」的自相矛盾。
+`submitInput` 不携带 `contextMessages`：durable 没有「把 `before_agent_start` 的 message 与本次用户输入放进同一事务」的原子原语——`SubmissionDraft` 的 `input` 只有 `content` + `entry`，同一事务内第二次 admission 会被拒绝（types.ts:955-962、submissions.ts:64-67）。因此 `before_agent_start` 的 message 先逐条写成带 `model` 的 `tui.custom-message` write，再提交用户输入（见 4.5；追加语义与上游一致，非原子）。`whenBusy` 可选，未给时沿用 prompt 覆盖层现有行为（忙碌时沿用现有拒绝/默认规则），消除「必填 vs 未指定」的自相矛盾。
 
 ### 4.3 错误语义
 
 | 方法 | 失败时的行为 |
 | --- | --- |
-| `submitInput` | harness 拒绝（关闭中、上下文被取消）→ 原样抛给调用方。facade 层的错误（compaction 进行中、忙碌且未指定 `whenBusy`）沿用现有 `prompt` 覆盖的文案。 |
+| `submitInput` | 运行中（steer / followUp / 流式期间的 prompt）：提交被接纳后即返回，不等 settle；之后的投递失败或未投递经 `runner.emitError` 异步上报（event `queue_input`，用户主动 abort 的 `aborted` 不报）；入队前被拒则回滚队列镜像并原样抛给调用方。空闲：与原版 `prompt` 一样等待本轮 run 结束才返回；失败时回滚运行状态（`running` / `abortRequested`）后原样抛。compaction 进行中、忙碌且未指定 `whenBusy` 沿用现有 `prompt` 覆盖的文案。 |
 | `submitWrite` | `kind` 以 `pi.` 开头 → 提交前抛 `Error`（契约违规）。harness 拒绝 → 原样抛。 |
 | `emitToolCall` | 处理器抛错 → 返回 `{ block: 错误消息 }`（等价 stable 的「扩展失败即阻断」）。durable 侧 abort 竞态沿用现有 `Promise.race`。 |
 | `emitToolResult` | 处理器抛错由 `runner.emitToolResult` 自行 `emitError`，不影响结果；返回入参。 |
 | `persistCustomEntry` | 内存追加失败 → 抛给调用方（与上游一致）。durable 持久化失败 → 不抛给调用方，**只走 `runner.emitError` 上报**（event `append_entry`）；条目在本次进程内仍可见。顺序写死：先同步 `sessionManager.appendCustomEntry` + 发 `entry_appended`，再异步写 durable（orchestrator 在 `pi.appendEntry` 之后同步读 `getBranch().at(-1)`，`@aiwayds/pi-orchestrator/src/tools/handoff.ts:185-186`）。记录形态：`{ kind: "tui.custom-entry", data: { customType, data? } }`。 |
-| `sendUserMessage` | 同 `prompt` 覆盖：忙碌且无 `deliverAs` → 抛；输入被扩展 `input` 处理器消费 → 正常返回。沿用原版默认 `expandPromptTemplates: false`、`source: "extension"`（agent-session.ts:2620-2648），不继承交互默认的 `true` / `"interactive"`。 |
-| `sendMessage` | 四种情况见 4.4。idle 仅上下文追加用 durable 带 `model` 的 write 原语（不再说「durable 无法表示」）。WP2a-2 落地前若仍拒绝（运行中 `triggerTurn:false`、idle 且 `triggerTurn !== true`），必须经 `runner.emitError` 上报，错误文案说「暂未实现」。 |
+| `sendUserMessage` | 同 `prompt` 覆盖（含排队即返回 / 空闲等本轮结束的提交契约）：忙碌且无 `deliverAs` → 抛；输入被扩展 `input` 处理器消费 → 正常返回。沿用原版默认 `expandPromptTemplates: false`、`source: "extension"`（agent-session.ts:2620-2648），不继承交互默认的 `true` / `"interactive"`。 |
+| `sendMessage` | 四种情况见 4.4；已落地（a656a4555 + b9f00cfc5）。compaction 进行中抛错（同 `prompt`）；只有 idle 且 `triggerTurn: true`（非 `nextTurn`）走起 run 路径并等待本轮结束，其余写带 `model` 的 `tui.custom-message`（忙时排入 inbox，不进当前 turn）；运行中触发 turn 按 `deliverAs` 排队并随接纳返回。 |
 
 ### 4.4 `sendMessage` 的四种情况
 
@@ -132,11 +136,11 @@ interface DurableRuntimeSeam {
 | --- | --- |
 | 运行中，`triggerTurn !== false`，`deliverAs` 为 `steer` 或缺省 | `{ type: "input", content: 文本, entry: { kind: "tui.custom-message", data: { customType, display } }, whenBusy: "steer" }` |
 | 运行中，`triggerTurn !== false`，`deliverAs: "followUp"` 或 `"nextTurn"` | 同上，`whenBusy: "followUp"`（`nextTurn` 用 followUp 近似，见 4.6） |
-| 运行中，`triggerTurn: false` | 延迟追加（只进上下文）：写带 `model` 的 `tui.custom-message` 条目（忙时排入 `pi.inbox`，不进当前 turn）；WP2a-2 落地前若仍拒绝，见 4.3 |
+| 运行中，`triggerTurn: false` | 延迟追加（只进上下文）：写带 `model` 的 `tui.custom-message` 条目（忙时排入 `pi.inbox`，不进当前 turn）；`display:true` 时同时内存预写并立即显示（见 4.5） |
 | idle，`triggerTurn: true` | `input` 提交，带 `tui.custom-message` entry，不设 `whenBusy`（起 run） |
 | idle，`triggerTurn` 非 true（含显式 `false`、未给 `triggerTurn`、`deliverAs: "nextTurn"`） | 写带 `model` 的 `tui.custom-message` 条目：追加条目、settle `done`、不起 run（submissions.ts:210-215） |
 
-`CustomMessageLike = { customType: string; content: string | readonly (TextContent | ImageContent)[]; display?: boolean; details?: unknown }`。`triggerTurn:false` 与 idle 仅上下文分支的 durable 原语是「带 `model` 的 write」——idle 下即追加条目、settle `done`、不起 run；忙时进入 `pi.inbox` 延后放置。当前实现（f40a01cbf）仍对这两种情况抛「暂未实现」，由 headless 的 `reportError` 转 `runner.emitError`（event `send_message`），WP2a-2 改为上述落地。
+`CustomMessageLike = { customType: string; content: string | readonly (TextContent | ImageContent)[]; display?: boolean; details?: unknown }`。`triggerTurn:false` 与 idle 仅上下文分支的 durable 原语是「带 `model` 的 write」——idle 下即追加条目、settle `done`、不起 run；忙时进入 `pi.inbox` 延后放置。两种情况已由 a656a4555 落地（不再抛「暂未实现」，也不再经 `runner.emitError` 报 `send_message`）；`sendMessage` 在 compaction 进行中抛错（8bee7cb47）。
 
 ### 4.5 事件 payload 字段映射表
 
@@ -198,16 +202,24 @@ interface DurableRuntimeSeam {
 
 **`before_agent_start`（trigger 与返回）**
 
-- 触发形状：`{ trigger: "prompt" | "steer" | "followUp", prompt: string, images?: ImageContent[] }`（prompt-parity.ts:29-49、94-123）。
+- 触发形状：`{ trigger: "prompt" | "steer" | "followUp", prompt: string, images?: ImageContent[] }`（prompt-parity.ts:29-49、94-123）；只在 idle 起点触发（并发提交在等待处理期间已起 run 时，本次输入转为排队，不重发 `before_agent_start`，b9f00cfc5）。
 - 三种 trigger 都映射为原版的 `{ messageType: "user", prompt, images? }`（topic-memory 首行检查 `event.messageType === "user"`，`~/repo/pi-topic-memory/index.ts:294`）。
-- 返回的 `message` 以 `tui.custom-message` 条目落地（见下），作为本次输入之前的上下文消息；因 durable 无原子原语，它是先于输入的独立提交（非原子，见 4.2）。
+- 返回的 `messages` 收集所有处理器的结果、按处理器顺序落地；**顺序语义**：原版 `_prepareRun`（agent-session.ts 2075–2103）是用户消息先入列、处理器返回的 message 追加在后面；durable 侧对应实现是**追加不是替换**——先把每条处理器消息写成带 `model` 的 `tui.custom-message`（`data: { customType, display: message.display === true, details? }`），再提交用户输入（展开文本 + 图片）。因 durable 无原子原语，两者是先后独立提交（非原子，见 4.2 / 4.6 #7）；忙碌时写入按 inbox 边界排在用户输入之前（b9f00cfc5）。
 - `systemPrompt` 覆盖本轮不支持：不应用，只标记 `systemPromptIgnored` 提示用户（prompt-parity.ts:98-109）。
+
+**`agent_before_settle`（边界续跑；cfe41c28f）**
+
+- 仅当 runner 有 `agent_before_settle` 处理器且提供 `emitBoundary` 时触发；结果 `entries` 先落地：`custom` → 内存 `appendCustomEntry` + `entry_appended`，并 `persistCustomEntry`（`tui.custom-entry`）；`custom_message` → `display:true` 走可见消息预写（见下），`display:false` 写内存 `custom_message` + `entry_appended`；随后向 durable 提交带 `model` 的 `tui.custom-message` write。
+- 续跑门槛：只有「边界产生了模型可见上下文」（存在 content 非空的 `custom_message` draft）或「有已排队的待处理输入」（steering / followUp 镜像非空）才允许继续；请求 `continue: true` 但两者都不满足时，经 `runner.emitError`（event `agent_before_settle`）报原版文案 `agent_before_settle requested continuation without runnable model context` 并 settle（不续跑）。
+- 连续续跑上限 5 次（`MAX_CONSECUTIVE_CONTINUATIONS = 5`；原版没有上限，这是 fork 加的保险）：达到上限后再请求继续时上报 `agent_before_settle continuation limit reached (5)` 并 settle；新 run 开始（非续跑）或 settle 时计数清零。
+- 续跑执行：先 `root.submit({ type: "continue" })`；只有忙类错误（`ConversationBusy` / name 为 `ConversationBusy` / 消息含 busy）才回退为 `whenBusy: "followUp"` 的排队输入，回退输入是非空的 `"Continue."`（`entry: tui.custom-message`，`data: { customType: "durable-tui:continue", display: false }`）；其他错误如实经 `runner.emitError` 上报并 settle。
 
 **`pi.sendMessage` / 自定义消息（`tui.custom-message`）**
 
 - 记录形态：`{ kind: "tui.custom-message", data: { customType, display }, model: [用户角色消息，content 原样] }`（`display` 缺省按 false/隐藏处理）。
 - `event-adapter`：`display:false` 不发可见消息事件（无 `message_start` / `message_end`，run framing 不受影响）；`display:true` 在已宣布的 run 内发 `message_start` + `message_end`（`role: "custom"`）（event-adapter.ts:119-140、553-560）。
-- `transcript-rebuild`：两种都回放为 `{ type: "custom_message", customType, content, display }` 条目（transcript-rebuild.ts:98-110）。
+- `display:true` 的显示规则（cfe41c28f）：边界处（`agent_before_settle` 的 `custom_message` draft）与忙时（运行中 `sendMessage`）提交的可见消息走「内存预写 + 一对 `message_start`/`message_end`」——`recordVisibleCustomMessage` 同步写 `sessionManager.appendCustomMessageEntry` 并发这对事件，同时按 **customType + timestamp + content** 登记待抑制回声；durable 同记录经 view 回流时过滤 adapter 的重复 `message_start`/`message_end`。空闲 `sendMessage` 的 `display:true` 也走内存预写。`before_agent_start` 写产生的可见消息不经内存预写，由 adapter 在条目到达时发事件。
+- 重启回放：`transcript-rebuild` 把两种都重建**一条** `{ type: "custom_message", customType, content, display }` 条目（transcript-rebuild.ts:98-110）。
 - 模型侧：按 user 角色、content 原样（字符串包为单个 text 块）（core/messages.ts:171-181）。
 
 **`pi.appendEntry`（`tui.custom-entry`）**
@@ -225,6 +237,8 @@ interface DurableRuntimeSeam {
 6. `persistCustomEntry`：内存追加与 `entry_appended` 同步先完成，durable 落地是异步、最终一致；durable 写失败只经 `runner.emitError` 上报，不向调用方抛出。
 7. `before_agent_start` 返回的 message 与用户输入不是同一事务（durable `input` draft 无 `contextMessages`），以前置独立提交落地。
 8. 桥接工具无 `structuredOutputSchema` 时不回写 `structuredOutput`（harness 会丢弃并报 extension error）。
+9. `agent_before_settle` 的连续续跑上限 5 次（原版没有上限，这是 fork 加的保险；见 4.5）。
+10. 排队的 `prompt` / `steer` / `followUp` 在提交被接纳后即返回、不等 settle；空闲 `prompt` 等待本轮 run 结束（与原版一致）。后续投递失败经 `runner.emitError` 上报（event `queue_input`），不在调用处抛出。
 
 ## 5. 共存规则 B
 
@@ -271,7 +285,7 @@ interface DurableRuntimeSeam {
 | `--with-extensions` | 保留为逃生口：忽略禁用清单，全量加载 |
 | `PI_DURABLE_EXT_CONFIG` | 保留，e2e 隔离用；显式指定且文件不存在 = 没保存过 |
 | 主题 | 禁用包不屏蔽其提供的主题：主题加载只受 `noThemes` 控制、不受 `noExtensions` 影响（resource-loader.ts:578、602、679-681）；「不加载扩展 + 显式路径」下 awesome-pi-themes 的主题仍加载。`/extensions` 清单文案已加注（extensions-manager.ts:23）。 |
-| launcher | `~/.local/bin/pi-durable-tui` 在 worktree 之外；现有文件仍默认传 `--no-extensions`，尚未随本轮翻转。部署侧需改为默认不传 `-ne`（parity）；该行归 WP6 部署。 |
+| launcher | `~/.local/bin/pi-durable-tui` 在 worktree 之外；现有文件仍默认传 `--no-extensions`，尚未随本轮翻转，待部署侧更新（发版时改为默认不传 `-ne` 以匹配 parity）；该行归 WP6 部署。 |
 
 **被否备选**
 
@@ -308,7 +322,7 @@ interface DurableRuntimeSeam {
 | --- | --- | --- | --- | --- | --- |
 | WP1 契约落地 | 新建 `durable-runtime-seam.ts`（仅类型，按第 4 节）；`headless-session.ts` 用 `bindRuntimeSeam(seam)` 取代 `guardExtensionLlmCalls`，装上 `sendMessage` / `sendUserMessage` / `appendEntry` 三个 runtime 入口；runtime 形状变化返回 `false` | `durable-runtime-seam.ts`（新）、`headless-session.ts`、`test/durable-tui-session-guard.test.ts`、`test/durable-tui-runtime-seam.test.ts`（新） | 无 | 类型通过；三个入口在无 seam 时抛错、有 seam 时转调；旧测试改绿 | 已完成：5aed70f18（设计票 4eccd4555） |
 | WP2a-1 facade 实现 seam 七方法 | 在 `durable-agent-session.ts` 实现 4.2 的七个方法并装配到 WP1 的绑定；含 `appendEntry` 同步优先、`sendUserMessage` 默认值、去 `contextMessages` | `durable-agent-session.ts`、`test/durable-tui-facade-seam.test.ts` | WP1 | 七方法各有测试；`pi.sendUserMessage` 走 facade 的 prompt；初始 `f40a01cbf` 仍有图片限制（归 WP2a-2） | 已完成：f40a01cbf |
-| WP2a-2 facade 提示词对齐接线 + 仅上下文 sendMessage + 工具桥钩子接线 | prompt 覆盖接入 `prompt-parity.ts`（skill/模板展开 + `before_agent_start`）；`sendMessage` 仅上下文分支（idle `triggerTurn` 非 true、运行中 `triggerTurn:false`）改用带 `model` 的 durable write；`createStableToolBridge` 传入 `hooks`（`emitToolCall`/`emitToolResult`） | `durable-agent-session.ts`、`tool-bridge.ts` 调用点、相关测试 | WP2a-1、WP2b、WP3 | `sendUserMessage` 默认 `expandPromptTemplates:false`/`source:"extension"`；两类仅上下文 `sendMessage` 不再抛错；工具事件经 seam 发出 | 进行中（不写提交号） |
+| WP2a-2 facade 提示词对齐接线 + 仅上下文 sendMessage + 工具桥钩子接线 | prompt 覆盖接入 `prompt-parity.ts`（skill/模板展开 + `before_agent_start`）；`sendMessage` 仅上下文分支（idle `triggerTurn` 非 true、运行中 `triggerTurn:false`）改用带 `model` 的 durable write；`createStableToolBridge` 传入 `hooks`（`emitToolCall`/`emitToolResult`） | `durable-agent-session.ts`、`tool-bridge.ts` 调用点、相关测试 | WP2a-1、WP2b、WP3 | `sendUserMessage` 默认 `expandPromptTemplates:false`/`source:"extension"`；两类仅上下文 `sendMessage` 不再抛错；工具事件经 seam 发出 | 已完成：a656a4555 + b9f00cfc5 |
 | WP2b 提示词对齐（纯函数） | 新建 `prompt-parity.ts`：`expandPromptText({ text, skills, promptTemplates, onError })` 做 `/skill:name` 与模板展开；`runBeforeAgentStart(runner, trigger, systemPromptOptions)` 封装公开的 `emitBeforeAgentStart` 并只回 `messages`（`systemPrompt` 覆盖不做） | `prompt-parity.ts`（新）、`test/durable-tui-prompt-parity.test.ts`（新） | 无（按本票签名） | 单测覆盖 skill 命中/未命中、模板展开、返回 message 的收集 | 已完成：f9b881032 |
 | WP3 工具桥 | `tool-bridge.ts`：`beforeTool` 回 `{ arguments }`（原地改写检测）；新增 `afterTool`，经 `seam.emitToolResult` 发 `tool_result` 并回写；`hooks` 可选；去掉 `knownToolNames` 门控（facade 覆盖后已是空操作） | `tool-bridge.ts`、`test/durable-tui-tool-bridge.test.ts`（新） | WP1（与 WP2a 的桥接 options 接口边见下） | 单测覆盖 4.5 的三张表；blocked / invalid / abort 路径各有一条 | 已完成：51027483f、46de46a44 |
 | WP4 自定义条目回放 | `transcript-rebuild.ts` 把 kind 为 `tui.custom-entry` 的条目映射回 `{ type: "custom", customType, data }` | `transcript-rebuild.ts`、`test/durable-tui-transcript-rebuild.test.ts` | 无 | 单测：含该 kind 的条目回放后可被 `sessionManager` 读到 | 已完成：7e47d9bab |
@@ -316,9 +330,15 @@ interface DurableRuntimeSeam {
 | WP6 启动接线与 `/extensions` | `main.ts`：默认按启用集启动，`-ne` 不读清单；`extensions-manager.ts`：改为禁用勾选；README 更新 | `main.ts`、`extensions-manager.ts`、`durable-tui/README.md` | WP5 + WP8（已按此执行） | 启动路径均有冒烟步骤；旧文件自动迁移并有备份 | 已完成：9df09df5e；WP6b print 接线 + 迁移提示：755a954c4 |
 | WP7 思考双显裁决 | `activity-panel.ts`：`thinking` 配置项、自动检测、「仅工具」模式、`/activity think` 子命令 | `activity-panel.ts`、`test/durable-tui-activity-panel.test.ts` | 无（H5 已确认） | 单测覆盖四级优先级与「仅工具」模式下的 `setHiddenThinkingLabel` 调用 | 已完成：13a14bcd9 |
 | WP8 print 模式 | 新建 `print-mode-entry.ts`：`runDurablePrintMode({ cwd, argv })` 复用上游 `runPrintMode`；`main.ts` 只留一处分支 | `print-mode-entry.ts`（新）、`test/durable-tui-print-mode.test.ts`（新） | 无（分支由 WP6 预留） | 单测覆盖参数解析与 options 组装；一次真实模型冒烟 | 已完成：feb1911f9 |
-| WP9 工具面对齐（facade 第二段） | `getAllTools` 补 `sourceInfo` / `exposure`；`setActiveToolsByName` 支持加回（优先 `modelTools.add`）；`session_compact` | `durable-agent-session.ts`、相关测试 | WP2a-1、H3 | 加回后工具进入下一次请求；`session_compact` 接线；单测或冒烟各一条 | 进行中（不写提交号） |
+| WP9 工具面对齐（facade 第二段） | `getAllTools` 补 `sourceInfo` / `exposure`；`setActiveToolsByName` 以整表替换的 `{ remove }` 实现加回；`session_compact` | `durable-agent-session.ts`、相关测试 | WP2a-1、H3 | 加回后工具进入下一次请求；`session_compact` 接线；单测或冒烟各一条 | 已完成：12489bc22 + cfe41c28f |
 | WP10a 隐藏上下文消息显示与回放 | `event-adapter`：`display:false` 不发可见消息事件、`display:true` 发 `role:"custom"` 的 `message_start`/`message_end`；`transcript-rebuild` 两种都回放为 `custom_message` | `event-adapter.ts`、`transcript-rebuild.ts`、相关测试 | 无 | 单测覆盖 hidden/visible 的事件与回放 | 已完成：695bc7b26 |
-| WP11 `agent_before_settle` 与 `context`/`context_with_system` | `agent_before_settle`（`continue` + `entries`）与 `context` / `context_with_system`（经 `pi.generation` 的请求钩子） | durable-tui 侧扩展/接线、相关测试 | WP1、WP2a-1 | orchestrator 的 planner↔executor 角色切换依赖后三者；本轮内做 | 进行中（不写提交号） |
+| WP10b 仅上下文 `sendMessage` | `sendMessage` 仅上下文分支（idle `triggerTurn` 非 true、运行中 `triggerTurn:false`）改用带 `model` 的 durable write；`display:true` 可见消息内存预写 | `durable-agent-session.ts`、相关测试 | WP2a-1 | 两类仅上下文 `sendMessage` 不再抛错；单测覆盖 | 已完成：a656a4555 |
+| WP11 `agent_before_settle` 与 `context`/`context_with_system` | `agent_before_settle`（`continue` + `entries`）与 `context` / `context_with_system`（经 `pi.generation` 的请求钩子） | durable-tui 侧扩展/接线、相关测试 | WP1、WP2a-1 | orchestrator 的 planner↔executor 角色切换依赖后三者；本轮内做 | 已完成：1d6483a4b + 037f68f70 |
+| F1a `before_agent_start` 追加顺序修复 | 处理器消息先写成带 `model` 的 `tui.custom-message`，再提交用户输入；返回全部 `messages` 而非只取首条 | `durable-agent-session.ts`、`prompt-parity.ts`、相关测试 | WP2a-2 | 单测覆盖追加顺序与多消息 | 已完成：b9f00cfc5 |
+| F1b 边界续跑门槛与可见消息去重 | `agent_before_settle` 续跑门槛（需模型可见边界上下文或有待处理输入）、连续上限 5 次、忙类错误回退非空 `"Continue."`；边界/忙时 `display:true` 预写并按 customType + timestamp + content 抑制 adapter 回声 | `durable-agent-session.ts`、相关测试 | WP2a-2、WP11 | 单测覆盖门槛报错、上限、回退与回声抑制 | 已完成：cfe41c28f |
+| F1c 排队输入接纳即返回与 pending 状态清理 | 排队 `prompt`/`steer`/`followUp` 在接纳后即返回，后续失败经 `runner.emitError`（`queue_input`）上报；提交被拒回滚队列镜像/运行状态；忙时 `sendMessage` 加 compaction 门禁 | `durable-agent-session.ts`、`durable-runtime-seam.ts`、相关测试 | WP2a-2 | 单测覆盖排队返回、失败上报、回滚与 compaction 拒绝 | 已完成：8bee7cb47 |
+| F2 发布构建门禁与 npm 发布实测 tarball | CI/release workflow 与构建脚本：默认构建门禁、从 coding-agent 跑单测、`npm-publish` 消费已测 tarball | `.github/workflows/*`、`scripts/build-durable-tui-release.sh`、相关文档 | T3a | release workflow 构建并发布实测 tarball | 已完成：364b653a4 |
+| F3 兄弟扩展路径解码与 print `--with-extensions` | `fileURLToPath` 解析兄弟扩展路径（含空格/非 ASCII）；print 模式映射 `--with-extensions` 并保持 `--no-extensions` 优先 | `main.ts`、`print-mode-entry.ts`、相关测试 | WP8、WP6 | 单测覆盖路径解码与 print flags | 已完成：489ed9767 |
 | T3a npm 打包 | release workflow、打包脚本与 package 模板 | `.github/workflows/durable-tui-release.yml`、`scripts/build-durable-tui-release.sh`、`scripts/durable-tui-package.json.template` | 无 | release tarball 可构建 | 已完成：454c38cb1 |
 | 上游同步相关 | merge v1.10.0 + 类型/事件适配修复 + 上游测试漂移修复 | 全仓 | 无 | 类型与上游测试通过 | 已完成：merge 67463a1c1、类型修复 c1c86ffd（park 槽位 in-flight 跟踪）、上游测试漂移修复 6df18d9fa |
 
@@ -326,10 +346,10 @@ interface DurableRuntimeSeam {
 
 **执行状态**
 
-1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）。
-2. 进行中（不写提交号）：WP2a-2、WP9、WP11。
+1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）。
+2. 进行中：无。
 
-**开工前的只读确认**（不混进实现包）：H2、H4、H5 已完成确认；H3（`AgentChange.tools` 数组加性）在 WP9 走 `modelTools.add` 时确认。
+**开工前的只读确认**（不混进实现包）：H2、H4、H5 已完成确认；H3 已在 WP9 确认：`AgentChange.tools` 是整表替换，`setActiveToolsByName` 用整表替换的 `{ remove }` 实现加回（cfe41c28f）。
 
 ## 8. 本轮不做、留设计票
 
@@ -342,7 +362,7 @@ interface DurableRuntimeSeam {
 | `before_agent_start` 的 `systemPrompt` 覆盖 | 并入设计票 015：落在 durable 的 prompt 扩展 sections 或 `beforeRequest` 追加 system 消息，须先定与 `pi-prompt` 的优先级 |
 | `tool_call` 的 `terminate` 提示 | durable `beforeTool` 无对应，已登记为语义差异；若需 parity 留设计票 015 |
 
-说明：orchestrator 的 `context_with_system`、`agent_before_settle`（返回 `entries` 与 `continue: true`）、`session_compact` 原列「建议 015 另议」，现改为**本轮内做（WP9 / WP11）**：它们是 planner↔executor 角色切换与请求级工具可见性的驱动，不做等于 9 包里少 1 包可用。
+说明：orchestrator 的 `context_with_system`、`agent_before_settle`（返回 `entries` 与 `continue: true`）、`session_compact` 原列「建议 015 另议」，现已在**本轮内完成**（WP9 `12489bc22 + cfe41c28f` / WP11 `1d6483a4b + 037f68f70`）：它们是 planner↔executor 角色切换与请求级工具可见性的驱动，不做等于 9 包里少 1 包可用。
 
 ## 9. 被否备选汇总
 
@@ -369,15 +389,15 @@ interface DurableRuntimeSeam {
 
 1. H4（已答，关闭）：主题加载只受 `noThemes` 控制、不受 `noExtensions` 影响；awesome-pi-themes 主题在「不加载扩展 + 显式路径」下仍加载，禁用包不屏蔽其提供的主题（resource-loader.ts:578、602、679-681）。
 2. H2（已答，关闭）：stable `convertToLlm` 把 custom message 转 user 角色、content 原样（core/messages.ts:171-181）；记录与回放见 4.5。
-3. H3（未答）：`AgentChange.tools` 数组形态是否为加性？WP9 优先 `modelTools.add` 并在实现时确认。
+3. H3（已答，关闭）：`AgentChange.tools` 是整表替换语义；`setActiveToolsByName` 用整表替换的 `{ remove: 不在激活集中的全部工具 }` 实现加回（空 remove 列表会重新启用此前移除的工具，cfe41c28f）。
 4. H5（已答，关闭）：`SlashCommandInfo.sourceInfo.path` 是命令注册扩展文件路径（`core/source-info.ts` 的 `SourceInfo`，loader.ts:662 生成）；B1 按路径段 `pi-think-panel` 匹配。
-5. idle 的仅上下文 `pi.sendMessage`（已答）：改为「只追加、不起 run」——durable 原语是 idle 下带 `model` 的 write（追加条目、settle `done`、不起 run，submissions.ts:210-215）；WP2a-2 落地前仍经 `runner.emitError` 报「暂未实现」。
+5. idle 的仅上下文 `pi.sendMessage`（已答）：改为「只追加、不起 run」——durable 原语是 idle 下带 `model` 的 write（追加条目、settle `done`、不起 run，submissions.ts:210-215）；已由 a656a4555 落地（见 §4.4）。
 6. 旧 `selected` 迁移（已答）：只备份 `.v1.bak`、不换算 `disabled`、写入 schema 2 空 `disabled`、按全量处理；首次迁移的那次启动在 stderr 打一行可见提示（不静默）。
-7. orchestrator 三类深层事件（已答）：本轮内做（WP9 `session_compact` / WP11 `agent_before_settle` 与 `context` / `context_with_system`），因为它们是 planner↔executor 角色切换与请求级工具可见性的驱动，不做等于 9 包里少 1 包可用。
+7. orchestrator 三类深层事件（已答）：本轮内已完成（WP9 `session_compact`：12489bc22 + cfe41c28f / WP11 `agent_before_settle` 与 `context` / `context_with_system`：1d6483a4b + 037f68f70），因为它们是 planner↔executor 角色切换与请求级工具可见性的驱动，不做等于 9 包里少 1 包可用。
 
 ## 12. 自评审
 
-- **薄弱点**：A 的 `sendMessage` 仅上下文分支依赖 WP2a-2 的带 `model` write 接线；WP2a-2 完成前实现仍按「暂未实现」拒绝（经 `runner.emitError`）。`persistCustomEntry` 的 durable 写失败契约是「只走 `runner.emitError`」，但当前 seam 实现内部 catch 后经 `deps.reportError`（`console.error`）并 resolve，未走到 headless 的 `emitError`——属实现与契约的偏差，需在 WP2a-2 一并核对。`nextTurn` 用 `followUp` 近似、`tool_result.input` 取模型原始参数，均已登记为差异。
-- **隐藏耦合**：WP8 与 WP6 在 `main.ts` 的入口分支已通过 `resolveEntryDecision` / `runDurablePrintMode` 落地（feb1911f9、755a954c4）。activity 面板的自动检测依赖第三方包「注册了命令」这一 incidental 行为——think-panel 若去掉命令，检测失效并静默回到双显。orchestrator 三事件（WP9/WP11）依赖 `pi.generation` 请求钩子与 `afterRun` 续接。
+- **薄弱点**：A 的 `sendMessage` 仅上下文分支已由 a656a4555 落地（带 `model` 的 write 接线），不再抛「暂未实现」。`persistCustomEntry` 的 durable 写失败契约是「只走 `runner.emitError`」，现实现（durable-agent-session.ts:1540-1556）内部 catch 后经 `extensionRunner.emitError`（event `append_entry`）上报并 resolve，早期经 `deps.reportError`（`console.error`）的偏差已消除。连续续跑上限 5 次与排队输入接纳即返回是 fork 的有意行为，已登记（4.6 #9/#10）。`nextTurn` 用 `followUp` 近似、`tool_result.input` 取模型原始参数，均已登记为差异。
+- **隐藏耦合**：WP8 与 WP6 在 `main.ts` 的入口分支已通过 `resolveEntryDecision` / `runDurablePrintMode` 落地（feb1911f9、755a954c4）。activity 面板的自动检测依赖第三方包「注册了命令」这一 incidental 行为——think-panel 若去掉命令，检测失效并静默回到双显。orchestrator 三事件（WP9/WP11）依赖 `pi.generation` 请求钩子与 `afterRun` 续接，已落地（12489bc22 / 1d6483a4b / 037f68f70）。
 - **单点故障**：`durable-agent-session.ts` 同时是 seam 的实现处、prompt 覆盖处、工具面覆盖处；它出问题会让所有 WP 的集成验证一起红。
-- **未验证清单**：H1（图片端到端实跑）、H3（`modelTools.add` 加性）、MCP 非 direct 曝光的原结论、install-lock 脚本的实际运行结果、`turn_end` 经 view 回流到达扩展的端到端路径；WP2a-2 / WP9 / WP11 尚在进行中。
+- **未验证清单**：H1（图片端到端实跑）、MCP 非 direct 曝光的原结论、install-lock 脚本的实际运行结果、`turn_end` 经 view 回流到达扩展的端到端路径。WP2a-2 / WP9 / WP11 与修复轮已落地（见 §7）。

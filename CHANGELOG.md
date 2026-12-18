@@ -86,12 +86,18 @@ Known differences:
   extension rewrites or validation.
 - Non-`direct` tools mirrored as `direct` make prompts larger; `hidden` tools
   are skipped.
-- `agent_before_settle` context preview fields are empty
-  (`contextEntries: []`, `contextMessages: []`, `llmMessages: []`,
-  `pendingMessages: []`, `canContinue: false`).
 - Disabling an extension package does not hide the themes it provides.
 - `sendMessage` with `triggerTurn: false` during a run lands at the next
   context boundary, not immediately.
+- `agent_before_settle` continuations are capped at 5 consecutive runs
+  (upstream has no cap); exceeding the cap reports a boundary error and settles
+  the run.
+- An idle `prompt()` waits for its run to finish before returning, as upstream
+  does; a `prompt` / `steer` / `followUp` submitted during a run returns once
+  admitted, and later delivery failures are reported asynchronously through
+  `runner.emitError`.
+- `context_with_system` system messages carry empty `content`; the text lives in
+  the `sections` field (and the shape differs from upstream).
 
 Not in this release: `/fork` and `/tree` (durable has no in-session branch
 tree; use `/sessions` and `/new`), `/import`, `/resume` over plain JSONL
