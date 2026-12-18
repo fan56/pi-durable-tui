@@ -392,6 +392,60 @@ describe("durable-tui import plan", () => {
 		expect(plan.empty).toBe(false);
 	});
 
+	test("anchors firstKeptIndex at the first written kept entry when firstKeptEntryId is a skipped system message", () => {
+		const dir = tempDir();
+		const entries: FileEntry[] = [
+			header(),
+			messageEntry("u0", null, userMessage("pre-compaction prompt")),
+			messageEntry("s1", "u0", systemMessage("kept system")),
+			messageEntry("u1", "s1", userMessage("kept prompt")),
+			messageEntry("a1", "u1", assistantMessage("kept reply")),
+			compactionEntry("c1", "a1", "s1", { summary: "system anchored" }),
+			messageEntry("u2", "c1", userMessage("after prompt")),
+		];
+		const path = writeSession(dir, "system-anchor.jsonl", entries);
+
+		const plan = planFile(path);
+
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+		expect(plan.keptCount).toBe(2);
+		expect(plan.compaction).toEqual({
+			summary: "system anchored",
+			timestamp: Date.parse(TS),
+			firstKeptIndex: 0,
+		});
+		expect(plan.skipped).toEqual(skippedWith({ preCompaction: 1, keptSystem: 1, compactionDetails: 1 }));
+		expect(plan.contentHash).toBe(contentHashOf(plan));
+		const unanchored: ImportPlan = {
+			...plan,
+			compaction: { summary: "system anchored", timestamp: Date.parse(TS) },
+		};
+		expect(plan.contentHash).not.toBe(contentHashOf(unanchored));
+	});
+
+	test("omits firstKeptIndex when every entry in the retained segment is dropped", () => {
+		const dir = tempDir();
+		const entries: FileEntry[] = [
+			header(),
+			messageEntry("u0", null, userMessage("pre-compaction prompt")),
+			messageEntry("s0", "u0", systemMessage("only kept system")),
+			compactionEntry("c1", "s0", "s0", { summary: "all kept dropped" }),
+			messageEntry("u2", "c1", userMessage("after prompt")),
+		];
+		const path = writeSession(dir, "all-kept-dropped.jsonl", entries);
+
+		const plan = planFile(path);
+
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user"]);
+		const first = plan.entries[0];
+		if (first?.kind === "pi.user") expect(userText(first.model[0])).toBe("after prompt");
+		expect(plan.keptCount).toBe(0);
+		expect(plan.compaction).toEqual({ summary: "all kept dropped", timestamp: Date.parse(TS) });
+		expect(plan.compaction?.firstKeptIndex).toBeUndefined();
+		expect(plan.skipped).toEqual(skippedWith({ preCompaction: 1, keptSystem: 1, compactionDetails: 1 }));
+		expect(plan.contentHash).toBe(contentHashOf(plan));
+	});
+
 	test("handles a dangling firstKeptEntryId by dropping every pre-compaction entry", () => {
 		const dir = tempDir();
 		const entries: FileEntry[] = [

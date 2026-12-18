@@ -221,6 +221,49 @@ describe("durable-tui import writer", () => {
 		await verifyImport(root, plan, BACKGROUND_CONTEXT);
 	});
 
+	test("projects the retained segment when firstKeptIndex anchors the compaction head", async () => {
+		const { root } = await openRoot();
+		const entries: ImportEntry[] = [
+			{ kind: "pi.user", model: [user("kept question")] },
+			{ kind: "pi.assistant", model: [assistant("kept answer")] },
+			{ kind: "pi.user", model: [user("after question")] },
+		];
+		const plan = makePlan(entries, {
+			keptCount: 2,
+			compaction: { summary: "kept summary", timestamp: 500, firstKeptIndex: 0 },
+		});
+		const result = await writeImportPlan(root, plan, BACKGROUND_CONTEXT);
+
+		expect(result.compactionHead).toBe(result.entryIds[0]);
+		const raw = await rawEntries(root);
+		expect(raw[3]!.head).toBe(result.entryIds[0]);
+		const view = await root.context(BACKGROUND_CONTEXT);
+		expect(view.entries.map((entry) => entry.kind)).toEqual(["pi.compaction", "pi.user", "pi.assistant", "pi.user"]);
+		expect(view.messages.map(textOf)).toEqual([
+			expect.stringContaining("kept summary"),
+			"kept question",
+			"kept answer",
+			"after question",
+		]);
+		await verifyImport(root, plan, BACKGROUND_CONTEXT);
+	});
+
+	test("leaves only the summary and post-compaction segment when the retained segment wrote nothing", async () => {
+		const { root } = await openRoot();
+		const entries: ImportEntry[] = [{ kind: "pi.user", model: [user("after question")] }];
+		const plan = makePlan(entries, {
+			keptCount: 0,
+			compaction: { summary: "dropped summary", timestamp: 500 },
+		});
+		const result = await writeImportPlan(root, plan, BACKGROUND_CONTEXT);
+
+		expect(result.compactionHead).toBe(result.entryIds[0]);
+		const view = await root.context(BACKGROUND_CONTEXT);
+		expect(view.entries.map((entry) => entry.kind)).toEqual(["pi.compaction", "pi.user"]);
+		expect(view.messages.map(textOf)).toEqual([expect.stringContaining("dropped summary"), "after question"]);
+		await verifyImport(root, plan, BACKGROUND_CONTEXT);
+	});
+
 	test("resolves the compaction head to the first post-compaction entry", async () => {
 		const { root } = await openRoot();
 		const entries: ImportEntry[] = [

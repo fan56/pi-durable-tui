@@ -153,11 +153,16 @@ export function collectImportIssues(view: ContextView, plan: ImportPlan): Import
 	return issues;
 }
 
+/** Fallback anchor shared by writer and verifier: post-compaction start, else `null` (`"self"`). */
+function fallbackStartIndex(keptCount: number, entryCount: number): number | null {
+	return keptCount < entryCount ? keptCount : null;
+}
+
 /** First visible plan entry: `firstKeptIndex`, else the post-compaction segment, else `null` (`"self"`). */
 function visibleStart(plan: ImportPlan): number | null {
 	const firstKeptIndex = plan.compaction?.firstKeptIndex;
 	if (firstKeptIndex !== undefined) return firstKeptIndex;
-	return plan.keptCount < plan.entries.length ? plan.keptCount : null;
+	return fallbackStartIndex(plan.keptCount, plan.entries.length);
 }
 
 function validatePlan(plan: ImportPlan): void {
@@ -187,7 +192,8 @@ function resolveCompactionHead(
 		}
 		return id;
 	}
-	return entryIds[keptCount] ?? "self";
+	const start = fallbackStartIndex(keptCount, entryIds.length);
+	return start === null ? "self" : (entryIds[start] ?? "self");
 }
 
 function buildEntryDraft(entry: ImportEntry, entryIndex: number, entryIds: readonly EntryId[]): EntryDraft {

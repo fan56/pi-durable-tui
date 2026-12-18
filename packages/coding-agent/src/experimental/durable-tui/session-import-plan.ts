@@ -218,7 +218,7 @@ export function planImport(source: ImportSource, deps: PlanImportDeps): ImportPl
 		const preEnd = keptStart >= 0 ? keptStart : compactionIdx;
 		for (let i = 0; i < preEnd; i++) skipped.preCompaction += 1;
 
-		const candidates: { entry: SessionEntry; inKeptSegment: boolean; isFirstKept: boolean }[] = [];
+		const candidates: { entry: SessionEntry; inKeptSegment: boolean }[] = [];
 		if (keptStart >= 0) {
 			for (let i = keptStart; i < compactionIdx; i++) {
 				const entry = path[i];
@@ -230,11 +230,11 @@ export function planImport(source: ImportSource, deps: PlanImportDeps): ImportPl
 					skipped.keptSystem += 1;
 					continue;
 				}
-				candidates.push({ entry, inKeptSegment: true, isFirstKept: i === keptStart });
+				candidates.push({ entry, inKeptSegment: true });
 			}
 		}
 		for (let i = compactionIdx + 1; i < path.length; i++) {
-			candidates.push({ entry: path[i], inKeptSegment: false, isFirstKept: false });
+			candidates.push({ entry: path[i], inKeptSegment: false });
 		}
 
 		const active = candidates.map((candidate) => candidate.entry);
@@ -246,8 +246,10 @@ export function planImport(source: ImportSource, deps: PlanImportDeps): ImportPl
 				index: i,
 				inKeptSegment: candidate.inKeptSegment,
 			});
-			if (wrote && candidate.inKeptSegment) keptCount += 1;
-			if (wrote && candidate.isFirstKept) firstKeptIndex = entries.length - 1;
+			if (wrote && candidate.inKeptSegment) {
+				if (firstKeptIndex === undefined) firstKeptIndex = entries.length - 1;
+				keptCount += 1;
+			}
 		}
 
 		const compactionPlan: ImportCompactionPlan = {

@@ -257,11 +257,10 @@ function buildSlice(slice: readonly EntryRecord[]): BuiltPlan {
 	if (marker !== undefined && isCompaction) {
 		keptCount = mappedList.filter((item) => item.original.id < marker.id).length;
 		const kept = compactionPlanOf(marker);
-		let firstKeptIndex: number | undefined;
-		if (marker.head !== undefined) {
-			const found = mappedList.findIndex((item) => item.original.id === marker.head);
-			if (found !== -1) firstKeptIndex = found;
-		}
+		// Anchor at the first mapped entry of the retained segment; a marker head
+		// that mapEntry dropped must not push the anchor past the retained segment.
+		const found = mappedList.findIndex((item) => item.original.id < marker.id);
+		const firstKeptIndex = found === -1 ? undefined : found;
 		compaction = {
 			summary: kept.summary,
 			timestamp: kept.timestamp,

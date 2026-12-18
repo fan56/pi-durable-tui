@@ -89,6 +89,31 @@ describe("planFork", () => {
 		expectNoSkips(plan.skipped);
 	});
 
+	test("anchors the compaction head at the first mapped kept entry when the marker head was dropped", () => {
+		const view = [
+			entry({
+				id: 10,
+				kind: "pi.compaction",
+				head: 5,
+				model: [userMessage(wrappedSummary("Key points."), 5000)],
+				data: { reason: "manual" },
+			}),
+			entry({ id: 5, kind: "ext.some-future-entry", model: [userMessage("dropped", 99)] }),
+			entry({ id: 6, kind: "pi.user", model: [userMessage("retained question", 102)] }),
+			entry({ id: 7, kind: "pi.assistant", model: [assistantMessage("retained answer", 103)] }),
+			entry({ id: 11, kind: "pi.user", model: [userMessage("after compaction", 200)] }),
+		];
+
+		const plan = expectPlan(planFork(view, "11", "at", makeDeps()));
+		expect(plan.compaction).toEqual({ summary: "Key points.", timestamp: 5000, firstKeptIndex: 0 });
+		expect(plan.keptCount).toBe(2);
+		expect(kinds(plan.entries)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+		expect(plan.entries.map((item) => (item.model?.[0] as { content: { text: string }[] }).content[0]!.text)).toEqual(
+			["retained question", "retained answer", "after compaction"],
+		);
+		expect(plan.skipped.unknownKind).toBe(1);
+	});
+
 	test("at the post-compaction leaf includes retained and later entries but counts only the retained segment", () => {
 		const view = [
 			entry({
