@@ -418,6 +418,71 @@ describe("DurableEventAdapter", () => {
 		});
 	});
 
+	test("a user entry that lands before the run is announced still emits its message pair once", () => {
+		const adapter = new DurableEventAdapter();
+		const makeEntry = () =>
+			({
+				id: "u1",
+				kind: "pi.user",
+				model: [{ role: "user", content: "e2e-kiwi-21", timestamp: "" }],
+			}) as unknown as EntryRecord;
+		const events = translateViews(adapter, [
+			// Session startup baseline: nothing announced, no history.
+			view([]),
+			// The submission writes the user entry before the run appears in pi.live.
+			view([makeEntry()]),
+			// The run is announced in a later view; the entry is already seen.
+			view([makeEntry()], live({ run: { ...RUN } })),
+			// Rewritten and duplicate views repeat the entry without a replay.
+			view([makeEntry()], live({ run: { ...RUN } })),
+			view([makeEntry()]),
+		]);
+		const pairs = events.filter((event) => event.type === "message_start" || event.type === "message_end");
+		expect(pairs.map((event) => event.type)).toEqual(["message_start", "message_end"]);
+		expect(pairs[0]!.message).toBe(pairs[1]!.message);
+		expect(pairs[0]!.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "e2e-kiwi-21" }],
+		});
+	});
+
+	test("bootstrap keeps history user entries silent, with or without a recovered live run", () => {
+		const historyUser = {
+			id: "u0",
+			kind: "pi.user",
+			model: [{ role: "user", content: "old prompt", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const idleAdapter = new DurableEventAdapter();
+		expect(idleAdapter.translate(view([historyUser])).events).toHaveLength(0);
+		const recoveredAdapter = new DurableEventAdapter();
+		const recovered = recoveredAdapter.translate(view([historyUser], live({ run: { ...RUN } })));
+		expect(recovered.events.map((event) => event.type)).toEqual(["agent_start"]);
+	});
+
+	test("a queued input placed mid-run emits one message pair and rewritten views do not replay it", () => {
+		const adapter = new DurableEventAdapter();
+		const placedEntry = {
+			id: "u2",
+			kind: "pi.user",
+			model: [{ role: "user", content: "queued while busy", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const placedRun = live({ run: { ...RUN, inputs: ["s2"], turns: 1 } });
+		const events = translateViews(adapter, [
+			view([]),
+			view([], live({ run: { ...RUN } })),
+			// Placement writes the queued input as a new user entry during the run.
+			view([placedEntry], placedRun),
+			view([placedEntry], placedRun),
+		]);
+		const pairs = events.filter((event) => event.type === "message_start" || event.type === "message_end");
+		expect(pairs.map((event) => event.type)).toEqual(["message_start", "message_end"]);
+		expect(pairs[0]!.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "queued while busy" }],
+		});
+		expect(events[0]!.type).toBe("agent_start");
+	});
+
 	test("emitted messages are mutable copies of deeply frozen durable records", () => {
 		const deepFreeze = <T>(value: T): T => {
 			if (value !== null && typeof value === "object") {

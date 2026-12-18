@@ -143,6 +143,7 @@ export class DurableEventAdapter {
 			if (rawMessage === undefined) continue;
 			const message = cloneValue(rawMessage);
 			if (message.role === "system") continue; // stable never emits system messages as agent events
+			const userEntry = entry.kind === "pi.user" && message.role === "user";
 			if (message.role === "assistant") {
 				// A streamed assistant already had its message_start from the partial;
 				// its blocks close with the entry (they are final there).
@@ -161,11 +162,14 @@ export class DurableEventAdapter {
 				// A user entry while a turn is open starts the next one.
 				events.push(...this.closeTurn(), { type: "turn_start" });
 			}
-			if (!this.runAnnounced) continue; // idle catch-up: record, don't stream
+			// A new user prompt entry streams as its own pair even before the run
+			// is announced (the entry lands ahead of pi.live.run). Other entries
+			// stay silent while idle; the bootstrap baseline never reaches here.
+			if (!this.runAnnounced && !userEntry) continue;
 			const normalized = message.role === "user" ? normalizeUserMessage(message) : (message as AgentMessage);
 			if (message.role === "user") events.push({ type: "message_start", message: normalized });
 			events.push({ type: "message_end", message: normalized });
-			this.runMessages.push(normalized);
+			if (this.runAnnounced) this.runMessages.push(normalized);
 			if (message.role === "toolResult") this.turnToolResults.push(message);
 		}
 	}
