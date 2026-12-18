@@ -19,6 +19,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -67,7 +68,7 @@ import type {
 	ToolResultEventResult,
 } from "../../core/extensions/types.ts";
 import { type CustomMessage, convertToLlm } from "../../core/messages.ts";
-import { type CompactionEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
+import { type CompactionEntry, type FileEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
@@ -114,6 +115,9 @@ const ECHO_TOKEN_FIELD = "echoToken";
 /** Pending visible echoes expire so failed or unseen durable writes never leak forever. */
 const VISIBLE_ECHO_TTL_MS = 60_000;
 const MAX_PENDING_VISIBLE_ECHOES = 64;
+
+/** Path-only session identity inside a durable session directory (the /sessions carrier convention). */
+const SESSION_CARRIER_NAME = "carrier.jsonl";
 
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
@@ -244,12 +248,15 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				baselineThroughEntryId = id;
 			}
 		}
+		// One identity everywhere: the durable session directory id is the
+		// stable session id (matches the session.json sidecar and the
+		// PI_DURABLE_SESSION_ID env extensions read), and the carrier path names
+		// the session file without ever writing JSONL (the manager stays
+		// in-memory; SQLite owns the transcript).
 		const sessionManager: SessionManager = location.created
-			? // One identity everywhere: the stable manager's session id IS the
-				// durable conversation id, so extensions can recognize the current
-				// session via ctx.sessionManager.getSessionId() against the sidecar.
-				SessionManager.inMemory(location.cwd, { id: String(root.id) })
-			: SessionManager.inMemory(location.cwd, {}, rebuilt!.fileEntries);
+			? SessionManager.inMemory(location.cwd, { id: location.id })
+			: SessionManager.inMemory(location.cwd, {}, withRebuiltSessionId(rebuilt!.fileEntries, location.id));
+		attachSessionFileIdentity(sessionManager, join(location.directory, SESSION_CARRIER_NAME));
 		if (rebuilt !== undefined) {
 			for (const [durableId, sessionId] of rebuilt.idMap) durableIdToSessionId.set(durableId, sessionId);
 		}
@@ -2087,6 +2094,27 @@ type PendingVisibleEcho = {
 	token: string;
 	expiresAt: number;
 };
+
+/**
+ * Upstream SessionManager keeps `sessionFile` private and only populates it
+ * for persisted managers. Durable sessions persist in SQLite, so this names
+ * the session's carrier path on the in-memory manager instead; the single
+ * structural write, guarded by the facade session-identity tests.
+ */
+type SessionFileInternals = {
+	sessionFile?: string;
+};
+
+function attachSessionFileIdentity(manager: SessionManager, sessionFile: string): void {
+	(manager as unknown as SessionFileInternals).sessionFile = sessionFile;
+}
+
+/** Retag the rebuilt transcript header with this durable session's directory id. */
+function withRebuiltSessionId(entries: readonly FileEntry[], id: string): FileEntry[] {
+	const [header, ...rest] = entries;
+	if (header?.type !== "session") return [...entries];
+	return [{ ...header, id }, ...rest];
+}
 
 function customMessageData(entry: EntryRecord): JsonObject | undefined {
 	const data = entry.data;
