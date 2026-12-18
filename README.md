@@ -80,7 +80,7 @@ Flags 与 `pi` 基本一致，缺少 RPC 模式。
 
 ### 打印模式
 
-`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 不支持。
+`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 不支持。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
 
 ### In the TUI
 
@@ -140,6 +140,7 @@ Verified against a real model:
 - idle 状态下 `deliverAs: "nextTurn"` 的 `sendMessage` 写入上下文但不触发 run。
 - `context_with_system` 里系统消息的 `content` 为空，内容在 `sections` 字段（与原版形态不同）。
 - `--no-extensions` 与 `--with-extensions` 同时出现时以 `--no-extensions` 为准。
+- 忙时续跑回退会往上下文写入一条模型可见的 `Continue.`（隐藏条目）。
 - `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
 - 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
 

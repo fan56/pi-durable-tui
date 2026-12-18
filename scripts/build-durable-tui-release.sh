@@ -75,6 +75,12 @@ if [[ "$OUTPUT_DIR" != /* ]]; then
     OUTPUT_DIR="$(pwd)/$OUTPUT_DIR"
 fi
 
+# Remove stale durable-tui build artifacts before gating. dist/ is not cleaned
+# by tsc, so old bundle or experimental output could satisfy the assertions
+# below or be packed into the archive.
+echo "==> Cleaning stale durable-tui build artifacts..."
+rm -rf packages/coding-agent/dist/bundle packages/coding-agent/dist/experimental
+
 # Build gate. `npm run build` alone is not enough: its tsconfig.build.json
 # excludes src/experimental, so dist/experimental is never recompiled (tsc
 # does not clean dist) and build-coding-agent-bundle.mjs either bundles stale
@@ -97,6 +103,7 @@ node scripts/build-coding-agent-bundle.mjs
 # the bundle step skipped the durable-tui entry.
 REQUIRED_BUNDLE_FILES=(
     packages/coding-agent/dist/bundle/durable-tui.js
+    packages/coding-agent/dist/bundle/durable-tui-runtime.js
     packages/coding-agent/dist/bundle/activity-panel.js
     packages/coding-agent/dist/bundle/extensions-manager.js
     packages/coding-agent/dist/bundle/session-guard.js
@@ -221,13 +228,18 @@ write_sha256 "$ARCHIVE"
 
 # npm tarball from the same staging directory. npm names a scoped package
 # @scope/name as scope-name-<version>.tgz; the files whitelist in the manifest
-# keeps package-lock.json out. Each platform run overwrites the same tarball
-# because platform only affects the archive filename.
+# keeps package-lock.json out. The tarball is platform-independent, so pack it
+# only once: subsequent platform runs in the same output directory reuse it
+# instead of overwriting it.
 NPM_ARCHIVE="aiwayds-pi-durable-tui-${VERSION}.tgz"
-( cd "$BUNDLE_DIR" && npm pack --pack-destination "$OUTPUT_DIR" >/dev/null )
 if [[ ! -f "$OUTPUT_DIR/$NPM_ARCHIVE" ]]; then
-    echo "Expected npm tarball not found: $OUTPUT_DIR/$NPM_ARCHIVE"
-    exit 1
+    ( cd "$BUNDLE_DIR" && npm pack --pack-destination "$OUTPUT_DIR" >/dev/null )
+    if [[ ! -f "$OUTPUT_DIR/$NPM_ARCHIVE" ]]; then
+        echo "Expected npm tarball not found: $OUTPUT_DIR/$NPM_ARCHIVE"
+        exit 1
+    fi
+else
+    echo "==> Reusing existing npm tarball: $OUTPUT_DIR/$NPM_ARCHIVE"
 fi
 write_sha256 "$NPM_ARCHIVE"
 

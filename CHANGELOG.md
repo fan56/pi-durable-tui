@@ -53,9 +53,10 @@ each release archive as `UPSTREAM-CHANGELOG.md`.
 - `tool_call` handlers can block and mutate arguments in place; durable
   re-validates rewritten arguments after the hook. `terminate` remains
   unsupported and is ignored.
-- `before_agent_start` fires on `prompt` / `steer` / `followUp`, and its
-  returned message is injected as a custom message before the input. A
-  returned `systemPrompt` override is not applied and is reported to the user.
+- `before_agent_start` fires on `prompt` / `steer` / `followUp`, and all its
+  returned messages are appended individually as custom messages before the
+  input. A returned `systemPrompt` override is not applied and is reported to
+  the user.
 - Image input is accepted on prompts, `sendUserMessage`, and `sendMessage`.
 - Prompt templates and `/skill:name` expansion run on the prompt path.
 - `pi.sendUserMessage` and `pi.sendMessage` are wired to the durable runtime
@@ -92,6 +93,8 @@ Known differences:
 - `agent_before_settle` continuations are capped at 5 consecutive runs
   (upstream has no cap); exceeding the cap reports a boundary error and settles
   the run.
+- The busy-continuation fallback writes a model-visible `Continue.` into the
+  context as a hidden entry.
 - An idle `prompt()` waits for its run to finish before returning, as upstream
   does; a `prompt` / `steer` / `followUp` submitted during a run returns once
   admitted, and later delivery failures are reported asynchronously through

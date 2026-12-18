@@ -137,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          shasum -a 256 ./*.tar.gz > SHA256SUMS
+          shasum -a 256 ./*.tar.gz ./*.tgz > SHA256SUMS
           cat SHA256SUMS
 
       - uses: actions/upload-artifact@v4
