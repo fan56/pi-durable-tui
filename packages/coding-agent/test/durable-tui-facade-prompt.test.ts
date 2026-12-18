@@ -737,7 +737,7 @@ describe("durable-tui facade seam: sendMessage context-only paths", () => {
 		expect(harness.runState.running).toBe(false);
 	});
 
-	test("busy triggerTurn false writes a queued context message instead of steering", async () => {
+	test("busy triggerTurn false writes a queued context message and surfaces display true immediately", async () => {
 		const harness = createSeamHarness({ running: true });
 
 		await harness.seam.sendMessage({ customType: "ctx", content: "delayed", display: true }, { triggerTurn: false });
@@ -751,9 +751,41 @@ describe("durable-tui facade seam: sendMessage context-only paths", () => {
 				model: [{ role: "user", content: "delayed", timestamp: expect.any(Number) }],
 			},
 		});
+		const draft = harness.submitted[0] as unknown as {
+			entry: { model: [{ timestamp: number }] };
+		};
+		expect(harness.visible).toHaveBeenCalledWith({
+			customType: "ctx",
+			content: "delayed",
+			display: true,
+			timestamp: draft.entry.model[0].timestamp,
+		});
 		expect(harness.runState.running).toBe(true);
 		expect(harness.submission.wait).not.toHaveBeenCalled();
-		expect(harness.visible).not.toHaveBeenCalled();
+	});
+
+	test("busy display true sendMessage shows the custom message during the current run", async () => {
+		const { session, runner, sessionManager, emit, pushView } = await setupFacade();
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+
+		runner.runtime.sendMessage({ customType: "ctx", content: "busy shown", display: true }, { triggerTurn: false });
+
+		await vi.waitFor(() => expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1));
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledWith("ctx", "busy shown", true, undefined);
+		const eventMessage = {
+			role: "custom",
+			customType: "ctx",
+			content: "busy shown",
+			display: true,
+			timestamp: expect.any(Number),
+		};
+		expect(emit).toHaveBeenNthCalledWith(1, { type: "message_start", message: eventMessage });
+		expect(emit).toHaveBeenNthCalledWith(2, { type: "message_end", message: eventMessage });
 	});
 	test("idle display true sendMessage appends the in-memory session entry and emits message events", async () => {
 		const { runner, sessionManager, emit } = await setupFacade();

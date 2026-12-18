@@ -1,8 +1,15 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Submission, SubmissionDraft, ToolRegistration } from "@earendil-works/pi-durable";
+import {
+	ConversationBusy,
+	type Submission,
+	type SubmissionDraft,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { PromptOptions } from "../src/core/agent-session.ts";
 import type {
+	BoundaryContextPreview,
+	SessionBoundaryDraft,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolInfo,
@@ -16,6 +23,7 @@ import {
 	type DurableFacadeRunState,
 	type DurableRuntimeSeamDeps,
 	type DurableTuiSession,
+	MAX_CONSECUTIVE_CONTINUATIONS,
 } from "../src/experimental/durable-tui/durable-agent-session.ts";
 
 vi.mock("../src/utils/sleep.ts", () => ({
@@ -234,7 +242,13 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 		}),
 		getEntry: vi.fn((id: string) => entries.get(id)),
 		getBranch: vi.fn(() => [
-			{ type: "message", id: "m1", parentId: null, timestamp: "", message: { role: "user", content: "hi" } },
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "",
+				message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+			},
 		]),
 	};
 	h.sessionManager = sessionManager;
@@ -655,7 +669,7 @@ describe("durable-tui facade agent_before_settle", () => {
 		expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
 	});
 
-	test("continue: true triggers another run with followUp when no model context was added", async () => {
+	test("continue: true without model context reports an error and settles without a new run", async () => {
 		const { created, runner, session, root } = await setupFacade();
 		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
 		runner.emitBoundary.mockResolvedValueOnce({
@@ -665,30 +679,21 @@ describe("durable-tui facade agent_before_settle", () => {
 			valid: true,
 		});
 
-		const callback = h.watchCallback;
-		if (callback === undefined) throw new Error("watch callback not captured");
-		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
-		callback({ kind: "value", value: view({}) });
-		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
-		callback({ kind: "value", value: view({}) });
+		await driveRun(runner);
 
-		await vi.waitFor(() =>
-			expect(root.submit).toHaveBeenCalledWith(
-				{
-					type: "input",
-					content: "",
-					whenBusy: "followUp",
-					entry: {
-						kind: "tui.custom-message",
-						data: { customType: "durable-tui:continue", display: false },
-					},
-				},
-				BACKGROUND_CONTEXT,
-			),
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: "agent_before_settle requested continuation without runnable model context",
+		});
+		expect(root.submit.mock.calls.some(([draft]) => draft.type === "continue")).toBe(false);
+		const inputDrafts = (root.submit.mock.calls as [SubmissionDraft, Context][]).filter(
+			([draft]) => draft.type === "input",
 		);
-		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
-		expect(session._emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
-		expect(created.session.isStreaming).toBe(true);
+		expect(inputDrafts).toHaveLength(0);
+		expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(session._emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(created.session.isStreaming).toBe(false);
 	});
 
 	test("continue: true after a model-context draft uses the durable continue submission", async () => {
@@ -716,7 +721,222 @@ describe("durable-tui facade agent_before_settle", () => {
 		callback({ kind: "value", value: view({}) });
 
 		await vi.waitFor(() => expect(root.submit).toHaveBeenCalledWith({ type: "continue" }, BACKGROUND_CONTEXT));
+		expect(runner.emitError).not.toHaveBeenCalled();
 		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
 		expect(created.session.isStreaming).toBe(true);
+	});
+
+	test("continue: true with a pending queued input is allowed without a model-content draft", async () => {
+		const { created, runner, session, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		session._followUpMessages.push("queued prompt");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(root.submit).toHaveBeenCalledWith({ type: "continue" }, BACKGROUND_CONTEXT));
+		expect(runner.emitError).not.toHaveBeenCalled();
+		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(created.session.isStreaming).toBe(true);
+	});
+
+	test("boundary context preview computes canContinue from drafts and pending inputs", async () => {
+		const { runner } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		let before: BoundaryContextPreview | undefined;
+		let after: BoundaryContextPreview | undefined;
+		runner.emitBoundary.mockImplementationOnce(
+			async (_event: unknown, buildContext: (entries: SessionBoundaryDraft[]) => BoundaryContextPreview) => {
+				before = buildContext([]);
+				after = buildContext([{ type: "custom_message", customType: "ctx", content: "next", display: false }]);
+				return { ...emptyPreview, entries: [], continue: false, valid: true };
+			},
+		);
+
+		await driveRun(runner);
+
+		expect(before?.canContinue).toBe(false);
+		expect(after?.canContinue).toBe(true);
+		expect(after?.llmMessages.at(-1)?.role).toBe("user");
+	});
+
+	test("consecutive continuations stop at the limit with an error and settle", async () => {
+		const { runner, session, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockImplementation(async () => ({
+			...emptyPreview,
+			entries: [{ type: "custom_message", customType: "ctx", content: "again", display: false }],
+			continue: true,
+			valid: true,
+		}));
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+
+		const continueCalls = () =>
+			(root.submit.mock.calls as [SubmissionDraft, Context][]).filter(([draft]) => draft.type === "continue").length;
+		for (let index = 0; index < MAX_CONSECUTIVE_CONTINUATIONS; index++) {
+			callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+			callback({ kind: "value", value: view({}) });
+			await vi.waitFor(() => expect(continueCalls()).toBe(index + 1));
+		}
+		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(session._emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false }));
+		expect(continueCalls()).toBe(MAX_CONSECUTIVE_CONTINUATIONS);
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: `agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`,
+		});
+	});
+
+	test("non-busy continuation submission failures are reported and settle", async () => {
+		const { runner, session, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "next", display: false }],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		const previous = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "continue") throw new Error("storage exploded");
+			if (previous === undefined) throw new Error("missing default submit implementation");
+			return previous(draft, context);
+		});
+
+		await driveRun(runner);
+
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: "agent_before_settle continuation failed: storage exploded",
+		});
+		expect(root.submit.mock.calls.some(([draft]) => draft.type === "input")).toBe(false);
+		expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(session._emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+	});
+
+	test("busy continuation falls back to a non-empty followUp input", async () => {
+		const { created, runner, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "next", display: false }],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		const previous = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "continue") {
+				throw new ConversationBusy("conv-1" as unknown as ConstructorParameters<typeof ConversationBusy>[0]);
+			}
+			if (previous === undefined) throw new Error("missing default submit implementation");
+			return previous(draft, context);
+		});
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() =>
+			expect(root.submit).toHaveBeenCalledWith(
+				{
+					type: "input",
+					content: "Continue.",
+					whenBusy: "followUp",
+					entry: {
+						kind: "tui.custom-message",
+						data: { customType: "durable-tui:continue", display: false },
+					},
+				},
+				BACKGROUND_CONTEXT,
+			),
+		);
+		expect(runner.emitError).not.toHaveBeenCalled();
+		expect(runner.emit).not.toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(created.session.isStreaming).toBe(true);
+	});
+
+	test("display true boundary custom_message is materialized once and the durable echo is suppressed", async () => {
+		const { created, runner, session, root, sessionManager } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "shown", display: true }],
+			continue: false,
+			context: emptyPreview,
+			valid: true,
+		});
+
+		await driveRun(runner);
+
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledWith("ctx", "shown", true, undefined);
+		const emitted = session._emit.mock.calls as [{ type?: string; message?: { customType?: string } }][];
+		expect(
+			emitted.filter(([event]) => event.type === "message_start" && event.message?.customType === "ctx"),
+		).toHaveLength(1);
+		expect(
+			emitted.filter(([event]) => event.type === "message_end" && event.message?.customType === "ctx"),
+		).toHaveLength(1);
+		expect(emitted.some(([event]) => event.type === "entry_appended")).toBe(false);
+
+		const writeDraft = (root.submit.mock.calls as [SubmissionDraft, Context][])
+			.map(([draft]) => draft)
+			.find((draft) => draft.type === "write" && draft.entry.kind === "tui.custom-message");
+		if (writeDraft?.type !== "write") throw new Error("custom message write draft not found");
+		const source = writeDraft.entry.model?.[0] as { timestamp: number } | undefined;
+		if (source === undefined) throw new Error("custom message write model missing");
+
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		callback({
+			kind: "value",
+			value: {
+				docs: { "pi.live": { run: {} } },
+				entries: [
+					{
+						id: "durable-custom-1",
+						kind: "tui.custom-message",
+						data: { customType: "ctx", display: true },
+						model: [{ role: "user", content: "shown", timestamp: source.timestamp }],
+					},
+				],
+			},
+		});
+		await vi.waitFor(() => expect(created.session.isStreaming).toBe(true));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+		const afterEcho = session._emit.mock.calls as [{ type?: string; message?: { customType?: string } }][];
+		expect(
+			afterEcho.filter(([event]) => event.type === "message_start" && event.message?.customType === "ctx"),
+		).toHaveLength(1);
+		expect(
+			afterEcho.filter(([event]) => event.type === "message_end" && event.message?.customType === "ctx"),
+		).toHaveLength(1);
 	});
 });

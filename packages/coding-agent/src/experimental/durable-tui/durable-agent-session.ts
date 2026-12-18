@@ -19,8 +19,8 @@
 
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ImageContent, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ImageContent, Message, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	Conversation,
@@ -36,7 +36,7 @@ import type {
 	ToolRegistration,
 	UserInput,
 } from "@earendil-works/pi-durable";
-import { Harness } from "@earendil-works/pi-durable";
+import { ConversationBusy, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type {
 	AgentSession,
@@ -63,8 +63,8 @@ import type {
 	ToolResultEvent,
 	ToolResultEventResult,
 } from "../../core/extensions/types.ts";
-import type { CustomMessage } from "../../core/messages.ts";
-import { type CompactionEntry, SessionManager } from "../../core/session-manager.ts";
+import { type CustomMessage, convertToLlm } from "../../core/messages.ts";
+import { type CompactionEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
@@ -89,6 +89,12 @@ import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "
 import { Subagent } from "./subagent.ts";
 import { createStableToolBridge } from "./tool-bridge.ts";
 import { rebuildTranscript } from "./transcript-rebuild.ts";
+
+/** Consecutive agent_before_settle continuations allowed before the facade stops the chain. */
+export const MAX_CONSECUTIVE_CONTINUATIONS = 5;
+
+/** Non-empty text for the busy-continuation followUp fallback (an empty input would surface as an empty user message). */
+const CONTINUATION_FOLLOW_UP_TEXT = "Continue.";
 
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
@@ -245,6 +251,26 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			runStarts: 0,
 		};
 		const pendingQueuedInputs: QueuedInput[] = [];
+		/** Visible custom messages already written to the session; their durable echo must not replay. */
+		const pendingVisibleEchoes: PendingVisibleEcho[] = [];
+		const recordVisibleCustomMessage = (message: VisibleCustomMessage): void => {
+			sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			const eventMessage: CustomMessage = {
+				role: "custom",
+				customType: message.customType,
+				content: message.content,
+				display: message.display,
+				...(message.details === undefined ? {} : { details: message.details }),
+				timestamp: message.timestamp,
+			};
+			internals.emitSessionEvent({ type: "message_start", message: eventMessage });
+			internals.emitSessionEvent({ type: "message_end", message: eventMessage });
+			pendingVisibleEchoes.push({
+				customType: message.customType,
+				timestamp: message.timestamp,
+				contentKey: visibleEchoContentKey(message.content),
+			});
+		};
 		let seam!: DurableFacadeSeam;
 		let systemPromptIgnoredNotified = false;
 		const notifySystemPromptIgnored = (): void => {
@@ -378,24 +404,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			emitQueueUpdate: () => internals.emitQueueUpdate(),
 			recordTitle,
 			pendingQueuedInputs,
-			recordVisibleCustomMessage: (message) => {
-				sessionManager.appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-				);
-				const eventMessage: CustomMessage = {
-					role: "custom",
-					customType: message.customType,
-					content: message.content,
-					display: message.display,
-					...(message.details === undefined ? {} : { details: message.details }),
-					timestamp: message.timestamp,
-				};
-				internals.emitSessionEvent({ type: "message_start", message: eventMessage });
-				internals.emitSessionEvent({ type: "message_end", message: eventMessage });
-			},
+			recordVisibleCustomMessage,
 			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
 		});
 		if (!internals.bindRuntimeSeam(seam)) {
@@ -521,9 +530,18 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 		};
 
-		/** Append boundary drafts; returns whether any draft added model context. */
-		const appendBoundaryEntries = async (drafts: readonly SessionBoundaryDraft[]): Promise<boolean> => {
-			let hasModelContext = false;
+		const pendingQueuedTexts = (): string[] => [...internals.steeringMessages, ...internals.followUpMessages];
+
+		const reportBoundaryError = (message: string): void => {
+			session.extensionRunner.emitError({
+				extensionPath: "<boundary>",
+				event: "agent_before_settle",
+				error: message,
+			});
+		};
+
+		/** Append boundary drafts; visible custom messages are materialized once in memory. */
+		const appendBoundaryEntries = async (drafts: readonly SessionBoundaryDraft[]): Promise<void> => {
 			for (const draft of drafts) {
 				if (draft.type === "custom") {
 					const entryId = sessionManager.appendCustomEntry(draft.customType, draft.data);
@@ -531,16 +549,27 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
 					await seam.persistCustomEntry({ customType: draft.customType, data: draft.data });
 				} else if (draft.type === "custom_message") {
-					hasModelContext = true;
-					const entryId = sessionManager.appendCustomMessageEntry(
-						draft.customType,
-						draft.content,
-						draft.display,
-						draft.details,
-					);
-					const entry = sessionManager.getEntry(entryId);
-					if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
 					const timestamp = Date.now();
+					if (draft.display) {
+						// Prewrite the visible message and let the TUI render it from the
+						// message_start pair; entry_appended would render a second copy.
+						recordVisibleCustomMessage({
+							customType: draft.customType,
+							content: draft.content,
+							display: true,
+							...(draft.details === undefined ? {} : { details: draft.details }),
+							timestamp,
+						});
+					} else {
+						const entryId = sessionManager.appendCustomMessageEntry(
+							draft.customType,
+							draft.content,
+							draft.display,
+							draft.details,
+						);
+						const entry = sessionManager.getEntry(entryId);
+						if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
+					}
 					await root.submit(
 						{
 							type: "write",
@@ -560,39 +589,104 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					throw new Error(`durable-tui: unsupported agent_before_settle draft type "${draft.type}"`);
 				}
 			}
-			return hasModelContext;
 		};
 
-		const buildBoundaryContext = (_drafts: SessionBoundaryDraft[]): BoundaryContextPreview => ({
-			contextEntries: [],
-			contextMessages: [],
-			llmMessages: [],
-			pendingMessages: [],
-			canContinue: false,
-		});
+		const buildBoundaryContext = (drafts: readonly SessionBoundaryDraft[]): BoundaryContextPreview => {
+			const now = Date.now();
+			const contextEntries: BoundaryContextPreview["contextEntries"] = [];
+			let baseMessages: AgentMessage[] = [];
+			if (typeof sessionManager.buildSessionProjection === "function") {
+				const projection = sessionManager.buildSessionProjection();
+				contextEntries.push(...projection.entries);
+				baseMessages = projection.messages;
+			} else if (typeof sessionManager.getBranch === "function") {
+				baseMessages = branchToContextMessages(sessionManager.getBranch());
+			}
+			const draftMessages: AgentMessage[] = [];
+			drafts.forEach((draft, index) => {
+				const timestamp = new Date(now).toISOString();
+				if (draft.type === "custom_message") {
+					const sourceEntry: SessionEntry = {
+						type: "custom_message",
+						id: `boundary-draft-${index}`,
+						parentId: null,
+						timestamp,
+						customType: draft.customType,
+						content: draft.content,
+						display: draft.display,
+						...(draft.details === undefined ? {} : { details: draft.details }),
+					};
+					const message: CustomMessage = {
+						role: "custom",
+						customType: draft.customType,
+						content: draft.content,
+						display: draft.display,
+						...(draft.details === undefined ? {} : { details: draft.details }),
+						timestamp: now,
+					};
+					contextEntries.push({ sourceEntry, messages: [message] });
+					draftMessages.push(message);
+				} else if (draft.type === "custom") {
+					const sourceEntry: SessionEntry = {
+						type: "custom",
+						id: `boundary-draft-${index}`,
+						parentId: null,
+						timestamp,
+						customType: draft.customType,
+						...(draft.data === undefined ? {} : { data: draft.data }),
+					};
+					contextEntries.push({ sourceEntry, messages: [] });
+				}
+			});
+			const contextMessages: AgentMessage[] = [...baseMessages, ...draftMessages];
+			const pendingTexts = pendingQueuedTexts();
+			const pendingMessages: AgentMessage[] = pendingTexts.map((text) => ({
+				role: "user",
+				content: [{ type: "text", text }],
+				timestamp: now,
+			}));
+			const llmMessages: Message[] = convertToLlm(contextMessages);
+			const finalRole = llmMessages[llmMessages.length - 1]?.role;
+			const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
+			return {
+				contextEntries,
+				contextMessages,
+				llmMessages,
+				pendingMessages,
+				canContinue: (hasNonSystemContext && finalRole !== "assistant") || pendingTexts.length > 0,
+			};
+		};
 
-		const runBeforeSettleBoundary = async (
-			outcome: AgentActivityOutcome,
-		): Promise<{ shouldContinue: boolean; hasModelContext: boolean }> => {
+		const runBeforeSettleBoundary = async (outcome: AgentActivityOutcome): Promise<boolean> => {
 			const runner = session.extensionRunner as Partial<ExtensionRunner>;
 			if (typeof runner.hasHandlers !== "function" || !runner.hasHandlers("agent_before_settle")) {
-				return { shouldContinue: false, hasModelContext: false };
+				return false;
 			}
 			if (typeof runner.emitBoundary !== "function") {
-				return { shouldContinue: false, hasModelContext: false };
+				return false;
 			}
 			const result = await runner.emitBoundary({ type: "agent_before_settle", outcome }, (entries) =>
 				buildBoundaryContext(entries),
 			);
-			const hasModelContext = await appendBoundaryEntries(result.entries);
-			return { shouldContinue: result.continue === true, hasModelContext };
+			const entries = result.entries ?? [];
+			await appendBoundaryEntries(entries);
+			const requestedContinue = result.continue === true;
+			const pendingInputs = pendingQueuedTexts().length > 0;
+			const shouldContinue = requestedContinue || pendingInputs;
+			if (shouldContinue && !(boundaryDraftsCarryModelContext(entries) || pendingInputs)) {
+				if (requestedContinue) {
+					reportBoundaryError("agent_before_settle requested continuation without runnable model context");
+				}
+				return false;
+			}
+			return shouldContinue;
 		};
 
 		const queueContinuationFollowUp = async (): Promise<void> => {
 			await root.submit(
 				{
 					type: "input",
-					content: "",
+					content: CONTINUATION_FOLLOW_UP_TEXT,
 					whenBusy: "followUp",
 					entry: {
 						kind: "tui.custom-message",
@@ -603,20 +697,22 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			);
 		};
 
-		const continueRunAfterBoundary = async (hasModelContext: boolean): Promise<boolean> => {
-			if (hasModelContext) {
-				try {
-					await root.submit({ type: "continue" }, context);
-					return true;
-				} catch {
-					// A run still holds the conversation: fall through to a queued follow-up.
+		const continueRunAfterBoundary = async (): Promise<boolean> => {
+			try {
+				await root.submit({ type: "continue" }, context);
+				return true;
+			} catch (error) {
+				if (!isConversationBusyError(error)) {
+					reportBoundaryError(`agent_before_settle continuation failed: ${errorMessageOf(error)}`);
+					return false;
 				}
 			}
+			// A run still holds the conversation: queue a follow-up to continue after it.
 			try {
 				await queueContinuationFollowUp();
 				return true;
 			} catch (error) {
-				console.error("[durable-tui] agent_before_settle continuation failed:", error);
+				reportBoundaryError(`agent_before_settle continuation followUp failed: ${errorMessageOf(error)}`);
 				return false;
 			}
 		};
@@ -636,6 +732,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			return "completed";
 		};
 
+		let consecutiveContinuations = 0;
+		let continuationPending = false;
+
 		watch.start(async (call) => {
 			if (call.kind !== "value") return;
 			const view = call.value;
@@ -644,10 +743,55 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			const run = chain.then(async () => {
 				if (closed) return;
 				const step = adapter.translate(view);
+				let events = step.events;
+				// A visible custom message already materialized in memory must not
+				// replay through the adapter when its durable entry arrives.
+				const suppressedVisibleEchoes: PendingVisibleEcho[] = [];
+				for (const entry of step.appendedEntries) {
+					if (entry.kind !== "tui.custom-message") continue;
+					const data = entry.data;
+					if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
+					const customType = (data as { customType?: unknown }).customType;
+					const display = (data as { display?: unknown }).display;
+					if (typeof customType !== "string" || display !== true) continue;
+					const source = entry.model?.[0];
+					if (source === undefined || typeof source.timestamp !== "number") continue;
+					const contentKey = visibleEchoContentKey(source.content);
+					const index = pendingVisibleEchoes.findIndex(
+						(pending) =>
+							pending.customType === customType &&
+							pending.timestamp === source.timestamp &&
+							pending.contentKey === contentKey,
+					);
+					if (index === -1) continue;
+					pendingVisibleEchoes.splice(index, 1);
+					suppressedVisibleEchoes.push({ customType, timestamp: source.timestamp, contentKey });
+				}
+				if (suppressedVisibleEchoes.length > 0) {
+					events = events.filter((event) => {
+						if (event.type !== "message_start" && event.type !== "message_end") return true;
+						const message = event.message as {
+							role?: string;
+							customType?: string;
+							timestamp?: number;
+							content?: unknown;
+						};
+						if (message.role !== "custom") return true;
+						const contentKey = visibleEchoContentKey(message.content);
+						return !suppressedVisibleEchoes.some(
+							(suppressed) =>
+								suppressed.customType === message.customType &&
+								suppressed.timestamp === message.timestamp &&
+								suppressed.contentKey === contentKey,
+						);
+					});
+				}
 				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
-				if (step.events.some((event) => event.type === "agent_start")) {
+				if (events.some((event) => event.type === "agent_start")) {
 					runState.running = true;
 					runState.runStarts++;
+					if (continuationPending) continuationPending = false;
+					else consecutiveContinuations = 0;
 					// Cheap reconciliation: a silently-drifted stable tool set
 					// (e.g. setActiveTools without a registry refresh) would
 					// otherwise freeze the mirror (oldfox review #4).
@@ -675,7 +819,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						}
 					}
 				}
-				for (const event of step.events) {
+				for (const event of events) {
 					await internals.ingestAgentEvent(event);
 					if (event.type === "message_end") {
 						// Keep durable entry ids resolvable to session entry ids
@@ -691,7 +835,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				}
 				let agentEndMessages: readonly unknown[] | undefined;
 				let hasAgentEnd = false;
-				for (const event of step.events) {
+				for (const event of events) {
 					if (event.type === "agent_end") {
 						hasAgentEnd = true;
 						agentEndMessages = event.messages;
@@ -700,16 +844,24 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				}
 				if (hasAgentEnd) {
 					let shouldContinue = false;
-					let hasModelContext = false;
 					try {
-						const boundary = await runBeforeSettleBoundary(outcomeFromAgentEnd(agentEndMessages));
-						shouldContinue = boundary.shouldContinue;
-						hasModelContext = boundary.hasModelContext;
+						shouldContinue = await runBeforeSettleBoundary(outcomeFromAgentEnd(agentEndMessages));
 					} catch (error) {
 						console.error("[durable-tui] agent_before_settle failed:", error);
 					}
 					if (shouldContinue && !runState.abortRequested) {
-						shouldContinue = await continueRunAfterBoundary(hasModelContext);
+						if (consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS) {
+							reportBoundaryError(
+								`agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`,
+							);
+							shouldContinue = false;
+						} else {
+							shouldContinue = await continueRunAfterBoundary();
+							if (shouldContinue) {
+								consecutiveContinuations++;
+								continuationPending = true;
+							}
+						}
 					} else {
 						shouldContinue = false;
 					}
@@ -717,6 +869,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						runState.running = true;
 					} else {
 						runState.running = false;
+						consecutiveContinuations = 0;
+						continuationPending = false;
 						await internals.emitExtensionEvent({ type: "agent_settled", aborted: runState.abortRequested });
 						internals.emitSessionEvent({ type: "agent_settled", aborted: runState.abortRequested });
 						runState.abortRequested = false;
@@ -1343,9 +1497,18 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 				if (options?.triggerTurn === false) {
 					// Busy context-only message: durable queues the write in the
 					// inbox and places it at the next boundary, so the same run's
-					// later generations see it. A display:true record surfaces
-					// through the event adapter once that entry lands.
-					await writeContextMessage(data, content);
+					// later generations see it. A display:true record is mirrored
+					// into the live session now; its durable echo is suppressed.
+					const timestamp = await writeContextMessage(data, content);
+					if (message.display === true) {
+						deps.recordVisibleCustomMessage?.({
+							customType: message.customType,
+							content,
+							display: true,
+							...(message.details === undefined ? {} : { details: message.details }),
+							timestamp,
+						});
+					}
 					return;
 				}
 				const behavior =
@@ -1369,6 +1532,66 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			await submitIdle(content, text, entry, false);
 		},
 	};
+}
+
+type PendingVisibleEcho = {
+	customType: string;
+	timestamp: number;
+	contentKey: string;
+};
+
+function visibleEchoContentKey(content: unknown): string {
+	try {
+		return JSON.stringify(content) ?? "";
+	} catch {
+		return String(content);
+	}
+}
+
+function branchToContextMessages(entries: readonly SessionEntry[]): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			messages.push({
+				role: "custom",
+				customType: entry.customType,
+				content: entry.content ?? [],
+				display: entry.display,
+				...(entry.details === undefined ? {} : { details: entry.details }),
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		} else if (entry.type === "compaction") {
+			messages.push({
+				role: "compactionSummary",
+				summary: entry.summary,
+				tokensBefore: entry.tokensBefore,
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		} else if (entry.type === "branch_summary") {
+			messages.push({
+				role: "branchSummary",
+				summary: entry.summary,
+				fromId: entry.fromId,
+				timestamp: Date.parse(entry.timestamp) || Date.now(),
+			});
+		}
+	}
+	return messages;
+}
+
+function boundaryDraftsCarryModelContext(drafts: readonly SessionBoundaryDraft[]): boolean {
+	return drafts.some((draft) => draft.type === "custom_message" && draft.content.length > 0);
+}
+
+function isConversationBusyError(error: unknown): boolean {
+	if (error instanceof ConversationBusy) return true;
+	return error instanceof Error && (error.name === "ConversationBusy" || /(^|\s)busy(\s|$)/i.test(error.message));
+}
+
+function errorMessageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 function buildInputContent(text: string, images: readonly ImageContent[] | undefined): UserInput {
