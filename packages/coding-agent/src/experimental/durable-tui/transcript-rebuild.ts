@@ -11,12 +11,17 @@
 //     counterpart, so rebuilt context estimates run slightly low.
 //   tui.custom-entry (display-only write with data { customType, data? })
 //     → { type: "custom", customType, data } (pi.appendEntry parity)
+//   tui.custom-message (extension custom message: data { customType, display },
+//     model [user message carrying its content]) → { type: "custom_message",
+//     customType, content, display } (pi.sendMessage / before_agent_start
+//     parity). Hidden messages (display: false) still contribute to model
+//     context, so they are replayed too and the TUI hides them by display.
 // Session entry ids reuse the durable entry ids, so `pi.compaction`'s `head`
 // reference (the first kept entry) is valid in the rebuilt chain as-is.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
+import type { CustomMessageEntry, FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
 import { normalizeUserMessage } from "./event-adapter.ts";
 
 const SUMMARY_OPEN = "<summary>";
@@ -90,6 +95,19 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 				timestamp,
 			};
 		}
+		case "tui.custom-message": {
+			const payload = customMessagePayload(entry);
+			if (payload === undefined) return undefined;
+			return {
+				type: "custom_message",
+				customType: payload.customType,
+				content: payload.content,
+				display: payload.display,
+				id: String(entry.id),
+				parentId: null,
+				timestamp,
+			};
+		}
 		case "tui.custom-entry": {
 			const payload = customEntryPayload(entry);
 			if (payload === undefined) return undefined;
@@ -106,6 +124,23 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			// pi.system and unknown/future kinds: display-only here.
 			return undefined;
 	}
+}
+
+/** Validate the stored `tui.custom-message` payload and content at the durable boundary. */
+function customMessagePayload(
+	entry: EntryRecord,
+): Pick<CustomMessageEntry, "customType" | "content" | "display"> | undefined {
+	const value = entry.data;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const customType = (value as { customType?: unknown }).customType;
+	if (typeof customType !== "string") return undefined;
+	const content = entry.model?.[0]?.content;
+	if (typeof content !== "string" && !Array.isArray(content)) return undefined;
+	return {
+		customType,
+		content: content as CustomMessageEntry["content"],
+		display: (value as { display?: unknown }).display === true,
+	};
 }
 
 /** Validate the stored `tui.custom-entry` payload at the durable storage boundary. */

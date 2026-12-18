@@ -5,6 +5,16 @@
 // (`Conversation.watch()`), so this adapter diffs successive ConversationView
 // values — transcript entries plus the `pi.live` document — and re-derives the
 // event shapes the stock agent would have emitted for the same steps.
+//
+// `tui.custom-message` entries are written by the durable-tui facade for
+// extension-injected custom messages (`pi.sendMessage` / a `before_agent_start`
+// handler's `message`): `data: { customType, display }` and `model: [user
+// message carrying the custom content]`. `display: false` is model-visible but
+// hidden from the UI: no message_start/message_end is emitted (no user bubble),
+// while the run framing and bookkeeping around it are unaffected. `display:
+// true` becomes a stock `CustomMessage` (`role: "custom"`): message_start and
+// message_end are emitted as upstream `_appendCustomMessage` does, so
+// AgentSession persists it as a CustomMessageEntry and the TUI renders it.
 
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
@@ -15,6 +25,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import type { ConversationView, EntryRecord, LiveState, ToolSlot } from "@earendil-works/pi-durable";
+import type { CustomMessage } from "../../core/messages.ts";
 
 type ContentBlock = AssistantMessage["content"][number];
 /** What the adapter announced about one `pi.live.tools` slot so far. */
@@ -107,6 +118,26 @@ export class DurableEventAdapter {
 
 	private syncEntries(appended: readonly EntryRecord[], events: AgentEvent[]): void {
 		for (const entry of appended) {
+			if (entry.kind === "tui.custom-message") {
+				const record = customMessageRecord(entry);
+				// Malformed or hidden records stay out of the event stream; run
+				// framing around them is untouched.
+				if (record === undefined || !record.display) continue;
+				const source = entry.model?.[0];
+				if (source === undefined || !this.runAnnounced) continue;
+				const content = source.content;
+				if (typeof content !== "string" && !Array.isArray(content)) continue;
+				const message = {
+					role: "custom",
+					customType: record.customType,
+					content: content as CustomMessage["content"],
+					display: true,
+					timestamp: customTimestamp(source.timestamp),
+				} as CustomMessage;
+				events.push({ type: "message_start", message }, { type: "message_end", message });
+				this.runMessages.push(message);
+				continue;
+			}
 			const message = entryMessage(entry);
 			if (message === undefined) continue;
 			if (message.role === "system") continue; // stable never emits system messages as agent events
@@ -517,6 +548,25 @@ export function normalizeUserMessage(message: Message): AgentMessage {
 		...message,
 		content: [{ type: "text", text: message.content }],
 	} as unknown as AgentMessage;
+}
+
+/** The `data` payload of a `tui.custom-message` entry; `display` missing is hidden. */
+function customMessageRecord(entry: EntryRecord): { customType: string; display: boolean } | undefined {
+	const value = entry.data;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const customType = (value as { customType?: unknown }).customType;
+	if (typeof customType !== "string") return undefined;
+	return { customType, display: (value as { display?: unknown }).display === true };
+}
+
+/** A millisecond timestamp for a CustomMessage from a durable user message. */
+function customTimestamp(timestamp: unknown): number {
+	if (typeof timestamp === "number" && Number.isFinite(timestamp)) return timestamp;
+	if (typeof timestamp === "string") {
+		const parsed = Date.parse(timestamp);
+		if (!Number.isNaN(parsed)) return parsed;
+	}
+	return Date.now();
 }
 
 function entryMessage(entry: EntryRecord): AgentMessage | undefined {

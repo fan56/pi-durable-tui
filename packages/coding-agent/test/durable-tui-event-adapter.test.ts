@@ -340,4 +340,55 @@ describe("DurableEventAdapter", () => {
 		expect(perStep.at(-1)!.filter((event) => event.type === "tool_execution_end")).toHaveLength(1);
 		expect(ends[0]!.isError).toBe(false);
 	});
+
+	test("hidden tui.custom-message entries shape no events and do not disturb run bookkeeping", () => {
+		const adapter = new DurableEventAdapter();
+		const hidden = {
+			id: "c1",
+			kind: "tui.custom-message",
+			data: { customType: "topic-memory", display: false },
+			model: [{ role: "user", content: [{ type: "text", text: "secret context" }], timestamp: 1 }],
+		} as unknown as EntryRecord;
+		const answer = { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: "" };
+		const baseline = adapter.translate(view([]));
+		const started = adapter.translate(view([], live({ run: { ...RUN } })));
+		const hiddenStep = adapter.translate(view([hidden], live({ run: { ...RUN } })));
+		expect([baseline, started, hiddenStep].flatMap((step) => step.events).map((event) => event.type)).toEqual([
+			"agent_start",
+		]);
+		// The hidden entry still surfaces to the facade for id mapping, but no bubble.
+		expect(hiddenStep.appendedEntries.map((entry) => entry.id)).toEqual(["c1"]);
+
+		const assistantStep = adapter.translate(view([hidden, assistantEntry("e1", answer)], live({ run: { ...RUN } })));
+		expect(assistantStep.events.map((event) => event.type)).toEqual(["turn_start", "message_start", "message_end"]);
+		const endStep = adapter.translate(view([hidden, assistantEntry("e1", answer)]));
+		const agentEnd = endStep.events.at(-1)! as AnyEvent;
+		expect(agentEnd.type).toBe("agent_end");
+		expect((agentEnd.messages as { role: string }[]).map((message) => message.role)).toEqual(["assistant"]);
+	});
+
+	test("visible tui.custom-message entries enter the session as custom messages", () => {
+		const adapter = new DurableEventAdapter();
+		const visible = {
+			id: "c1",
+			kind: "tui.custom-message",
+			data: { customType: "ext.note", display: true },
+			model: [{ role: "user", content: [{ type: "text", text: "shown context" }], timestamp: 123 }],
+		} as unknown as EntryRecord;
+		adapter.translate(view([]));
+		adapter.translate(view([], live({ run: { ...RUN } })));
+		const stepEvents = adapter.translate(view([visible], live({ run: { ...RUN } }))).events as AnyEvent[];
+		expect(stepEvents.map((event) => event.type)).toEqual(["message_start", "message_end"]);
+		expect(stepEvents[0]!.message).toMatchObject({
+			role: "custom",
+			customType: "ext.note",
+			content: [{ type: "text", text: "shown context" }],
+			display: true,
+			timestamp: 123,
+		});
+		expect(stepEvents[1]!.message).toBe(stepEvents[0]!.message);
+		const agentEnd = adapter.translate(view([visible])).events.at(-1)! as AnyEvent;
+		expect(agentEnd.type).toBe("agent_end");
+		expect((agentEnd.messages as AnyEvent[]).map((message) => message.role)).toEqual(["custom"]);
+	});
 });
