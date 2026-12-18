@@ -2,7 +2,7 @@
 // Same shape as ../durable/sessions.ts, but rooted at durable-tui-sessions.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, renameSync, statSync } from "node:fs";
+import { existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getAgentDir } from "../../config.ts";
@@ -18,13 +18,23 @@ export interface TuiSessionLocation {
 	release(): Promise<void>;
 }
 
+/** Canonical cwd used for session lookup: realpath(resolve(cwd)), tolerating missing paths. */
+export function normalizeSessionCwd(cwd: string): string {
+	const resolved = resolve(cwd);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
 /** The per-cwd sessions root directory (hash-partitioned, prototype-isolated). */
 export function tuiSessionsRoot(cwd: string): string {
 	return join(
 		getAgentDir(),
 		"experimental",
 		"durable-tui-sessions",
-		createHash("sha256").update(cwd).digest("hex").slice(0, 24),
+		createHash("sha256").update(normalizeSessionCwd(cwd)).digest("hex").slice(0, 24),
 	);
 }
 

@@ -6,8 +6,7 @@
 // facade. Any failure after teardown rolls back to the previous session with a
 // warning diagnostic; refusals of unsupported targets throw as before.
 
-import { realpathSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename } from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type {
 	CreateAgentSessionRuntimeFactory,
@@ -32,6 +31,7 @@ import type {
 	RemoveImportCopyOptions,
 	SeedAgentConfig,
 } from "./session-import-types.ts";
+import { normalizeSessionCwd } from "./session-location.ts";
 
 const CARRIER_SUFFIX = "/carrier.jsonl";
 const SESSION_ID_PATTERN = /^\d{13}-[0-9a-f-]{36}$/u;
@@ -213,10 +213,11 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 
 			switch (branch.kind) {
 				case "reuse": {
-					createdCwd = branch.cwd;
+					const cwd = normalizeSessionCwd(branch.cwd);
+					createdCwd = cwd;
 					createdNewDirectory = false;
 					facade = await createFacade(
-						{ cwd: branch.cwd, continueSession: false, sessionId: basename(branch.directory) },
+						{ cwd, continueSession: false, sessionId: basename(branch.directory) },
 						options.sessionStartEvent,
 					);
 					break;
@@ -224,21 +225,22 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 				case "resume-import": {
 					const plan = deps.planImport({ kind: "manager", manager: options.sessionManager });
 					if (plan.empty) throw new Error(EMPTY_IMPORT_ERROR);
-					const root = deps.sessionsRoot(normalizeCwd(options.cwd));
+					const cwd = normalizeSessionCwd(options.cwd);
+					const root = deps.sessionsRoot(cwd);
 					const existing = await deps.findImportedByHash(root, plan.contentHash);
 					if (existing !== undefined) {
-						createdCwd = options.cwd;
+						createdCwd = cwd;
 						createdNewDirectory = false;
 						facade = await createFacade(
-							{ cwd: options.cwd, continueSession: false, sessionId: basename(existing.directory) },
+							{ cwd, continueSession: false, sessionId: basename(existing.directory) },
 							options.sessionStartEvent,
 						);
 					} else {
-						createdCwd = options.cwd;
+						createdCwd = cwd;
 						createdNewDirectory = true;
 						facade = await createFacade(
 							{
-								cwd: options.cwd,
+								cwd,
 								continueSession: false,
 								importPlan: plan,
 								...(plan.seedAgent === undefined ? {} : { seedAgent: plan.seedAgent }),
@@ -252,7 +254,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 				}
 				case "fork": {
 					const plan = branch.plan;
-					const cwd = previous?.cwd ?? options.cwd;
+					const cwd = normalizeSessionCwd(previous?.cwd ?? options.cwd);
 					const seedAgent = forkSeedAgent(token, previous);
 					const sidecar: DurableTuiSessionSidecarSeed = {
 						parent: plan.parent,
@@ -273,18 +275,20 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 					break;
 				}
 				case "carrier": {
-					createdCwd = branch.cwd;
+					const cwd = normalizeSessionCwd(branch.cwd);
+					createdCwd = cwd;
 					createdNewDirectory = false;
 					facade = await createFacade(
-						{ cwd: branch.cwd, continueSession: false, sessionId: branch.locationId },
+						{ cwd, continueSession: false, sessionId: branch.locationId },
 						options.sessionStartEvent,
 					);
 					break;
 				}
 				case "new": {
-					createdCwd = options.cwd;
+					const cwd = normalizeSessionCwd(options.cwd);
+					createdCwd = cwd;
 					createdNewDirectory = true;
-					facade = await createFacade({ cwd: options.cwd, continueSession: false }, options.sessionStartEvent);
+					facade = await createFacade({ cwd, continueSession: false }, options.sessionStartEvent);
 					break;
 				}
 			}
@@ -293,7 +297,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			activate(facade);
 			if (cleanupToken !== undefined) {
 				copyCleaned = true;
-				await cleanupImportCopy(cleanupToken, previous?.cwd ?? options.cwd);
+				await cleanupImportCopy(cleanupToken, normalizeSessionCwd(previous?.cwd ?? options.cwd));
 			}
 			return toRuntimeResult(facade, diagnostics);
 		} catch (error) {
@@ -305,7 +309,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 				}
 				if (createdNewDirectory) {
 					try {
-						await deps.discardCreated?.(created, createdCwd ?? options.cwd);
+						await deps.discardCreated?.(created, createdCwd ?? normalizeSessionCwd(options.cwd));
 					} catch (discardError) {
 						console.error("[durable-tui] discarding created session failed:", discardError);
 					}
@@ -314,7 +318,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			}
 			if (cleanupToken !== undefined && !copyCleaned) {
 				copyCleaned = true;
-				await cleanupImportCopy(cleanupToken, previous?.cwd ?? options.cwd);
+				await cleanupImportCopy(cleanupToken, normalizeSessionCwd(previous?.cwd ?? options.cwd));
 			}
 			if (previous === undefined) throw error;
 			try {
@@ -347,23 +351,13 @@ function resolveBranch(
 	if (token?.kind === "fork") return { kind: "fork", plan: token.plan };
 	if (reason === "resume") {
 		const file = options.sessionManager.getSessionFile() ?? "";
-		const carrierCwd = previous?.cwd ?? options.cwd;
+		const carrierCwd = normalizeSessionCwd(previous?.cwd ?? options.cwd);
 		const id = durableIdFromCarrierPath(file, carrierCwd, deps.sessionsRoot);
 		if (id === undefined) throw new Error(NON_DURABLE_SWITCH_ERROR);
 		return { kind: "carrier", locationId: id, cwd: carrierCwd };
 	}
 	if (reason === "fork") throw new Error(CROSS_STORE_FORK_ERROR);
 	return { kind: "new" };
-}
-
-/** Match selectTuiSession's realpath(resolve(cwd)) normalization, tolerating missing paths. */
-function normalizeCwd(cwd: string): string {
-	const resolved = resolve(cwd);
-	try {
-		return realpathSync(resolved);
-	} catch {
-		return resolved;
-	}
 }
 
 function durableIdFromCarrierPath(
@@ -383,12 +377,13 @@ async function reopenPrevious(
 	previous: DurableTuiCurrentSession,
 ): Promise<DurableTuiSessionFacade> {
 	const previousFile = options.sessionStartEvent?.previousSessionFile;
+	const cwd = normalizeSessionCwd(previous.cwd);
 	const parsedId =
-		previousFile === undefined ? undefined : durableIdFromCarrierPath(previousFile, previous.cwd, deps.sessionsRoot);
+		previousFile === undefined ? undefined : durableIdFromCarrierPath(previousFile, cwd, deps.sessionsRoot);
 	const sessionId = parsedId ?? previous.locationId;
 	const facadeOptions: DurableTuiSessionFacadeOptions = {
 		...mergeRuntimeExtensions(deps.baseOptions, deps.seam.getRuntimeExtensionSources()),
-		cwd: previous.cwd,
+		cwd,
 		continueSession: false,
 		sessionId,
 		sessionStartEvent: {

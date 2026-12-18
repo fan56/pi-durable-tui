@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -460,6 +460,55 @@ describe("durable-tui session guard", () => {
 			directory: importedDir,
 			sourcePath: stockPath,
 		});
+	});
+
+	test("normalizes a symlinked source header cwd to the same root in the guard and the host", async () => {
+		const handlers = register();
+		const projectDir = tempDir();
+		const symlinkCwd = join(tempDir(), "project-link");
+		symlinkSync(projectDir, symlinkCwd, "dir");
+		const realProject = realpathSync(projectDir);
+		const { ctx, notify, confirm } = context(symlinkCwd, false);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const stockPath = writeStockSession({ cwd: symlinkCwd, dir: projectDir });
+		const plan = planStockImport({ kind: "file", path: stockPath });
+		const importedId = "1794385047183-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+		const importedDir = writeImportedSession(projectDir, plan.contentHash, importedId);
+		expect(importedDir).toBe(join(tuiSessionsRoot(realProject), importedId));
+
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toEqual({
+			kind: "reuse",
+			targetPath: stockPath,
+			locationId: importedId,
+			cwd: realProject,
+			directory: importedDir,
+			sourcePath: stockPath,
+		});
+
+		// Re-register the token and let the host open the same normalized cwd.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		const createdFacade = makeFacade(NEXT_ID, realProject);
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => createdFacade.facade);
+		const factory = createMainRuntimeFactory({ createDurableTuiSession: create, baseOptions: {} });
+		const sessionManager = { getSessionFile: () => stockPath } as unknown as SessionManager;
+		await factory({
+			cwd: symlinkCwd,
+			agentDir: "/agent",
+			sessionManager,
+			sessionStartEvent: { type: "session_start", reason: "resume" },
+		});
+		expect(create).toHaveBeenCalledTimes(1);
+		const options = create.mock.calls[0]![0];
+		expect(options.cwd).toBe(realProject);
+		expect(options.sessionId).toBe(importedId);
+		expect(options.continueSession).toBe(false);
 	});
 
 	test("does not reuse an import stored under the old current cwd when the source header cwd differs", async () => {

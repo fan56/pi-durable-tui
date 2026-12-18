@@ -12,13 +12,13 @@
 //   - /fork and /clone build a plan through the mounted fork host, then
 //     register a fork token.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { clearPendingSwitch, setPendingSwitch } from "./session-import-seam.ts";
 import type { DurableTuiCurrentSession, DurableTuiSeam, ForkPlan, SeedAgentConfig } from "./session-import-types.ts";
 import { planStockImport } from "./session-import-wiring.ts";
-import { tuiSessionsRoot } from "./session-location.ts";
+import { normalizeSessionCwd, tuiSessionsRoot } from "./session-location.ts";
 import { findImportedByHash } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
 
@@ -205,19 +205,9 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 	return undefined;
 }
 
-/** Match selectTuiSession's realpath(resolve(cwd)) normalization, tolerating missing paths. */
-function normalizeCwd(cwd: string): string {
-	const resolved = resolve(cwd);
-	try {
-		return realpathSync(resolved);
-	} catch {
-		return resolved;
-	}
-}
-
 function effectiveCwdOf(sourceCwd: string, ctxCwd: string): string {
-	if (sourceCwd !== "" && existsSync(sourceCwd)) return normalizeCwd(sourceCwd);
-	return normalizeCwd(ctxCwd);
+	if (sourceCwd !== "" && existsSync(sourceCwd)) return normalizeSessionCwd(sourceCwd);
+	return normalizeSessionCwd(ctxCwd);
 }
 
 function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {

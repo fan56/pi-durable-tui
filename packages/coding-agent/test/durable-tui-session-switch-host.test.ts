@@ -1,3 +1,5 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EntryId } from "@earendil-works/pi-durable";
 import { describe, expect, test, vi } from "vitest";
@@ -338,6 +340,56 @@ describe("durable-tui session switch host", () => {
 		});
 		expect(result.session).toBe(nextFacade.session);
 		expect(result.diagnostics.some((diagnostic) => diagnostic.type === "info")).toBe(false);
+	});
+
+	test("normalizes a symlinked runtime cwd for the idempotent import lookup", async () => {
+		const base = mkdtempSync(join(tmpdir(), "durable-tui-switch-host-"));
+		try {
+			const project = join(base, "project");
+			const symlinkCwd = join(base, "project-link");
+			mkdirSync(project);
+			symlinkSync(project, symlinkCwd, "dir");
+			const realProject = realpathSync(project);
+			const { previous } = makePrevious({ locationId: ID_A, cwd: symlinkCwd });
+			const seamInfo = makeSeam({ current: previous });
+			const plan = makePlan({ contentHash: "hash-symlink" });
+			const planImport = vi.fn((_source: ImportSource) => plan);
+			const findImportedByHash = vi.fn(async () => makeSummary(ID_C)) as unknown as FindImportedByHashFn;
+			const sessionsRootSpy = vi.fn((cwd: string) => `/sessions-root${cwd}`);
+			const removeImportCopy = vi.fn(async () => ({ removed: true }));
+			const nextFacade = makeFacade({ locationId: ID_C, cwd: realProject });
+			const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+			const deps = makeDeps(seamInfo, {
+				createDurableTuiSession: create,
+				planImport: planImport as unknown as PlanImportFn,
+				findImportedByHash,
+				removeImportCopy,
+				sessionsRoot: sessionsRootSpy,
+			});
+			const factory = createRuntimeFactory(deps);
+			seamInfo.setPending({
+				kind: "import",
+				targetPath: "/stable/copy.jsonl",
+				resolvedTargetPath: "/stable/resolved-copy.jsonl",
+				destinationExistedBefore: false,
+			});
+
+			await factory(
+				makeRuntimeOptions({
+					cwd: symlinkCwd,
+					sessionFile: "/stable/copy.jsonl",
+					reason: "resume",
+				}),
+			);
+
+			expect(sessionsRootSpy).toHaveBeenCalledWith(realProject);
+			expect(findImportedByHash).toHaveBeenCalledWith(`/sessions-root${realProject}`, "hash-symlink");
+			const options = create.mock.calls[0]![0];
+			expect(options.cwd).toBe(realProject);
+			expect(options.sessionId).toBe(ID_C);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
 	});
 
 	test("imports into a new directory with sidecar provenance, diagnostics and copy cleanup", async () => {
