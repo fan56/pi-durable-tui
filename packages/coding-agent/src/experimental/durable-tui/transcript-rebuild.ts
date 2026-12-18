@@ -9,6 +9,8 @@
 //   pi.reset with a handoff user message → { type: "message" }; without → skipped
 //   pi.system (positional prompt) → skipped: stable has no transcript
 //     counterpart, so rebuilt context estimates run slightly low.
+//   tui.custom-entry (display-only write with data { customType, data? })
+//     → { type: "custom", customType, data } (pi.appendEntry parity)
 // Session entry ids reuse the durable entry ids, so `pi.compaction`'s `head`
 // reference (the first kept entry) is valid in the rebuilt chain as-is.
 
@@ -88,10 +90,32 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 				timestamp,
 			};
 		}
+		case "tui.custom-entry": {
+			const payload = customEntryPayload(entry);
+			if (payload === undefined) return undefined;
+			return {
+				type: "custom",
+				customType: payload.customType,
+				...(payload.data === undefined ? {} : { data: payload.data }),
+				id: String(entry.id),
+				parentId: null,
+				timestamp,
+			};
+		}
 		default:
 			// pi.system and unknown/future kinds: display-only here.
 			return undefined;
 	}
+}
+
+/** Validate the stored `tui.custom-entry` payload at the durable storage boundary. */
+function customEntryPayload(entry: EntryRecord): { customType: string; data?: unknown } | undefined {
+	const value = entry.data;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const customType = (value as { customType?: unknown }).customType;
+	if (typeof customType !== "string") return undefined;
+	const data = (value as { data?: unknown }).data;
+	return data === undefined ? { customType } : { customType, data };
 }
 
 /** Rebuild the active transcript of a durable conversation view. */
