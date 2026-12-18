@@ -12,7 +12,8 @@
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, AgentSessionEvent } from "../../core/agent-session.ts";
-import type { InputSource } from "../../core/extensions/types.ts";
+import type { ExtensionRuntime, InputSource } from "../../core/extensions/types.ts";
+import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 
 /** Input-handler result: `undefined` means an extension consumed the input. */
 export type HeadlessInputResult = { text: string; images: ImageContent[] | undefined } | undefined;
@@ -69,12 +70,13 @@ export interface HeadlessSessionContract {
 	 */
 	onToolRegistryRefresh(callback: () => void): void;
 	/**
-	 * Extension commands and handlers drive the LLM through `pi.sendMessage`,
-	 * which would light up the never-running in-process agent and race the
-	 * durable engine on the same SessionManager. Replace those entry points
-	 * with loud failures; returns false when the runtime shape changed.
+	 * Replace the runner runtime's `pi.sendMessage`, `pi.sendUserMessage`, and
+	 * `pi.appendEntry` with seam-backed implementations. Without a seam those
+	 * entries throw an actionable error instead of lighting up the
+	 * never-running in-process agent. Returns false when the runtime shape
+	 * changed (upstream private access).
 	 */
-	guardExtensionLlmCalls(): boolean;
+	bindRuntimeSeam(seam: DurableRuntimeSeam | undefined): boolean;
 }
 
 /** Bind the contract to a real AgentSession built with a non-running agent. */
@@ -115,21 +117,46 @@ export function bindHeadlessInternals(session: AgentSession): HeadlessSessionCon
 				return result;
 			};
 		},
-		guardExtensionLlmCalls: () => {
+		bindRuntimeSeam: (seam) => {
 			const runner = session.extensionRunner as unknown as {
-				runtime?: Record<string, unknown>;
+				runtime?: Partial<Pick<ExtensionRuntime, "sendMessage" | "sendUserMessage" | "appendEntry">>;
 			};
 			const runtime = runner?.runtime;
-			if (runtime === undefined || !("sendMessage" in runtime) || !("sendUserMessage" in runtime)) {
+			if (
+				runtime === undefined ||
+				typeof runtime.sendMessage !== "function" ||
+				typeof runtime.sendUserMessage !== "function" ||
+				typeof runtime.appendEntry !== "function"
+			) {
 				return false;
 			}
-			const refuse = (method: string) => (): never => {
-				throw new Error(
-					`durable-tui: pi.${method} is not supported here — the durable engine owns the conversation loop`,
-				);
+			if (seam === undefined) {
+				const unavailable = (method: string) => (): never => {
+					throw new Error(
+						`durable-tui: pi.${method} is unavailable — the durable engine owns the conversation loop and no runtime seam is bound. Open the session through DurableAgentSession (which binds the seam) instead of using the headless layer directly.`,
+					);
+				};
+				runtime.sendMessage = unavailable("sendMessage");
+				runtime.sendUserMessage = unavailable("sendUserMessage");
+				runtime.appendEntry = unavailable("appendEntry");
+				return true;
+			}
+			const reportError = (event: string, error: unknown): void => {
+				session.extensionRunner.emitError({
+					extensionPath: "<runtime>",
+					event,
+					error: error instanceof Error ? error.message : String(error),
+				});
 			};
-			runtime.sendMessage = refuse("sendMessage");
-			runtime.sendUserMessage = refuse("sendUserMessage");
+			runtime.sendMessage = (message, options) => {
+				void seam.sendMessage(message, options).catch((error) => reportError("send_message", error));
+			};
+			runtime.sendUserMessage = (content, options) => {
+				void seam.sendUserMessage(content, options).catch((error) => reportError("send_user_message", error));
+			};
+			runtime.appendEntry = (customType, data) => {
+				void seam.persistCustomEntry({ customType, data }).catch((error) => reportError("append_entry", error));
+			};
 			return true;
 		},
 	};
