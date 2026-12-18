@@ -1,16 +1,80 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, type FauxResponseStep, fauxProvider } from "@earendil-works/pi-ai";
+import { Agent } from "@earendil-works/pi-agent-core";
+import { createModels, type FauxResponseStep, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { createRegistry, Harness, type Submission } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { describe, expect, test, vi } from "vitest";
+import { AgentSession, type AgentSessionEvent } from "../src/core/agent-session.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import {
+	createDurableTuiSession,
 	createRuntimeSeam,
 	type DurableFacadeRunState,
 	type DurableRuntimeSeamDeps,
 } from "../src/experimental/durable-tui/durable-agent-session.ts";
+import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createTestResourceLoader } from "./utilities.ts";
+
+const h = vi.hoisted(() => ({
+	session: undefined as unknown,
+	services: undefined as unknown,
+	registry: undefined as unknown,
+	sessionFactory: undefined as unknown,
+	location: {
+		cwd: "",
+		directory: "",
+		database: "",
+		id: "location-1",
+		created: true,
+		release: vi.fn(async () => undefined),
+	},
+}));
+
+vi.mock("../src/core/agent-session-services.ts", () => ({
+	createAgentSessionServices: vi.fn(async () => h.services),
+	createAgentSessionFromServices: vi.fn(async (options: unknown) => {
+		const factory = h.sessionFactory as (options: unknown) => Promise<AgentSession>;
+		const session = await factory(options);
+		h.session = session;
+		return { session, extensionsResult: {} };
+	}),
+}));
+vi.mock("../src/experimental/durable-tui/session-location.ts", () => ({
+	selectTuiSession: vi.fn(async () => h.location),
+	selectTuiSessionById: vi.fn(async () => h.location),
+}));
+vi.mock("../src/experimental/durable-tui/session-meta.ts", () => ({
+	readMeta: vi.fn(async () => ({})),
+	setCurrentTuiSessionId: vi.fn(),
+	updateMeta: vi.fn(async () => undefined),
+	writeInitialMeta: vi.fn(async () => undefined),
+}));
+vi.mock("../src/experimental/durable-tui/tool-bridge.ts", () => ({
+	createStableToolBridge: vi.fn(() => ({ sync: vi.fn(), knownToolNames: new Set<string>() })),
+}));
+vi.mock("../src/experimental/durable-tui/transcript-rebuild.ts", () => ({
+	rebuildTranscript: vi.fn(() => ({ fileEntries: [], idMap: new Map(), stats: { mapped: 0, skipped: 0 } })),
+}));
+vi.mock("../src/experimental/durable-tui/harness-setup.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/experimental/durable-tui/harness-setup.ts")>();
+	return {
+		...actual,
+		configureHarnessHttp: vi.fn(),
+		createCodingRegistry: vi.fn(() => h.registry),
+		createHarnessSettings: vi.fn(() => ({})),
+		findInitialAgentModel: vi.fn(async () => ({
+			model: { provider: "faux", modelId: "faux-1" },
+			thinkingLevel: undefined,
+			fallbackMessage: undefined,
+		})),
+	};
+});
 
 describe("durable-tui runtime seam: real durable queued input", () => {
 	test("queued input returns at admission, settles only when the run ends, and cleans pending", async () => {
@@ -101,6 +165,73 @@ describe("durable-tui runtime seam: real durable queued input", () => {
 			expect(emitError).not.toHaveBeenCalled();
 		} finally {
 			await harness.close(BACKGROUND_CONTEXT);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("durable-tui facade prompt with a real durable harness", () => {
+	test("prompt resolves after the final view is ingested: assistant message visible and agent_end emitted", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-prompt-real-"));
+		const sessionDir = join(dir, "session");
+		mkdirSync(sessionDir, { recursive: true });
+		const faux = fauxProvider();
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([fauxAssistantMessage("PRINT-OK")]);
+		const fauxModel = models.getModel("faux", "faux-1");
+		if (fauxModel === undefined) throw new Error("faux model missing");
+		const modelRuntime = getModelRuntime(await createInMemoryModelRegistry(AuthStorage.inMemory()));
+		h.location = { ...h.location, cwd: dir, directory: sessionDir, database: join(sessionDir, "session.sqlite") };
+		h.registry = createRegistry();
+		h.services = {
+			cwd: dir,
+			agentDir: sessionDir,
+			modelRuntime: models,
+			settingsManager: {
+				getRetrySettings: () => ({ maxRetries: 0 }),
+				getCompactionSettings: () => ({}),
+				getSteeringMode: () => "one-at-a-time",
+				getFollowUpMode: () => "one-at-a-time",
+			},
+			resourceLoader: {
+				getSkills: () => ({ skills: [], diagnostics: [] }),
+				getPrompts: () => ({ prompts: [], diagnostics: [] }),
+			},
+			diagnostics: [],
+		};
+		h.sessionFactory = async (options: unknown) => {
+			const { sessionManager } = options as { sessionManager: SessionManager };
+			return new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					streamFn: streamSimple,
+					initialState: {
+						model: fauxModel,
+						systemPrompt: "You are a helpful assistant.",
+						tools: [],
+						thinkingLevel: "off",
+					},
+				}),
+				sessionManager,
+				settingsManager: SettingsManager.inMemory(),
+				cwd: dir,
+				modelRuntime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		const created = await createDurableTuiSession({ cwd: dir, continueSession: false });
+		const events: AgentSessionEvent[] = [];
+		created.session.subscribe((event) => events.push(event));
+		try {
+			await created.session.prompt("Reply with exactly PRINT-OK");
+
+			const last = created.session.state.messages.at(-1);
+			expect(last?.role).toBe("assistant");
+			expect(last?.role === "assistant" ? JSON.stringify(last.content) : "").toContain("PRINT-OK");
+			expect(events.some((event) => event.type === "agent_end")).toBe(true);
+		} finally {
+			await created.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

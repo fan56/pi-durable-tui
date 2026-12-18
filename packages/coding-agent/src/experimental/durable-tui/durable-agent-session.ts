@@ -93,6 +93,9 @@ import { rebuildTranscript } from "./transcript-rebuild.ts";
 /** Consecutive agent_before_settle continuations allowed before the facade stops the chain. */
 export const MAX_CONSECUTIVE_CONTINUATIONS = 5;
 
+/** Upper bound for waiting on the watch chain to apply a run's terminal view. */
+const RUN_SETTLE_TIMEOUT_MS = 5000;
+
 /** Non-empty text for the busy-continuation followUp fallback (an empty input would surface as an empty user message). */
 const CONTINUATION_FOLLOW_UP_TEXT = "Continue.";
 
@@ -393,6 +396,13 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				whenBusy: raced ? (promptOptions?.streamingBehavior ?? "steer") : promptOptions?.streamingBehavior,
 			});
 		};
+		// The run's terminal conversation view is applied by the watch chain,
+		// which can trail the submission settlement. Wait for it with a bound.
+		const waitForRunSettled = async (runStartsBefore: number): Promise<void> => {
+			if (runState.runStarts === runStartsBefore) return;
+			const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
+			while (runState.running && Date.now() < deadline) await sleep(10);
+		};
 		seam = createRuntimeSeam({
 			root,
 			context,
@@ -406,6 +416,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			pendingQueuedInputs,
 			recordVisibleCustomMessage,
 			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
+			waitForRunSettled,
 		});
 		if (!internals.bindRuntimeSeam(seam)) {
 			console.error("[durable-tui] could not bind the runtime seam (upstream runner shape changed?)");
@@ -463,6 +474,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		const adapter = new DurableEventAdapter();
 		let chain: Promise<void> = Promise.resolve();
 		const watch = await root.watch(context);
+		// Headless events bypass the in-process agent that normally updates agent.state before emitting.
+		const refreshSessionContext = (): void => {
+			if (typeof session.refreshContext === "function") session.refreshContext();
+		};
 
 		/** Materialize a durable compaction entry into the session transcript. */
 		const materializeCompaction = (
@@ -842,6 +857,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 								durableIdToSessionId.set(String(durable.id), sessionId);
 							}
 						}
+						refreshSessionContext();
 					}
 				}
 				let agentEndMessages: readonly unknown[] | undefined;
@@ -1285,6 +1301,8 @@ export interface DurableRuntimeSeamDeps {
 	/** Show a display:true custom message in the live session (in-memory append + message events). */
 	recordVisibleCustomMessage?: (message: VisibleCustomMessage) => void;
 	reportError: (message: string, error: unknown) => void;
+	/** Wait until the watch chain has applied the terminal view of a run started after `runStartsBefore`. */
+	waitForRunSettled?: (runStartsBefore: number) => Promise<void>;
 }
 
 export type VisibleCustomMessage = {
@@ -1417,11 +1435,18 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			if (runState.runStarts === before) runState.running = wasRunning;
 			throw error;
 		}
+		// The submission can settle before the watch chain applies the run's
+		// final view; prompt() must resolve with that view already ingested.
+		await deps.waitForRunSettled?.(before);
 		// If no run ever started (input dropped before a run began), clear
 		// the busy flag here; otherwise the agent_end translation clears it.
 		if (runState.runStarts === before) {
 			await sleep(200);
-			if (runState.runStarts === before) runState.running = wasRunning;
+			if (runState.runStarts === before) {
+				runState.running = wasRunning;
+			} else {
+				await deps.waitForRunSettled?.(before);
+			}
 		}
 	};
 
