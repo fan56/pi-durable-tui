@@ -229,11 +229,21 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 
 		// Transcript rebuild: on resume the in-memory SessionManager starts from
 		// the durable active entries so the TUI renders history and stats/usage
-		// read the real transcript.
+		// read the real transcript. The same creation-time snapshot is the event
+		// adapter's baseline: anything committed after it is new, even when the
+		// first watch frame lands after the caller's first prompt.
+		const snapshotEntries = (await root.context(context)).entries;
 		const durableIdToSessionId = new Map<string, string>();
-		const rebuilt = location.created
-			? undefined
-			: rebuildTranscript(String(root.id), location.cwd, (await root.context(context)).entries);
+		const rebuilt = location.created ? undefined : rebuildTranscript(String(root.id), location.cwd, snapshotEntries);
+		let baselineThroughEntryId: string | undefined;
+		for (const entry of snapshotEntries) {
+			const id = String(entry.id);
+			const numeric = Number(id);
+			if (!Number.isFinite(numeric)) continue;
+			if (baselineThroughEntryId === undefined || numeric > Number(baselineThroughEntryId)) {
+				baselineThroughEntryId = id;
+			}
+		}
 		const sessionManager: SessionManager = location.created
 			? // One identity everywhere: the stable manager's session id IS the
 				// durable conversation id, so extensions can recognize the current
@@ -693,7 +703,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		reconcileToolBridge();
 		void refreshToolCacheFromRegistry();
 
-		const adapter = new DurableEventAdapter();
+		const adapter = new DurableEventAdapter(
+			snapshotEntries.map((entry) => String(entry.id)),
+			baselineThroughEntryId,
+		);
 		let chain: Promise<void> = Promise.resolve();
 		const watch = await root.watch(context);
 		// Headless events bypass the in-process agent that normally updates agent.state before emitting.

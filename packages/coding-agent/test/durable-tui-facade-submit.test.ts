@@ -28,6 +28,7 @@ const h = vi.hoisted(() => ({
 	services: undefined as unknown,
 	registry: undefined as unknown,
 	sessionFactory: undefined as unknown,
+	harnessSettings: {} as Record<string, unknown>,
 	location: {
 		cwd: "",
 		directory: "",
@@ -69,7 +70,7 @@ vi.mock("../src/experimental/durable-tui/harness-setup.ts", async (importOrigina
 		...actual,
 		configureHarnessHttp: vi.fn(),
 		createCodingRegistry: vi.fn(() => h.registry),
-		createHarnessSettings: vi.fn(() => ({})),
+		createHarnessSettings: vi.fn(() => h.harnessSettings),
 		findInitialAgentModel: vi.fn(async () => ({
 			model: { provider: "faux", modelId: "faux-1" },
 			thinkingLevel: undefined,
@@ -271,6 +272,153 @@ describe("durable-tui facade prompt with a real durable harness", () => {
 			expect(last?.role === "assistant" ? JSON.stringify(last.content) : "").toContain("PRINT-OK");
 			expect(events.some((event) => event.type === "agent_end")).toBe(true);
 		} finally {
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a prompt committed before the first watch frame emits user events, persists in the branch, and compacts", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-first-frame-"));
+		const sessionDir = join(dir, "session");
+		mkdirSync(sessionDir, { recursive: true });
+		const faux = fauxProvider();
+		const models = createModels();
+		models.setProvider(faux.provider);
+		let reachedResolve!: () => void;
+		const reached = new Promise<void>((resolve) => {
+			reachedResolve = resolve;
+		});
+		let releaseResponse!: () => void;
+		const released = new Promise<void>((resolve) => {
+			releaseResponse = resolve;
+		});
+		const firstResponse: FauxResponseStep = async () => {
+			reachedResolve();
+			await released;
+			return fauxAssistantMessage(`FIRST-REPLY ${"night train story ".repeat(40)}`);
+		};
+		faux.setResponses([firstResponse, () => fauxAssistantMessage("COMPACTION-SUMMARY")]);
+		const fauxModel = models.getModel("faux", "faux-1");
+		if (fauxModel === undefined) throw new Error("faux model missing");
+		const modelRuntime = getModelRuntime(await createInMemoryModelRegistry(AuthStorage.inMemory()));
+		h.location = { ...h.location, cwd: dir, directory: sessionDir, database: join(sessionDir, "session.sqlite") };
+		h.registry = createRegistry();
+		h.harnessSettings = {
+			compaction: { enabled: true, keepRecentTokens: 50, reserveTokens: 500 },
+			retry: { enabled: false, maxRetries: 0 },
+		};
+		const compactionSettings = { enabled: true, keepRecentTokens: 50, reserveTokens: 500 };
+		h.services = {
+			cwd: dir,
+			agentDir: sessionDir,
+			modelRuntime: models,
+			settingsManager: {
+				getRetrySettings: () => ({ maxRetries: 0 }),
+				getCompactionSettings: () => compactionSettings,
+				getSteeringMode: () => "one-at-a-time",
+				getFollowUpMode: () => "one-at-a-time",
+			},
+			resourceLoader: {
+				getSkills: () => ({ skills: [], diagnostics: [] }),
+				getPrompts: () => ({ prompts: [], diagnostics: [] }),
+			},
+			diagnostics: [],
+		};
+		h.sessionFactory = async (options: unknown) => {
+			const { sessionManager } = options as { sessionManager: SessionManager };
+			return new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					streamFn: streamSimple,
+					initialState: {
+						model: fauxModel,
+						systemPrompt: "You are a helpful assistant.",
+						tools: [],
+						thinkingLevel: "off",
+					},
+				}),
+				sessionManager,
+				settingsManager: SettingsManager.inMemory(),
+				cwd: dir,
+				modelRuntime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		// Hold the watch's first listener delivery until the prompt is committed
+		// and its run has reached the model, mimicking a late initial frame.
+		let releaseWatch!: () => void;
+		const watchGate = new Promise<void>((resolve) => {
+			releaseWatch = resolve;
+		});
+		const realOpen = Harness.open;
+		const openSpy = vi.spyOn(Harness, "open").mockImplementation(async (...args) => {
+			const harness = await realOpen(...args);
+			return new Proxy(harness, {
+				get(target, prop, receiver) {
+					if (prop === "root") {
+						return async (...rootArgs: Parameters<typeof target.root>) => {
+							const root = await target.root(...rootArgs);
+							return new Proxy(root, {
+								get(rootTarget, rootProp, rootReceiver) {
+									if (rootProp === "watch") {
+										return async (...watchArgs: Parameters<typeof rootTarget.watch>) => {
+											const handle = await rootTarget.watch(...watchArgs);
+											const wrapped: typeof handle = {
+												start(listener) {
+													void watchGate.then(() => handle.start(listener));
+												},
+												stop: () => handle.stop(),
+												closed: handle.closed,
+												get value() {
+													return handle.value;
+												},
+											};
+											return wrapped;
+										};
+									}
+									const value = Reflect.get(rootTarget, rootProp, rootReceiver);
+									return typeof value === "function" ? value.bind(rootTarget) : value;
+								},
+							});
+						};
+					}
+					const value = Reflect.get(target, prop, receiver);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		});
+		const created = await createDurableTuiSession({ cwd: dir, continueSession: false });
+		const events: AgentSessionEvent[] = [];
+		created.session.subscribe((event) => events.push(event));
+		try {
+			const promptPromise = created.session.prompt("Remember the codeword: e2e-kiwi-21. Reply ok.");
+			await reached;
+			releaseWatch();
+			await vi.waitFor(() =>
+				expect(events.some((event) => event.type === "message_start" && event.message.role === "user")).toBe(true),
+			);
+			expect(events.filter((event) => event.type === "message_start" && event.message.role === "user")).toHaveLength(
+				1,
+			);
+			expect(events.filter((event) => event.type === "message_end" && event.message.role === "user")).toHaveLength(
+				1,
+			);
+
+			releaseResponse();
+			await promptPromise;
+
+			const branch = created.session.sessionManager.getBranch();
+			const userEntries = branch.filter((entry) => entry.type === "message" && entry.message.role === "user");
+			expect(userEntries).toHaveLength(1);
+			const userMessage = userEntries[0]?.type === "message" ? userEntries[0].message : undefined;
+			expect(
+				userMessage !== undefined && "content" in userMessage ? JSON.stringify(userMessage.content) : "",
+			).toContain("e2e-kiwi-21");
+			const result = await created.session.compact();
+			expect(result.summary).toContain("COMPACTION-SUMMARY");
+		} finally {
+			openSpy.mockRestore();
+			h.harnessSettings = {};
 			await created.close();
 			rmSync(dir, { recursive: true, force: true });
 		}

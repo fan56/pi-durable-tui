@@ -59,34 +59,53 @@ export class DurableEventAdapter {
 	private turnMessage: AgentMessage | undefined;
 	private turnToolResults: ToolResultMessage[] = [];
 	private readonly seenEntryIds = new Set<string>();
+	/** Snapshot watermark: entries at or before this id predate the facade's baseline. */
+	private readonly baselineThrough: number | undefined;
 	/** The view being translated; result-entry lookups read its window. */
 	private view: ConversationView | undefined;
 
 	/**
-	 * Diff one conversation view against the previous one. The first call
-	 * establishes the baseline: the entry window is history (no message_end
-	 * replay, nothing appended), while live state (`pi.live`) is adopted so a
-	 * facade attaching to a recovered run keeps streaming it.
+	 * `baselineEntryIds` is the creation-time snapshot's history: entries in
+	 * the first view outside it are new. `baselineThroughEntryId` covers
+	 * snapshot entries the active transcript view omits (compacted history).
+	 */
+	constructor(baselineEntryIds: Iterable<string> = [], baselineThroughEntryId?: string) {
+		for (const id of baselineEntryIds) this.seenEntryIds.add(id);
+		if (baselineThroughEntryId !== undefined) {
+			const through = Number(baselineThroughEntryId);
+			if (Number.isFinite(through)) this.baselineThrough = through;
+		}
+	}
+
+	/**
+	 * Diff one conversation view against the previous one. Entries in the
+	 * creation-time baseline are history (no message_end replay, nothing
+	 * appended); entries outside it are new and processed like later appends.
+	 * Live state (`pi.live`) in the first view is adopted so a facade
+	 * attaching to a recovered run keeps streaming it.
 	 */
 	translate(view: ConversationView): AdapterStep {
 		this.view = view;
 		const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
 		const running = live?.run !== undefined;
+		const events: AgentEvent[] = [];
 
 		if (!this.started) {
 			this.started = true;
-			for (const entry of view.entries) this.seenEntryIds.add(String(entry.id));
-			const events: AgentEvent[] = [];
 			if (running) {
 				this.runAnnounced = true;
+				this.runMessages = this.pendingRunMessages;
+				this.pendingRunMessages = [];
 				events.push({ type: "agent_start" });
 				this.adoptPartial(live, events);
-				this.adoptSlots(live, events);
 			}
-			return { events, appendedEntries: [] };
+			const appended = this.computeAppended(view);
+			this.syncEntries(appended, events);
+			if (running) this.adoptSlots(live, events);
+			if (!running) this.endRun(events);
+			return { events, appendedEntries: appended };
 		}
 
-		const events: AgentEvent[] = [];
 		if (running && !this.runAnnounced) {
 			this.runAnnounced = true;
 			this.runMessages = this.pendingRunMessages;
@@ -104,15 +123,18 @@ export class DurableEventAdapter {
 		return { events, appendedEntries: appended };
 	}
 
-	/** Entries of this view never seen before, in view order; records them as seen. */
+	/** Entries of this view never seen before and not in the baseline; records them as seen. */
 	private computeAppended(view: ConversationView): EntryRecord[] {
 		const appended: EntryRecord[] = [];
 		for (const entry of view.entries) {
 			const id = String(entry.id);
-			if (!this.seenEntryIds.has(id)) {
-				this.seenEntryIds.add(id);
-				appended.push(entry);
+			if (this.seenEntryIds.has(id)) continue;
+			this.seenEntryIds.add(id);
+			if (this.baselineThrough !== undefined) {
+				const numeric = Number(id);
+				if (Number.isFinite(numeric) && numeric <= this.baselineThrough) continue;
 			}
+			appended.push(entry);
 		}
 		return appended;
 	}

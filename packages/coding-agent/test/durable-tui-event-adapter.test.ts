@@ -32,16 +32,90 @@ function translateViews(adapter: DurableEventAdapter, views: ConversationView[])
 }
 
 describe("DurableEventAdapter", () => {
-	test("the first view is baseline: entries are history, a live run is adopted", () => {
-		const adapter = new DurableEventAdapter();
+	test("entries in the creation baseline are history, a live run is adopted", () => {
 		const history = [
 			assistantEntry("e0", { role: "assistant", content: [{ type: "text", text: "old" }], timestamp: "" }),
 		];
+		const adapter = new DurableEventAdapter(["e0"]);
 		const step = adapter.translate(view(history, live({ run: { ...RUN } })));
-		// History entries are not replayed; the recovered run is announced so
+		// Baseline entries are not replayed; the recovered run is announced so
 		// abort/settle keeps working.
 		expect(step.appendedEntries).toHaveLength(0);
 		expect(step.events.map((event) => event.type)).toEqual(["agent_start"]);
+	});
+
+	test("a first-view user entry outside the baseline emits its paired events once", () => {
+		const history = assistantEntry("e0", {
+			role: "assistant",
+			content: [{ type: "text", text: "old" }],
+			timestamp: "",
+		});
+		const prompt = {
+			id: "u1",
+			kind: "pi.user",
+			model: [{ role: "user", content: "prompted before first frame", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const adapter = new DurableEventAdapter(["e0"]);
+		const step = adapter.translate(view([history, prompt]));
+		expect(step.appendedEntries.map((entry) => entry.id)).toEqual(["u1"]);
+		const events = step.events as AnyEvent[];
+		expect(events.map((event) => event.type)).toEqual(["message_start", "message_end"]);
+		expect(events[0]!.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "prompted before first frame" }],
+		});
+		expect(events[1]!.message).toBe(events[0]!.message);
+		// Rewritten views repeat the baseline entry and never replay the prompt.
+		expect(adapter.translate(view([history, prompt])).events).toHaveLength(0);
+	});
+
+	test("a first view entirely inside the baseline emits nothing", () => {
+		const history = [
+			{
+				id: "u0",
+				kind: "pi.user",
+				model: [{ role: "user", content: "old prompt", timestamp: "" }],
+			} as unknown as EntryRecord,
+			assistantEntry("e0", { role: "assistant", content: [{ type: "text", text: "old" }], timestamp: "" }),
+		];
+		const adapter = new DurableEventAdapter(["u0", "e0"]);
+		const step = adapter.translate(view(history));
+		expect(step.events).toHaveLength(0);
+		expect(step.appendedEntries).toHaveLength(0);
+	});
+
+	test("a first-view assistant outside the baseline goes through recovered-run framing", () => {
+		const old = assistantEntry("e0", { role: "assistant", content: [{ type: "text", text: "old" }], timestamp: "" });
+		const answer = {
+			id: "e1",
+			kind: "pi.assistant",
+			model: [{ role: "assistant", content: [{ type: "text", text: "recovered" }], timestamp: "" }],
+		} as unknown as EntryRecord;
+		const adapter = new DurableEventAdapter(["e0"]);
+		const step = adapter.translate(view([old, answer], live({ run: { ...RUN } })));
+		expect(step.appendedEntries.map((entry) => entry.id)).toEqual(["e1"]);
+		expect(step.events.map((event) => event.type)).toEqual([
+			"agent_start",
+			"turn_start",
+			"message_start",
+			"message_end",
+		]);
+		const end = adapter.translate(view([old, answer]));
+		expect(end.events.map((event) => event.type)).toEqual(["turn_end", "agent_end"]);
+		const agentEnd = end.events.at(-1)! as AnyEvent;
+		expect((agentEnd.messages as AnyEvent[]).map((message) => message.role)).toEqual(["assistant"]);
+	});
+
+	test("snapshot watermark keeps compacted transcript entries silent when not in the snapshot set", () => {
+		const compacted = {
+			id: "3",
+			kind: "pi.user",
+			model: [{ role: "user", content: "summarized prompt", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const adapter = new DurableEventAdapter(["11"], "11");
+		const step = adapter.translate(view([compacted]));
+		expect(step.events).toHaveLength(0);
+		expect(step.appendedEntries).toHaveLength(0);
 	});
 
 	test("run and turn framing", () => {
@@ -239,7 +313,7 @@ describe("DurableEventAdapter", () => {
 	});
 
 	test("new entries after the baseline are appendedEntries; system and compaction entries emit no agent events", () => {
-		const adapter = new DurableEventAdapter();
+		const adapter = new DurableEventAdapter(["e0"]);
 		const baseline = [
 			assistantEntry("e0", { role: "assistant", content: [{ type: "text", text: "old" }], timestamp: "" }),
 		];
@@ -503,9 +577,9 @@ describe("DurableEventAdapter", () => {
 			kind: "pi.user",
 			model: [{ role: "user", content: "old prompt", timestamp: "" }],
 		} as unknown as EntryRecord;
-		const idleAdapter = new DurableEventAdapter();
+		const idleAdapter = new DurableEventAdapter(["u0"]);
 		expect(idleAdapter.translate(view([historyUser])).events).toHaveLength(0);
-		const recoveredAdapter = new DurableEventAdapter();
+		const recoveredAdapter = new DurableEventAdapter(["u0"]);
 		const recovered = recoveredAdapter.translate(view([historyUser], live({ run: { ...RUN } })));
 		expect(recovered.events.map((event) => event.type)).toEqual(["agent_start"]);
 	});
