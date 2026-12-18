@@ -16,6 +16,8 @@ export interface TuiSessionLocation {
 	cwd: string;
 	created: boolean;
 	release(): Promise<void>;
+	/** Synchronous lock release for exit paths that cannot await close(). */
+	releaseSync?(): void;
 }
 
 /** Canonical cwd used for session lookup: realpath(resolve(cwd)), tolerating missing paths. */
@@ -134,11 +136,11 @@ export async function discardCreatedLocation(location: TuiSessionLocation): Prom
 }
 
 async function lockLocation(cwd: string, directory: string, created: boolean): Promise<TuiSessionLocation> {
-	let release: () => Promise<void>;
+	let lock: Awaited<ReturnType<typeof lockSessionDirectory>>;
 	try {
 		// 12 x 1s keeps the historical double-boot pacing; the lock itself is
 		// our mkdir-based one (see ./lock.ts for why proper-lockfile is out).
-		release = await lockSessionDirectory(directory, 12).then((lock) => lock.release.bind(lock));
+		lock = await lockSessionDirectory(directory, 12);
 	} catch (error) {
 		throw new Error(`Session is already open in another process: ${directory}`, { cause: error });
 	}
@@ -148,6 +150,7 @@ async function lockLocation(cwd: string, directory: string, created: boolean): P
 		database: join(directory, "session.sqlite"),
 		cwd,
 		created,
-		release,
+		release: lock.release,
+		releaseSync: lock.releaseSync,
 	};
 }

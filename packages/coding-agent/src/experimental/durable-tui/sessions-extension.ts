@@ -15,14 +15,14 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
-import { isSessionDirectoryLocked } from "./lock.ts";
+import { isSessionDirectoryLockActive } from "./lock.ts";
 import { tuiSessionsRoot } from "./session-location.ts";
 import { listSessions } from "./session-meta.ts";
 
 const CARRIER_NAME = "carrier.jsonl";
 
 /** Pre-flight a switch target: undefined when openable, else a user message. */
-async function validateSwitchTarget(directory: string): Promise<string | undefined> {
+export async function validateSwitchTarget(directory: string): Promise<string | undefined> {
 	if (
 		!(await stat(join(directory, "session.sqlite"))
 			.then(() => true)
@@ -31,8 +31,9 @@ async function validateSwitchTarget(directory: string): Promise<string | undefin
 		return "That session has no database file";
 	}
 	// Probe only — never acquires, so it can never steal the lock out from
-	// under a live owner (proper-lockfile's stale-steal did exactly that).
-	if (await isSessionDirectoryLocked(directory)) {
+	// under a live owner. An orphan lock (older than the lock.ts threshold)
+	// is left for the factory's lock acquisition to heal.
+	if (await isSessionDirectoryLockActive(directory)) {
 		return "That session is open in another process";
 	}
 	return undefined;
@@ -60,7 +61,8 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 			// by its durable conversation id via the session manager instead.
 			// Set by the facade through the process env (jiti instances share it).
 			const current = process.env.PI_DURABLE_SESSION_ID;
-			const sessions = (await listSessions(tuiSessionsRoot(ctx.cwd))).filter((session) => session.id !== current);
+			const root = tuiSessionsRoot(ctx.cwd);
+			const sessions = (await listSessions(root)).filter((session) => session.id !== current);
 			if (sessions.length === 0) {
 				ctx.ui.notify(current === undefined ? "No durable sessions yet" : "No other durable sessions", "info");
 				return;
@@ -82,7 +84,7 @@ export default function sessionsExtension(pi: ExtensionAPI): void {
 			if (picked === undefined) return;
 			const id = byLabel.get(picked);
 			if (id === undefined) return;
-			const directory = join(tuiSessionsRoot(ctx.cwd), id);
+			const directory = join(root, id);
 			// Validate BEFORE switching: switchSession tears the live session
 			// down before the replacement factory runs, so a dead target must
 			// refuse here instead of leaving a disposed TUI behind.

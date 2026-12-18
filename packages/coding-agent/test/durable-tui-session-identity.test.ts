@@ -875,6 +875,16 @@ describe("durable-tui facade close and failed creation cleanup", () => {
 		expect(reopened.created.locationId).toBe(created.locationId);
 	});
 
+	test("dispose releases the session lock synchronously for the quit path", async () => {
+		const cwd = makeTempDir();
+		const { created, directory } = await openRealFacade(cwd);
+		expect(existsSync(`${directory}.lock`)).toBe(true);
+
+		created.session.dispose();
+
+		expect(existsSync(`${directory}.lock`)).toBe(false);
+	});
+
 	test("a post-create failure removes the new session directory and continue skips it", async () => {
 		const cwd = makeTempDir();
 		await expect(

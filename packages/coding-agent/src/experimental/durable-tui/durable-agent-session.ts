@@ -1644,6 +1644,9 @@ export async function createDurableTuiSession(
 			dispose: (): void => {
 				session.dispose();
 				void closeDurable().catch((error) => console.error("[durable-tui] close failed:", error));
+				// The quit path exits right after dispose() without awaiting
+				// close(), so drop the lock synchronously before the process ends.
+				location.releaseSync?.();
 			},
 		};
 		const proxy = new Proxy(session, {
