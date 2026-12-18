@@ -14,7 +14,13 @@
 // cannot travel through process.env the way the session id does).
 
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
-import { type PackageCandidate, readDisabledList, readGlobalPackages, writeDisabledList } from "./extension-picker.ts";
+import {
+	type PackageCandidate,
+	readDisabledList,
+	readGlobalPackages,
+	resolveInstalledNpmPackageDir,
+	writeDisabledList,
+} from "./extension-picker.ts";
 
 const DONE_ROW = "完成：保存并重载（新勾选立即生效）";
 const CANCEL_ROW = "取消：不保存退出";
@@ -41,6 +47,23 @@ export function packageLoadSource(pkg: PackageCandidate): string {
 	return pkg.path ?? pkg.source;
 }
 
+/** Settings identity key tracked in the boot seam's applied set. */
+function packageSourceKey(pkg: PackageCandidate): string {
+	return pkg.path ?? pkg.source;
+}
+
+/** Live-load source: installed npm packages resolve to their managed directory. */
+async function runtimePackageLoadSource(
+	pkg: PackageCandidate,
+	resolveInstalledNpmDir: (source: string) => Promise<string | undefined>,
+): Promise<string> {
+	if (pkg.path !== undefined) return pkg.path;
+	if (pkg.source.startsWith("npm:")) {
+		return (await resolveInstalledNpmDir(pkg.source)) ?? pkg.source;
+	}
+	return pkg.source;
+}
+
 interface DurableTuiSeam {
 	session: { addExtensionPaths(paths: string[]): void };
 	appliedExtensionPaths: Set<string>;
@@ -51,6 +74,8 @@ export interface ExtensionsManagerDeps {
 	readPackages?: () => Promise<PackageCandidate[]>;
 	readDisabled?: () => Promise<string[]>;
 	writeDisabled?: (disabled: readonly string[]) => Promise<void>;
+	/** Resolves an installed npm package's managed directory; defaults to extension-picker. */
+	resolveInstalledNpmDir?: (source: string) => Promise<string | undefined>;
 }
 
 export default function extensionsManagerExtension(pi: ExtensionAPI): void {
@@ -61,6 +86,8 @@ export function registerExtensionsManager(pi: ExtensionAPI, deps: ExtensionsMana
 	const readPackages = deps.readPackages ?? (() => readGlobalPackages());
 	const readDisabled = deps.readDisabled ?? (() => readDisabledList());
 	const writeDisabled = deps.writeDisabled ?? ((disabled: readonly string[]) => writeDisabledList(disabled));
+	const resolveInstalledNpmDir =
+		deps.resolveInstalledNpmDir ?? ((source: string) => resolveInstalledNpmPackageDir(source));
 
 	pi.registerCommand("extensions", {
 		description: "配置启动时禁用的全局扩展包（持久化；重新开启的立即生效）",
@@ -98,28 +125,33 @@ export function registerExtensionsManager(pi: ExtensionAPI, deps: ExtensionsMana
 			// Only settings packages are stored; stale manifest keys drop here.
 			const disabledSources = packages.filter((pkg) => disabled.has(pkg.source)).map((pkg) => pkg.source);
 			await writeDisabled(disabledSources);
-			const enabledSources = packages.filter((pkg) => !disabled.has(pkg.source)).map(packageLoadSource);
+			// Settings identity keys track what boot applied; the source appended
+			// to the live loader is resolved separately so an installed npm package
+			// reuses its managed directory instead of triggering a temporary install.
+			const enabledPackages = packages.filter((pkg) => !disabled.has(pkg.source));
 			const seam = (globalThis as { __durableTui?: DurableTuiSeam }).__durableTui;
 			if (seam === undefined) {
-				ctx.ui.notify(`已保存：启用 ${enabledSources.length} 个扩展，重启 pi-durable-tui 后生效`, "info");
+				ctx.ui.notify(`已保存：启用 ${enabledPackages.length} 个扩展，重启 pi-durable-tui 后生效`, "info");
 				return;
 			}
-			const added = enabledSources.filter((source) => !seam.appliedExtensionPaths.has(source));
-			const disabledCount = [...seam.appliedExtensionPaths].filter(
-				(source) => !enabledSources.includes(source),
-			).length;
-			if (added.length > 0) {
-				for (const source of added) seam.appliedExtensionPaths.add(source);
-				seam.session.addExtensionPaths(added);
+			const addedPackages = enabledPackages.filter((pkg) => !seam.appliedExtensionPaths.has(packageSourceKey(pkg)));
+			const addedSources = await Promise.all(
+				addedPackages.map((pkg) => runtimePackageLoadSource(pkg, resolveInstalledNpmDir)),
+			);
+			const enabledKeys = new Set(enabledPackages.map(packageSourceKey));
+			const disabledCount = [...seam.appliedExtensionPaths].filter((source) => !enabledKeys.has(source)).length;
+			if (addedSources.length > 0) {
+				for (const pkg of addedPackages) seam.appliedExtensionPaths.add(packageSourceKey(pkg));
+				seam.session.addExtensionPaths(addedSources);
 			}
 			const suffix =
-				added.length > 0
+				addedSources.length > 0
 					? "新开启的重载中…"
 					: disabledCount > 0
 						? `；关闭的 ${disabledCount} 个重启后不再加载`
 						: "";
-			ctx.ui.notify(`已保存：启用 ${enabledSources.length} 个扩展${suffix}`, "info");
-			if (added.length === 0) return;
+			ctx.ui.notify(`已保存：启用 ${enabledPackages.length} 个扩展${suffix}`, "info");
+			if (addedSources.length === 0) return;
 			// ctx is stale after reload() resolves — touch nothing afterwards.
 			try {
 				await ctx.reload();

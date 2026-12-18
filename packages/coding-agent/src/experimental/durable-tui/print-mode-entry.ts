@@ -109,6 +109,7 @@ function splitWithExtensions(argv: readonly string[]): { argv: string[]; withExt
 export async function parsePrintArgs(argv: readonly string[]): Promise<DurablePrintArgs | null> {
 	const split = splitWithExtensions(argv);
 	const parsed = parseArgs(split.argv);
+	if (parsed.version) return null;
 	if (parsed.mode === "rpc") return null;
 	if (!parsed.print && parsed.mode !== "json") return null;
 

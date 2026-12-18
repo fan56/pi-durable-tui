@@ -32,6 +32,7 @@ interface HarnessOptions {
 	disabled: string[];
 	selections: SelectAction[];
 	applied?: string[];
+	resolveInstalledNpmDir?: (source: string) => Promise<string | undefined>;
 }
 
 function createHarness(options: HarnessOptions) {
@@ -58,6 +59,7 @@ function createHarness(options: HarnessOptions) {
 			writes.push([...disabled]);
 			storedDisabled = [...disabled];
 		},
+		resolveInstalledNpmDir: options.resolveInstalledNpmDir ?? (async () => undefined),
 	});
 
 	const offered: string[][] = [];
@@ -162,7 +164,7 @@ describe("/extensions disabled checklist", () => {
 		expect(harness.notify).toHaveBeenCalledWith("已保存：启用 2 个扩展新开启的重载中…", "info");
 	});
 
-	test("re-enabling a disabled npm package appends its raw source and reloads", async () => {
+	test("re-enabling a disabled npm package appends its raw source when not installed", async () => {
 		const harness = createHarness({
 			packages: [NPM_THEMES],
 			disabled: [NPM_THEMES.source],
@@ -174,6 +176,28 @@ describe("/extensions disabled checklist", () => {
 
 		expect(harness.writes).toEqual([[]]);
 		expect(harness.addExtensionPaths).toHaveBeenCalledWith(["npm:awesome-pi-themes"]);
+		expect(harness.reload).toHaveBeenCalledTimes(1);
+	});
+
+	test("re-enabling a disabled installed npm package appends its managed directory and reloads", async () => {
+		const managedDir = "/agent/npm/node_modules/awesome-pi-themes";
+		const resolveInstalledNpmDir = vi.fn(async (source: string) =>
+			source === NPM_THEMES.source ? managedDir : undefined,
+		);
+		const harness = createHarness({
+			packages: [NPM_THEMES],
+			disabled: [NPM_THEMES.source],
+			selections: [(labels) => labels.find((label) => label.endsWith("awesome-pi-themes")), DONE_ROW],
+			applied: [],
+			resolveInstalledNpmDir,
+		});
+
+		await harness.run();
+
+		expect(resolveInstalledNpmDir).toHaveBeenCalledWith(NPM_THEMES.source);
+		expect(harness.writes).toEqual([[]]);
+		expect(harness.addExtensionPaths).toHaveBeenCalledWith([managedDir]);
+		expect(harness.seam.appliedExtensionPaths.has(NPM_THEMES.source)).toBe(true);
 		expect(harness.reload).toHaveBeenCalledTimes(1);
 	});
 

@@ -10,6 +10,7 @@
 //   -e, --extension PATH    load one extra extension (repeatable)
 //   -p, --print             one-shot print mode (upstream flags; --mode json too)
 //   --list                  print the sessions recorded for this cwd and exit
+//   --version, -v           print the durable-tui version and exit
 //   -h, --help              usage
 //
 // Extension modes: the default loads every global settings package minus the
@@ -23,12 +24,14 @@
 import { realpathSync } from "node:fs";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
+import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
+import { VERSION } from "../../config.ts";
 import {
 	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
 	type CreateAgentSessionRuntimeResult,
 } from "../../core/agent-session-runtime.ts";
-import { InteractiveMode } from "../../modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
@@ -45,6 +48,7 @@ import {
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { listSessions } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
+import { checkForDurableTuiUpdate } from "./update-check.ts";
 
 /**
  * Fork layer: resolve a bundling-agnostic path to one of the entry's sibling
@@ -134,7 +138,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n" +
+					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
 						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
@@ -151,7 +155,35 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 	return args;
 }
 
+// Fork startup notice: check the fork's own npm release line, never upstream
+// pi's. Upstream's check is disabled in the interactive path through the
+// supported PI_SKIP_VERSION_CHECK env flag.
+class DurableTuiInteractiveMode extends InteractiveMode {
+	private readonly skipUpdateCheck: boolean;
+
+	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions, skipUpdateCheck: boolean) {
+		super(runtimeHost, options);
+		this.skipUpdateCheck = skipUpdateCheck;
+	}
+
+	override async run(): Promise<void> {
+		await this.init();
+		void checkForDurableTuiUpdate(VERSION, { skip: this.skipUpdateCheck })
+			.then((update) => {
+				if (update !== undefined) this.showWarning(update.notice);
+			})
+			.catch(() => {});
+		return super.run();
+	}
+}
+
 const rawArgv = process.argv.slice(2);
+// Version takes precedence over every other mode and must not touch sessions,
+// extensions, or the network.
+if (parseUpstreamArgs(rawArgv).version) {
+	process.stdout.write(`pi-durable-tui ${VERSION}\n`);
+	process.exit(0);
+}
 const entry = resolveEntryDecision(await parsePrintArgs(rawArgv));
 const cwd = realpathSync(process.cwd());
 // Carry pre-rename sessions (durable-p1-sessions) over before anything reads
@@ -304,7 +336,17 @@ if (printArgs !== null) {
 	stopThemeWatcher();
 } else {
 	try {
-		const interactiveMode = new InteractiveMode(runtime, { modelFallbackMessage: tui.modelFallbackMessage });
+		const skipDurableUpdateCheck = process.env.PI_SKIP_VERSION_CHECK !== undefined;
+		// Upstream's version check compares this fork's VERSION against the
+		// upstream pi release line and tells users to run `pi update`, which
+		// would reinstall upstream pi. Disable it via the supported env flag and
+		// let DurableTuiInteractiveMode check @aiwayds/pi-durable-tui instead.
+		process.env.PI_SKIP_VERSION_CHECK = "1";
+		const interactiveMode = new DurableTuiInteractiveMode(
+			runtime,
+			{ modelFallbackMessage: tui.modelFallbackMessage },
+			skipDurableUpdateCheck,
+		);
 		await interactiveMode.run();
 	} finally {
 		await tui.close();

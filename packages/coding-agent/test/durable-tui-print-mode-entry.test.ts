@@ -99,6 +99,12 @@ describe("parsePrintArgs", () => {
 		expect(await parsePrintArgs(["--mode", "rpc", "-p", "hi"])).toBeNull();
 	});
 
+	it("returns null for --version so the version output wins over print flags", async () => {
+		expect(await parsePrintArgs(["--version"])).toBeNull();
+		expect(await parsePrintArgs(["--version", "-p", "hi"])).toBeNull();
+		expect(await parsePrintArgs(["--mode", "json", "-v", "hi"])).toBeNull();
+	});
+
 	it("parses -p with a single prompt in text mode", async () => {
 		const result = await parsePrintArgs(["-p", "List files"]);
 		expect(result?.options).toEqual({ mode: "text", initialMessage: "List files", messages: [] });
