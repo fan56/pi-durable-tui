@@ -155,7 +155,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		const envs = new ExecutionEnvs(location.cwd);
 		envsCleanup = () => envs.cleanup(context);
 		configureHarnessHttp(services.settingsManager);
-		const registry = createCodingRegistry(services.settingsManager, location.cwd);
+		const registry = createCodingRegistry(services.settingsManager, location.cwd, {
+			contextEventsRunner: () => target?.extensionRunner,
+		});
 		registry.install(Subagent);
 		const harness: Harness = await Harness.open(
 			await openNodeSqliteStorage(location.database),
