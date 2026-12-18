@@ -991,6 +991,8 @@ describe("durable-tui facade agent_before_settle", () => {
 		if (writeDraft?.type !== "write") throw new Error("custom message write draft not found");
 		const source = writeDraft.entry.model?.[0] as { timestamp: number } | undefined;
 		if (source === undefined) throw new Error("custom message write model missing");
+		const writeData = writeDraft.entry.data as { echoToken?: unknown };
+		expect(typeof writeData.echoToken).toBe("string");
 
 		const callback = h.watchCallback;
 		if (callback === undefined) throw new Error("watch callback not captured");
@@ -1002,7 +1004,7 @@ describe("durable-tui facade agent_before_settle", () => {
 					{
 						id: "durable-custom-1",
 						kind: "tui.custom-message",
-						data: { customType: "ctx", display: true },
+						data: { customType: "ctx", display: true, echoToken: writeData.echoToken },
 						model: [{ role: "user", content: "shown", timestamp: source.timestamp }],
 					},
 				],
@@ -1019,6 +1021,295 @@ describe("durable-tui facade agent_before_settle", () => {
 		expect(
 			afterEcho.filter(([event]) => event.type === "message_end" && event.message?.customType === "ctx"),
 		).toHaveLength(1);
+		const ingested = session._handleAgentEvent.mock.calls as [
+			{ type?: string; message?: { role?: string; customType?: string } },
+		][];
+		expect(
+			ingested.filter(
+				([event]) =>
+					(event.type === "message_start" || event.type === "message_end") && event.message?.role === "custom",
+			),
+		).toHaveLength(0);
+	});
+
+	test("echo suppression matches only the token entry among identical messages", async () => {
+		const { created, runner, session, root, sessionManager } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "same", display: true }],
+			continue: false,
+			context: emptyPreview,
+			valid: true,
+		});
+
+		await driveRun(runner);
+
+		const writeDraft = (root.submit.mock.calls as [SubmissionDraft, Context][])
+			.map(([draft]) => draft)
+			.find((draft) => draft.type === "write" && draft.entry.kind === "tui.custom-message");
+		if (writeDraft?.type !== "write") throw new Error("custom message write draft not found");
+		const source = writeDraft.entry.model?.[0] as { timestamp: number } | undefined;
+		if (source === undefined) throw new Error("custom message write model missing");
+		const token = (writeDraft.entry.data as { echoToken?: unknown }).echoToken;
+		if (typeof token !== "string") throw new Error("echo token missing");
+
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const beforeIngested = session._handleAgentEvent.mock.calls.length;
+		callback({
+			kind: "value",
+			value: {
+				docs: { "pi.live": { run: {} } },
+				entries: [
+					{
+						id: "durable-echo-a",
+						kind: "tui.custom-message",
+						data: { customType: "ctx", display: true, echoToken: token },
+						model: [{ role: "user", content: "same", timestamp: source.timestamp }],
+					},
+					{
+						id: "durable-echo-b",
+						kind: "tui.custom-message",
+						data: { customType: "ctx", display: true },
+						model: [{ role: "user", content: "same", timestamp: source.timestamp }],
+					},
+				],
+			},
+		});
+		await vi.waitFor(() => expect(session._handleAgentEvent.mock.calls.length).toBeGreaterThan(beforeIngested));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		expect(created.session.isStreaming).toBe(true);
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+		const ingested = session._handleAgentEvent.mock.calls as [
+			{ type?: string; message?: { role?: string; customType?: string } },
+		][];
+		const customEvents = ingested.filter(
+			([event]) =>
+				(event.type === "message_start" || event.type === "message_end") && event.message?.role === "custom",
+		);
+		expect(customEvents).toHaveLength(2);
+		expect(customEvents.every(([event]) => event.message?.customType === "ctx")).toBe(true);
+	});
+
+	test("display true boundary write failure leaves no in-memory custom message", async () => {
+		const { runner, session, root, sessionManager } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "shown", display: true }],
+			continue: false,
+			context: emptyPreview,
+			valid: true,
+		});
+		root.submit.mockRejectedValueOnce(new Error("write failed"));
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+		await driveRun(runner);
+
+		expect(sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+		const emitted = session._emit.mock.calls as [{ type?: string; message?: { role?: string } }][];
+		expect(
+			emitted.filter(
+				([event]) =>
+					(event.type === "message_start" || event.type === "message_end") && event.message?.role === "custom",
+			),
+		).toHaveLength(0);
+		expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		errorSpy.mockRestore();
+	});
+
+	test("non-ConversationBusy errors mentioning busy are reported and settle", async () => {
+		const { created, runner, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "next", display: false }],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		const original = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "continue") throw new Error("handler busy with other work");
+			if (original === undefined) throw new Error("missing default submit implementation");
+			return original(draft, context);
+		});
+
+		await driveRun(runner);
+
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: "agent_before_settle continuation failed: handler busy with other work",
+		});
+		expect(root.submit.mock.calls.some(([draft]) => draft.type === "input")).toBe(false);
+		expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false });
+		expect(created.session.isStreaming).toBe(false);
+	});
+
+	test("busy fallback continuation state clears when its submission settles", async () => {
+		const { created, runner, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockImplementation(async () => ({
+			...emptyPreview,
+			entries: [{ type: "custom_message", customType: "ctx", content: "again", display: false }],
+			continue: true,
+			valid: true,
+		}));
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		let resolveFollowUp!: (value: unknown) => void;
+		const followUpWait = new Promise((resolve) => {
+			resolveFollowUp = resolve;
+		});
+		const happySubmission = {
+			id: "sub-ok",
+			status: vi.fn(async () => ({})),
+			wait: vi.fn(async () => ({})),
+			abort: vi.fn(async () => "aborted" as const),
+		};
+		let continueAttempts = 0;
+		let followUpSubmitted = false;
+		const defaultImpl = root.submit.getMockImplementation() as (
+			draft: SubmissionDraft,
+			context: Context,
+		) => Promise<Submission>;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "continue") {
+				continueAttempts++;
+				if (continueAttempts === 1) {
+					throw new ConversationBusy("conv-1" as unknown as ConstructorParameters<typeof ConversationBusy>[0]);
+				}
+				return happySubmission as unknown as Submission;
+			}
+			if (draft.type === "input" && draft.content === "Continue.") {
+				followUpSubmitted = true;
+				return {
+					id: "sub-busy-continuation",
+					status: vi.fn(async () => ({})),
+					wait: vi.fn(() => followUpWait),
+					abort: vi.fn(async () => "aborted" as const),
+				} as unknown as Submission;
+			}
+			return defaultImpl(draft, context);
+		});
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+		await vi.waitFor(() => expect(followUpSubmitted).toBe(true));
+		expect(created.session.isStreaming).toBe(true);
+
+		resolveFollowUp({ status: "done", entry: "e", answer: "a" });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+		await vi.waitFor(() => expect(continueAttempts).toBe(2));
+		for (let index = 0; index < MAX_CONSECUTIVE_CONTINUATIONS - 1; index++) {
+			callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+			callback({ kind: "value", value: view({}) });
+			await vi.waitFor(() => expect(continueAttempts).toBe(3 + index));
+		}
+		expect(runner.emitError).not.toHaveBeenCalled();
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+		await vi.waitFor(() => expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false }));
+		expect(continueAttempts).toBe(1 + MAX_CONSECUTIVE_CONTINUATIONS);
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: `agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`,
+		});
+	});
+
+	test("a continuation settling nothing_to_answer clears running and settles", async () => {
+		const { created, runner, root } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		runner.emitBoundary.mockResolvedValueOnce({
+			entries: [{ type: "custom_message", customType: "ctx", content: "next", display: false }],
+			continue: true,
+			context: emptyPreview,
+			valid: true,
+		});
+		let resolveContinue!: (value: unknown) => void;
+		const continueWait = new Promise((resolve) => {
+			resolveContinue = resolve;
+		});
+		const original = root.submit.getMockImplementation() as (
+			draft: SubmissionDraft,
+			context: Context,
+		) => Promise<Submission>;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "continue") {
+				return {
+					id: "sub-nothing-to-answer",
+					status: vi.fn(async () => ({})),
+					wait: vi.fn(() => continueWait),
+					abort: vi.fn(async () => "aborted" as const),
+				} as unknown as Submission;
+			}
+			return original(draft, context);
+		});
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+		await vi.waitFor(() => expect(root.submit).toHaveBeenCalledWith({ type: "continue" }, BACKGROUND_CONTEXT));
+		expect(created.session.isStreaming).toBe(true);
+
+		resolveContinue({ status: "unanswered", reason: "nothing_to_answer" });
+
+		await vi.waitFor(() => expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false }));
+		expect(created.session.isStreaming).toBe(false);
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<boundary>",
+			event: "agent_before_settle",
+			error: "agent_before_settle continuation ended unanswered: nothing_to_answer",
+		});
+	});
+
+	test("continuation limit rejects drafts before writing or displaying them", async () => {
+		const { runner, root, sessionManager } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		let boundaryCalls = 0;
+		runner.emitBoundary.mockImplementation(async () => {
+			boundaryCalls++;
+			const customType = boundaryCalls === MAX_CONSECUTIVE_CONTINUATIONS + 1 ? "ctx.limit" : "ctx.next";
+			return {
+				...emptyPreview,
+				entries: [{ type: "custom_message", customType, content: "next", display: false }],
+				continue: true,
+				valid: true,
+			};
+		});
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		const continueCalls = () =>
+			(root.submit.mock.calls as [SubmissionDraft, Context][]).filter(([draft]) => draft.type === "continue").length;
+		for (let index = 0; index < MAX_CONSECUTIVE_CONTINUATIONS; index++) {
+			callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+			callback({ kind: "value", value: view({}) });
+			await vi.waitFor(() => expect(continueCalls()).toBe(index + 1));
+		}
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: false }));
+		expect(sessionManager.appendCustomMessageEntry).not.toHaveBeenCalledWith("ctx.limit", "next", false, undefined);
+		expect(
+			root.submit.mock.calls.some(
+				([draft]) =>
+					draft.type === "write" &&
+					draft.entry.kind === "tui.custom-message" &&
+					(draft.entry.data as { customType?: unknown }).customType === "ctx.limit",
+			),
+		).toBe(false);
 	});
 
 	test("continue: true is allowed when the final context ends in a tool result", async () => {

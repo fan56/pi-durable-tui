@@ -465,6 +465,38 @@ describe("durable-tui runtime seam: sendUserMessage and sendMessage", () => {
 		});
 	});
 
+	test("sendMessage carries details into the durable custom-message data and queued entry", async () => {
+		const idle = createSeamHarness();
+
+		await idle.seam.sendMessage({ customType: "ctx", content: "note", details: { source: "memory" } });
+
+		expect(idle.submitted[0]).toEqual({
+			type: "write",
+			entry: {
+				kind: "tui.custom-message",
+				data: { customType: "ctx", details: { source: "memory" } },
+				model: [{ role: "user", content: "note", timestamp: expect.any(Number) }],
+			},
+		});
+
+		const busy = createSeamHarness({ running: true });
+
+		await busy.seam.sendMessage(
+			{ customType: "ctx", content: "queued", details: { kind: "review" } },
+			{ deliverAs: "followUp" },
+		);
+
+		expect(busy.submitted[0]).toEqual({
+			type: "input",
+			content: "queued",
+			whenBusy: "followUp",
+			entry: {
+				kind: "tui.custom-message",
+				data: { customType: "ctx", details: { kind: "review" } },
+			},
+		});
+	});
+
 	test("sendMessage while idle with triggerTurn starts a run", async () => {
 		const harness = createSeamHarness();
 

@@ -500,7 +500,7 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 				type: "write",
 				entry: {
 					kind: "tui.custom-message",
-					data: { customType: "ctx.inject", display },
+					data: { customType: "ctx.inject", display, ...(display ? { echoToken: expect.any(String) } : {}) },
 					model: [{ role: "user", content: "injected context", timestamp: expect.any(Number) }],
 				},
 			},
@@ -510,6 +510,84 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 				whenBusy: "steer",
 			},
 		]);
+	});
+
+	test("show an idle display:true before_agent_start message in the live session", async () => {
+		const { session, beforeStart, sessionManager, emit } = await setupFacade();
+		beforeStart.messages = [{ customType: "ctx.shown", content: "visible injection", display: true }];
+
+		await session.prompt("hello");
+
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledWith(
+			"ctx.shown",
+			"visible injection",
+			true,
+			undefined,
+		);
+		const calls = emit.mock.calls as [{ type?: string; message?: { role?: string; customType?: string } }][];
+		expect(
+			calls.filter(([event]) => event.type === "message_start" && event.message?.customType === "ctx.shown"),
+		).toHaveLength(1);
+		expect(
+			calls.filter(([event]) => event.type === "message_end" && event.message?.customType === "ctx.shown"),
+		).toHaveLength(1);
+	});
+
+	test("replays an idle display:true before_agent_start message once when its durable echo arrives", async () => {
+		const { session, beforeStart, submitted, sessionManager, emit, target, pushView } = await setupFacade();
+		beforeStart.messages = [{ customType: "ctx.shown", content: "visible injection", display: true }];
+
+		await session.prompt("hello");
+
+		const writeDraft = submitted.find(
+			(draft): draft is Extract<SubmissionDraft, { type: "write" }> => draft.type === "write",
+		);
+		if (writeDraft === undefined) throw new Error("write draft missing");
+		const token = (writeDraft.entry.data as { echoToken?: unknown } | undefined)?.echoToken;
+		if (typeof token !== "string") throw new Error("echo token missing");
+		const source = writeDraft.entry.model?.[0] as { timestamp: number } | undefined;
+		if (source === undefined) throw new Error("write model timestamp missing");
+		const emittedBefore = emit.mock.calls.length;
+
+		pushView({ conversation: { id: "conv-1" }, entries: [], docs: {} });
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [
+				{
+					id: "durable-shown",
+					kind: "tui.custom-message",
+					data: { customType: "ctx.shown", display: true, echoToken: token },
+					model: [{ role: "user", content: "visible injection", timestamp: source.timestamp }],
+				},
+			],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() =>
+			expect(
+				(target._handleAgentEvent.mock.calls as [{ type?: string }][]).some(
+					([event]) => event.type === "agent_start",
+				),
+			).toBe(true),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+		const emittedAfter = emit.mock.calls.slice(emittedBefore) as [
+			{ type?: string; message?: { customType?: string } },
+		][];
+		expect(
+			emittedAfter.filter(([event]) => event.type === "message_start" && event.message?.customType === "ctx.shown"),
+		).toHaveLength(0);
+		const ingested = target._handleAgentEvent.mock.calls as [
+			{ type?: string; message?: { role?: string; customType?: string } },
+		][];
+		expect(
+			ingested.filter(
+				([event]) =>
+					(event.type === "message_start" || event.type === "message_end") && event.message?.role === "custom",
+			),
+		).toHaveLength(0);
 	});
 
 	test("writes every before_agent_start message in handler order", async () => {
@@ -535,7 +613,12 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 				type: "write",
 				entry: {
 					kind: "tui.custom-message",
-					data: { customType: "ctx.second", display: true, details: { source: "memory" } },
+					data: {
+						customType: "ctx.second",
+						display: true,
+						details: { source: "memory" },
+						echoToken: expect.any(String),
+					},
 					model: [{ role: "user", content: "second", timestamp: expect.any(Number) }],
 				},
 			},
@@ -806,6 +889,22 @@ describe("durable-tui facade seam: sendMessage context-only paths", () => {
 		expect(emit).toHaveBeenNthCalledWith(1, { type: "message_start", message: eventMessage });
 		expect(emit).toHaveBeenNthCalledWith(2, { type: "message_end", message: eventMessage });
 	});
+
+	test("display true sendMessage write failure leaves no in-memory entry and reports", async () => {
+		const { runner, root, sessionManager, emitError } = await setupFacade();
+		root.submit.mockRejectedValueOnce(new Error("write failed"));
+
+		runner.runtime.sendMessage({ customType: "ctx", content: "lost", display: true }, { triggerTurn: false });
+
+		await vi.waitFor(() =>
+			expect(emitError).toHaveBeenCalledWith({
+				extensionPath: "<runtime>",
+				event: "send_message",
+				error: "write failed",
+			}),
+		);
+		expect(sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+	});
 });
 
 function withDeadline<T>(promise: Promise<T>, ms = 500): Promise<T> {
@@ -839,6 +938,40 @@ describe("durable-tui facade prompt: submit failure and queue lifecycle", () => 
 
 		await expect(session.prompt("second")).resolves.toBeUndefined();
 		expect(submitted.at(-1)).toEqual({ type: "input", content: "second", whenBusy: "steer" });
+	});
+
+	test("two concurrent prompts emit before_agent_start once and submit both inputs", async () => {
+		const { session, runner, beforeStart, submitted } = await setupFacade();
+		beforeStart.messages = [{ customType: "ctx.inject", content: "injected once", display: false }];
+
+		await Promise.all([session.prompt("first"), session.prompt("second")]);
+
+		expect(runner.emitBeforeAgentStart).toHaveBeenCalledTimes(1);
+		expect(submitted.filter((draft) => draft.type === "write")).toHaveLength(1);
+		const inputs = submitted.filter((draft) => draft.type === "input");
+		expect(inputs.map((draft) => (draft as { content?: unknown }).content)).toEqual(["first", "second"]);
+	});
+
+	test("reports orphaned injected context when the input submission fails after writes", async () => {
+		const { session, runner, beforeStart, root, submitted } = await setupFacade();
+		beforeStart.messages = [{ customType: "ctx.inject", content: "orphan context", display: false }];
+		const original = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "input") throw new Error("compaction started");
+			if (original === undefined) throw new Error("missing default submit implementation");
+			return original(draft, context);
+		});
+
+		await expect(session.prompt("lost prompt")).rejects.toThrow("compaction started");
+
+		expect(submitted.map((draft) => draft.type)).toEqual(["write"]);
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<durable-tui>",
+			event: "before_agent_start",
+			error: expect.stringContaining("orphan"),
+		});
 	});
 
 	test("prompt, steer, and followUp return once queued while the active run's inputs settle only at run end", async () => {

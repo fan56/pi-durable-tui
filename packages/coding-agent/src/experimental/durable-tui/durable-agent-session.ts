@@ -17,6 +17,7 @@
 //      session_info_changed events
 //   6. tool-loadout visibility backed by the durable registry
 
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -99,6 +100,13 @@ const RUN_SETTLE_TIMEOUT_MS = 5000;
 
 /** Non-empty text for the busy-continuation followUp fallback (an empty input would surface as an empty user message). */
 const CONTINUATION_FOLLOW_UP_TEXT = "Continue.";
+
+/** Internal data key carrying the unique echo token for a prewritten visible custom message. */
+const ECHO_TOKEN_FIELD = "echoToken";
+
+/** Pending visible echoes expire so failed or unseen durable writes never leak forever. */
+const VISIBLE_ECHO_TTL_MS = 60_000;
+const MAX_PENDING_VISIBLE_ECHOES = 64;
 
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
@@ -257,6 +265,35 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		const pendingQueuedInputs: QueuedInput[] = [];
 		/** Visible custom messages already written to the session; their durable echo must not replay. */
 		const pendingVisibleEchoes: PendingVisibleEcho[] = [];
+		const prunePendingVisibleEchoes = (now: number): void => {
+			for (let index = pendingVisibleEchoes.length - 1; index >= 0; index--) {
+				const pending = pendingVisibleEchoes[index];
+				if (pending !== undefined && pending.expiresAt <= now) pendingVisibleEchoes.splice(index, 1);
+			}
+		};
+		/** Register a durable echo token before its write is admitted; bounding the table prevents leaks. */
+		const registerVisibleEcho = (token: string): void => {
+			const now = Date.now();
+			prunePendingVisibleEchoes(now);
+			while (pendingVisibleEchoes.length >= MAX_PENDING_VISIBLE_ECHOES) pendingVisibleEchoes.shift();
+			pendingVisibleEchoes.push({ token, expiresAt: now + VISIBLE_ECHO_TTL_MS });
+		};
+		const cancelVisibleEcho = (token: string): void => {
+			const index = pendingVisibleEchoes.findIndex((pending) => pending.token === token);
+			if (index !== -1) pendingVisibleEchoes.splice(index, 1);
+		};
+		const beginVisibleEcho = (): string => {
+			const token = randomUUID();
+			registerVisibleEcho(token);
+			return token;
+		};
+		const takePendingVisibleEcho = (token: string): boolean => {
+			prunePendingVisibleEchoes(Date.now());
+			const index = pendingVisibleEchoes.findIndex((pending) => pending.token === token);
+			if (index === -1) return false;
+			pendingVisibleEchoes.splice(index, 1);
+			return true;
+		};
 		const recordVisibleCustomMessage = (message: VisibleCustomMessage): void => {
 			sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
 			const eventMessage: CustomMessage = {
@@ -269,11 +306,6 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			};
 			internals.emitSessionEvent({ type: "message_start", message: eventMessage });
 			internals.emitSessionEvent({ type: "message_end", message: eventMessage });
-			pendingVisibleEchoes.push({
-				customType: message.customType,
-				timestamp: message.timestamp,
-				contentKey: visibleEchoContentKey(message.content),
-			});
 		};
 		let seam!: DurableFacadeSeam;
 		let systemPromptIgnoredNotified = false;
@@ -321,25 +353,46 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// Write before_agent_start messages ahead of the user input; a busy
 		// conversation queues the write, and inbox boundaries place writes
 		// before user items.
-		const writeBeforeStartMessages = async (messages: readonly BeforeAgentStartMessage[]): Promise<void> => {
+		const writeBeforeStartMessages = async (messages: readonly BeforeAgentStartMessage[]): Promise<number> => {
+			let written = 0;
 			for (const message of messages) {
+				const display = message.display === true;
+				const timestamp = Date.now();
+				const echoToken = display ? beginVisibleEcho() : undefined;
 				const data: JsonObject = {
 					customType: message.customType,
-					display: message.display === true,
+					display,
 					...(message.details === undefined ? {} : { details: toJsonValue(message.details) }),
+					...(echoToken === undefined ? {} : { [ECHO_TOKEN_FIELD]: echoToken }),
 				};
-				await root.submit(
-					{
-						type: "write",
-						entry: {
-							kind: "tui.custom-message",
-							data,
-							model: [{ role: "user", content: message.content ?? [], timestamp: Date.now() }],
+				try {
+					await root.submit(
+						{
+							type: "write",
+							entry: {
+								kind: "tui.custom-message",
+								data,
+								model: [{ role: "user", content: message.content ?? [], timestamp }],
+							},
 						},
-					},
-					context,
-				);
+						context,
+					);
+				} catch (error) {
+					if (echoToken !== undefined) cancelVisibleEcho(echoToken);
+					throw error;
+				}
+				written++;
+				if (display) {
+					recordVisibleCustomMessage({
+						customType: message.customType,
+						content: message.content ?? [],
+						display: true,
+						...(message.details === undefined ? {} : { details: message.details }),
+						timestamp,
+					});
+				}
 			}
+			return written;
 		};
 		const runInputHandlers = async (
 			text: string,
@@ -379,6 +432,44 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 			throw new Error(formatNoApiKeyFoundMessage(model.provider));
 		};
+		// One idle prompt at a time prepares before_agent_start; a concurrent
+		// prompt waits for that preparation, then queues behind the started run.
+		let idlePreparation: Promise<void> | undefined;
+		type IdlePreparationClaim = { claimed: boolean; waited: boolean; release: () => void };
+		const acquireIdlePreparation = async (): Promise<IdlePreparationClaim> => {
+			let waited = false;
+			while (idlePreparation !== undefined) {
+				waited = true;
+				await idlePreparation;
+			}
+			if (runState.running) return { claimed: false, waited, release: () => undefined };
+			let resolve!: () => void;
+			idlePreparation = new Promise<void>((done) => {
+				resolve = done;
+			});
+			let released = false;
+			const release = (): void => {
+				if (released) return;
+				released = true;
+				idlePreparation = undefined;
+				resolve();
+			};
+			return { claimed: true, waited, release };
+		};
+		const submitInputChecked = async (promise: Promise<void>, writtenInjection: number): Promise<void> => {
+			try {
+				await promise;
+			} catch (error) {
+				if (writtenInjection > 0) {
+					session.extensionRunner.emitError({
+						extensionPath: "<durable-tui>",
+						event: "before_agent_start",
+						error: `input submission failed after before_agent_start wrote ${writtenInjection} message(s); the injected context remains orphaned: ${errorMessageOf(error)}`,
+					});
+				}
+				throw error;
+			}
+		};
 		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
 			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
 			// Extension commands ("/name args") execute immediately, exactly
@@ -403,23 +494,39 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			if (handled === undefined) return;
 			const expandedText = expandInputText(handled.text, expandPromptTemplates);
 			const images = handled.images ?? promptOptions?.images;
-			const wasIdle = !runState.running;
-			if (wasIdle) {
-				// A prompt sent while a run streams is queued without requiring a model and auth.
-				await assertModelAndAuth();
-				const outcome = await runBeforeStart("prompt", expandedText, images);
-				if (outcome !== undefined && outcome.messages.length > 0) {
-					await writeBeforeStartMessages(outcome.messages);
+			const prep = await acquireIdlePreparation();
+			let writtenInjection = 0;
+			try {
+				if (prep.claimed) {
+					// A prompt sent while a run streams is queued without requiring a model and auth.
+					await assertModelAndAuth();
+					const outcome = await runBeforeStart("prompt", expandedText, images);
+					if (outcome !== undefined && outcome.messages.length > 0) {
+						writtenInjection = await writeBeforeStartMessages(outcome.messages);
+					}
 				}
+			} catch (error) {
+				prep.release();
+				throw error;
 			}
-			// A concurrent submission may start a run while before_agent_start is awaited:
-			// queue this input instead of throwing, without emitting before_agent_start again.
-			const raced = wasIdle && runState.running;
-			await seam.submitInput({
-				text: expandedText,
-				...(images === undefined ? {} : { images }),
-				whenBusy: raced ? (promptOptions?.streamingBehavior ?? "steer") : promptOptions?.streamingBehavior,
-			});
+			// A concurrent submission may start a run while before_agent_start is
+			// awaited: queue this input instead of throwing, without emitting
+			// before_agent_start again.
+			const raced = prep.claimed && runState.running;
+			const queuedByRace = raced || (prep.waited && runState.running);
+			let submitPromise: Promise<void> = Promise.resolve();
+			try {
+				submitPromise = seam.submitInput({
+					text: expandedText,
+					...(images === undefined ? {} : { images }),
+					whenBusy: queuedByRace
+						? (promptOptions?.streamingBehavior ?? "steer")
+						: promptOptions?.streamingBehavior,
+				});
+			} finally {
+				prep.release();
+			}
+			await submitInputChecked(submitPromise, writtenInjection);
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.
@@ -446,6 +553,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			recordTitle,
 			pendingQueuedInputs,
 			recordVisibleCustomMessage,
+			beginVisibleEcho,
+			cancelVisibleEcho,
 			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
 			waitForRunSettled,
 		});
@@ -596,16 +705,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					await seam.persistCustomEntry({ customType: draft.customType, data: draft.data });
 				} else if (draft.type === "custom_message") {
 					const timestamp = Date.now();
+					let echoToken: string | undefined;
 					if (draft.display) {
-						// Prewrite the visible message and let the TUI render it from the
-						// message_start pair; entry_appended would render a second copy.
-						recordVisibleCustomMessage({
-							customType: draft.customType,
-							content: draft.content,
-							display: true,
-							...(draft.details === undefined ? {} : { details: draft.details }),
-							timestamp,
-						});
+						echoToken = beginVisibleEcho();
 					} else {
 						const entryId = sessionManager.appendCustomMessageEntry(
 							draft.customType,
@@ -616,21 +718,38 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						const entry = sessionManager.getEntry(entryId);
 						if (entry !== undefined) internals.emitSessionEvent({ type: "entry_appended", entry });
 					}
-					await root.submit(
-						{
-							type: "write",
-							entry: {
-								kind: "tui.custom-message",
-								data: {
-									customType: draft.customType,
-									display: draft.display,
-									...(draft.details === undefined ? {} : { details: toJsonValue(draft.details) }),
+					try {
+						await root.submit(
+							{
+								type: "write",
+								entry: {
+									kind: "tui.custom-message",
+									data: {
+										customType: draft.customType,
+										display: draft.display,
+										...(draft.details === undefined ? {} : { details: toJsonValue(draft.details) }),
+										...(echoToken === undefined ? {} : { [ECHO_TOKEN_FIELD]: echoToken }),
+									},
+									model: [{ role: "user", content: draft.content, timestamp }],
 								},
-								model: [{ role: "user", content: draft.content, timestamp }],
 							},
-						},
-						context,
-					);
+							context,
+						);
+					} catch (error) {
+						if (echoToken !== undefined) cancelVisibleEcho(echoToken);
+						throw error;
+					}
+					if (draft.display) {
+						// Prewrite the visible message only after the durable write
+						// succeeds; the TUI renders it from the message_start pair.
+						recordVisibleCustomMessage({
+							customType: draft.customType,
+							content: draft.content,
+							display: true,
+							...(draft.details === undefined ? {} : { details: draft.details }),
+							timestamp,
+						});
+					}
 				} else {
 					throw new Error(`durable-tui: unsupported agent_before_settle draft type "${draft.type}"`);
 				}
@@ -703,7 +822,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			};
 		};
 
-		const runBeforeSettleBoundary = async (outcome: AgentActivityOutcome): Promise<boolean> => {
+		const runBeforeSettleBoundary = async (
+			outcome: AgentActivityOutcome,
+			continuationLimitReached: boolean,
+		): Promise<boolean> => {
 			const runner = session.extensionRunner as Partial<ExtensionRunner>;
 			if (typeof runner.hasHandlers !== "function" || !runner.hasHandlers("agent_before_settle")) {
 				return false;
@@ -715,10 +837,16 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				buildBoundaryContext(entries),
 			);
 			const entries = result.entries ?? [];
-			await appendBoundaryEntries(entries);
 			const requestedContinue = result.continue === true;
 			const pendingInputs = pendingQueuedTexts().length > 0;
 			const shouldContinue = requestedContinue || pendingInputs;
+			// Reject at the limit before drafts are persisted or shown: nobody
+			// would answer them once the continuation chain stops.
+			if (shouldContinue && continuationLimitReached) {
+				reportBoundaryError(`agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`);
+				return false;
+			}
+			await appendBoundaryEntries(entries);
 			if (shouldContinue && !buildBoundaryContext([]).canContinue) {
 				if (requestedContinue) {
 					reportBoundaryError("agent_before_settle requested continuation without runnable model context");
@@ -728,8 +856,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			return shouldContinue;
 		};
 
-		const queueContinuationFollowUp = async (): Promise<void> => {
-			await root.submit(
+		const queueContinuationFollowUp = async (): Promise<Submission> => {
+			return root.submit(
 				{
 					type: "input",
 					content: CONTINUATION_FOLLOW_UP_TEXT,
@@ -743,23 +871,21 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			);
 		};
 
-		const continueRunAfterBoundary = async (): Promise<boolean> => {
+		const continueRunAfterBoundary = async (): Promise<Submission | undefined> => {
 			try {
-				await root.submit({ type: "continue" }, context);
-				return true;
+				return await root.submit({ type: "continue" }, context);
 			} catch (error) {
 				if (!isConversationBusyError(error)) {
 					reportBoundaryError(`agent_before_settle continuation failed: ${errorMessageOf(error)}`);
-					return false;
+					return undefined;
 				}
 			}
 			// A run still holds the conversation: queue a follow-up to continue after it.
 			try {
-				await queueContinuationFollowUp();
-				return true;
+				return await queueContinuationFollowUp();
 			} catch (error) {
 				reportBoundaryError(`agent_before_settle continuation followUp failed: ${errorMessageOf(error)}`);
-				return false;
+				return undefined;
 			}
 		};
 
@@ -780,6 +906,55 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 
 		let consecutiveContinuations = 0;
 		let continuationPending = false;
+		let pendingContinuationSubmission: Submission | undefined;
+		/** Whether the latest view still carries a live durable run. */
+		let viewHasLiveRun = false;
+
+		const settleRun = async (): Promise<void> => {
+			runState.running = false;
+			consecutiveContinuations = 0;
+			continuationPending = false;
+			const aborted = runState.abortRequested;
+			await internals.emitExtensionEvent({ type: "agent_settled", aborted });
+			internals.emitSessionEvent({ type: "agent_settled", aborted });
+			runState.abortRequested = false;
+		};
+
+		// Continuation state follows the submission's settle: a busy fallback
+		// followUp may be consumed without a new agent_start, and a continue
+		// that ends `nothing_to_answer` may never surface a terminal view.
+		const trackContinuationSubmission = (submission: Submission): void => {
+			pendingContinuationSubmission = submission;
+			void Promise.resolve()
+				.then(() => submission.wait(context))
+				.then(
+					async (settled) => {
+						const record = settled as { status?: unknown; reason?: unknown };
+						const wasCurrent = pendingContinuationSubmission === submission;
+						if (wasCurrent) {
+							pendingContinuationSubmission = undefined;
+							if (record.status === "done" || record.status === "unanswered") continuationPending = false;
+						}
+						if (!wasCurrent || record.status !== "unanswered") return;
+						if (runState.running && !viewHasLiveRun) {
+							const reason = typeof record.reason === "string" ? record.reason : "unknown";
+							if (reason !== "aborted") {
+								reportBoundaryError(`agent_before_settle continuation ended unanswered: ${reason}`);
+							}
+							await settleRun();
+						}
+					},
+					(error) => {
+						if (pendingContinuationSubmission === submission) {
+							pendingContinuationSubmission = undefined;
+							reportBoundaryError(
+								`agent_before_settle continuation settlement failed: ${errorMessageOf(error)}`,
+							);
+						}
+					},
+				)
+				.catch((error) => console.error("[durable-tui] continuation settlement handling failed:", error));
+		};
 
 		watch.start(async (call) => {
 			if (call.kind !== "value") return;
@@ -790,51 +965,57 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				if (closed) return;
 				const step = adapter.translate(view);
 				let events = step.events;
+				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
+				viewHasLiveRun = live?.run !== undefined;
 				// A visible custom message already materialized in memory must not
-				// replay through the adapter when its durable entry arrives.
-				const suppressedVisibleEchoes: PendingVisibleEcho[] = [];
+				// replay through the adapter when its durable entry arrives. Each
+				// prewritten message carries a unique echo token in its durable data,
+				// so only that exact entry is suppressed.
+				const displayCustomEntries: EntryRecord[] = [];
 				const suppressedDurableEntries = new Set<string>();
+				const suppressedPairIndexes = new Set<number>();
 				for (const entry of step.appendedEntries) {
 					if (entry.kind !== "tui.custom-message") continue;
-					const data = entry.data;
-					if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
-					const customType = (data as { customType?: unknown }).customType;
-					const display = (data as { display?: unknown }).display;
-					if (typeof customType !== "string" || display !== true) continue;
-					const source = entry.model?.[0];
-					if (source === undefined || typeof source.timestamp !== "number") continue;
-					const contentKey = visibleEchoContentKey(source.content);
-					const index = pendingVisibleEchoes.findIndex(
-						(pending) =>
-							pending.customType === customType &&
-							pending.timestamp === source.timestamp &&
-							pending.contentKey === contentKey,
-					);
-					if (index === -1) continue;
-					pendingVisibleEchoes.splice(index, 1);
+					if (customMessageDisplay(entry) !== true) continue;
+					displayCustomEntries.push(entry);
+				}
+				displayCustomEntries.forEach((entry, index) => {
+					const token = customMessageEchoToken(entry);
+					if (token === undefined || !takePendingVisibleEcho(token)) return;
 					suppressedDurableEntries.add(String(entry.id));
-					suppressedVisibleEchoes.push({ customType, timestamp: source.timestamp, contentKey });
+					suppressedPairIndexes.add(index);
+				});
+				if (suppressedPairIndexes.size > 0) {
+					const customStartIndexes: number[] = [];
+					for (let index = 0; index < events.length; index++) {
+						const event = events[index];
+						if (event?.type !== "message_start") continue;
+						const message = event.message as { role?: unknown };
+						if (message.role === "custom") customStartIndexes.push(index);
+					}
+					// The adapter emits one custom message_start/message_end pair per
+					// display:true durable entry, in appended order, while announced.
+					if (customStartIndexes.length === displayCustomEntries.length) {
+						const removed = new Set<number>();
+						for (const pairIndex of suppressedPairIndexes) {
+							const startIndex = customStartIndexes[pairIndex];
+							if (startIndex === undefined) continue;
+							const message = (events[startIndex] as { message?: unknown }).message;
+							removed.add(startIndex);
+							for (let index = startIndex + 1; index < events.length; index++) {
+								const candidate = events[index];
+								if (
+									candidate?.type === "message_end" &&
+									(candidate as { message?: unknown }).message === message
+								) {
+									removed.add(index);
+									break;
+								}
+							}
+						}
+						if (removed.size > 0) events = events.filter((_, index) => !removed.has(index));
+					}
 				}
-				if (suppressedVisibleEchoes.length > 0) {
-					events = events.filter((event) => {
-						if (event.type !== "message_start" && event.type !== "message_end") return true;
-						const message = event.message as {
-							role?: string;
-							customType?: string;
-							timestamp?: number;
-							content?: unknown;
-						};
-						if (message.role !== "custom") return true;
-						const contentKey = visibleEchoContentKey(message.content);
-						return !suppressedVisibleEchoes.some(
-							(suppressed) =>
-								suppressed.customType === message.customType &&
-								suppressed.timestamp === message.timestamp &&
-								suppressed.contentKey === contentKey,
-						);
-					});
-				}
-				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
 				// A placed queued input joins the live run's inputs; drop its pending
 				// record so clearQueue only withdraws inputs still in the inbox.
 				const placedIds = new Set((live?.run?.inputs ?? []).map((id) => String(id)));
@@ -920,22 +1101,21 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				if (hasAgentEnd) {
 					let shouldContinue = false;
 					try {
-						shouldContinue = await runBeforeSettleBoundary(outcomeFromAgentEnd(agentEndMessages));
+						shouldContinue = await runBeforeSettleBoundary(
+							outcomeFromAgentEnd(agentEndMessages),
+							consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS,
+						);
 					} catch (error) {
 						console.error("[durable-tui] agent_before_settle failed:", error);
 					}
 					if (shouldContinue && !runState.abortRequested) {
-						if (consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS) {
-							reportBoundaryError(
-								`agent_before_settle continuation limit reached (${MAX_CONSECUTIVE_CONTINUATIONS})`,
-							);
+						const submission = await continueRunAfterBoundary();
+						if (submission === undefined) {
 							shouldContinue = false;
 						} else {
-							shouldContinue = await continueRunAfterBoundary();
-							if (shouldContinue) {
-								consecutiveContinuations++;
-								continuationPending = true;
-							}
+							consecutiveContinuations++;
+							continuationPending = true;
+							trackContinuationSubmission(submission);
 						}
 					} else {
 						shouldContinue = false;
@@ -943,12 +1123,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					if (shouldContinue) {
 						runState.running = true;
 					} else {
-						runState.running = false;
-						consecutiveContinuations = 0;
-						continuationPending = false;
-						await internals.emitExtensionEvent({ type: "agent_settled", aborted: runState.abortRequested });
-						internals.emitSessionEvent({ type: "agent_settled", aborted: runState.abortRequested });
-						runState.abortRequested = false;
+						// agent_end with no live run in the view must not leave a
+						// stale running flag behind.
+						if (!viewHasLiveRun) runState.running = false;
+						await settleRun();
 					}
 				}
 				syncSessionProgress(view, live);
@@ -978,17 +1156,30 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
-				if (!runState.running) {
-					const outcome = await runBeforeStart("steer", expandedText, handled.images);
-					if (outcome !== undefined && outcome.messages.length > 0) {
-						await writeBeforeStartMessages(outcome.messages);
+				const prep = await acquireIdlePreparation();
+				let writtenInjection = 0;
+				try {
+					if (prep.claimed) {
+						const outcome = await runBeforeStart("steer", expandedText, handled.images);
+						if (outcome !== undefined && outcome.messages.length > 0) {
+							writtenInjection = await writeBeforeStartMessages(outcome.messages);
+						}
 					}
+				} catch (error) {
+					prep.release();
+					throw error;
 				}
-				await seam.submitInput({
-					text: expandedText,
-					...(handled.images === undefined ? {} : { images: handled.images }),
-					whenBusy: "steer",
-				});
+				let submitPromise: Promise<void> = Promise.resolve();
+				try {
+					submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "steer",
+					});
+				} finally {
+					prep.release();
+				}
+				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			followUp: async (text: string): Promise<QueuedInputDisposition> => {
@@ -1001,17 +1192,30 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
-				if (!runState.running) {
-					const outcome = await runBeforeStart("followUp", expandedText, handled.images);
-					if (outcome !== undefined && outcome.messages.length > 0) {
-						await writeBeforeStartMessages(outcome.messages);
+				const prep = await acquireIdlePreparation();
+				let writtenInjection = 0;
+				try {
+					if (prep.claimed) {
+						const outcome = await runBeforeStart("followUp", expandedText, handled.images);
+						if (outcome !== undefined && outcome.messages.length > 0) {
+							writtenInjection = await writeBeforeStartMessages(outcome.messages);
+						}
 					}
+				} catch (error) {
+					prep.release();
+					throw error;
 				}
-				await seam.submitInput({
-					text: expandedText,
-					...(handled.images === undefined ? {} : { images: handled.images }),
-					whenBusy: "followUp",
-				});
+				let submitPromise: Promise<void> = Promise.resolve();
+				try {
+					submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "followUp",
+					});
+				} finally {
+					prep.release();
+				}
+				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
@@ -1348,6 +1552,10 @@ export interface DurableRuntimeSeamDeps {
 	pendingQueuedInputs: { text: string; submission: Submission | undefined }[];
 	/** Show a display:true custom message in the live session (in-memory append + message events). */
 	recordVisibleCustomMessage?: (message: VisibleCustomMessage) => void;
+	/** Allocate a unique durable echo token before writing a visible custom message. */
+	beginVisibleEcho?: () => string;
+	/** Discard a token whose durable write failed. */
+	cancelVisibleEcho?: (token: string) => void;
 	reportError: (message: string, error: unknown) => void;
 	/** Wait until the watch chain has applied the terminal view of a run started after `runStartsBefore`. */
 	waitForRunSettled?: (runStartsBefore: number) => Promise<void>;
@@ -1654,33 +1862,19 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			const data: JsonObject = {
 				customType: message.customType,
 				...(message.display === undefined ? {} : { display: message.display }),
+				...(message.details === undefined ? {} : { details: toJsonValue(message.details) }),
 			};
 			const entry: InputEntry = { kind: "tui.custom-message", data };
-			if (runState.running) {
-				if (options?.triggerTurn === false) {
-					// Busy context-only message: durable queues the write in the
-					// inbox and places it at the next boundary, so the same run's
-					// later generations see it. A display:true record is mirrored
-					// into the live session now; its durable echo is suppressed.
-					const timestamp = await writeContextMessage(data, content);
-					if (message.display === true) {
-						deps.recordVisibleCustomMessage?.({
-							customType: message.customType,
-							content,
-							display: true,
-							...(message.details === undefined ? {} : { details: message.details }),
-							timestamp,
-						});
-					}
-					return;
+			const writeContextOnly = async (): Promise<void> => {
+				const echoToken = message.display === true ? deps.beginVisibleEcho?.() : undefined;
+				const writeData: JsonObject = echoToken === undefined ? data : { ...data, [ECHO_TOKEN_FIELD]: echoToken };
+				let timestamp: number;
+				try {
+					timestamp = await writeContextMessage(writeData, content);
+				} catch (error) {
+					if (echoToken !== undefined) deps.cancelVisibleEcho?.(echoToken);
+					throw error;
 				}
-				const behavior =
-					options?.deliverAs === "followUp" || options?.deliverAs === "nextTurn" ? "followUp" : "steer";
-				await queueInput(content, text, behavior, entry, false);
-				return;
-			}
-			if (options?.triggerTurn !== true || options?.deliverAs === "nextTurn") {
-				const timestamp = await writeContextMessage(data, content);
 				if (message.display === true) {
 					deps.recordVisibleCustomMessage?.({
 						customType: message.customType,
@@ -1690,6 +1884,23 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 						timestamp,
 					});
 				}
+			};
+			if (runState.running) {
+				if (options?.triggerTurn === false) {
+					// Busy context-only message: durable queues the write in the
+					// inbox and places it at the next boundary, so the same run's
+					// later generations see it. A display:true record is mirrored
+					// into the live session now; its durable echo is suppressed.
+					await writeContextOnly();
+					return;
+				}
+				const behavior =
+					options?.deliverAs === "followUp" || options?.deliverAs === "nextTurn" ? "followUp" : "steer";
+				await queueInput(content, text, behavior, entry, false);
+				return;
+			}
+			if (options?.triggerTurn !== true || options?.deliverAs === "nextTurn") {
+				await writeContextOnly();
 				return;
 			}
 			await submitIdle(content, text, entry, false);
@@ -1698,17 +1909,23 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 }
 
 type PendingVisibleEcho = {
-	customType: string;
-	timestamp: number;
-	contentKey: string;
+	token: string;
+	expiresAt: number;
 };
 
-function visibleEchoContentKey(content: unknown): string {
-	try {
-		return JSON.stringify(content) ?? "";
-	} catch {
-		return String(content);
-	}
+function customMessageData(entry: EntryRecord): JsonObject | undefined {
+	const data = entry.data;
+	if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+	return data as JsonObject;
+}
+
+function customMessageDisplay(entry: EntryRecord): boolean {
+	return customMessageData(entry)?.display === true;
+}
+
+function customMessageEchoToken(entry: EntryRecord): string | undefined {
+	const token = customMessageData(entry)?.[ECHO_TOKEN_FIELD];
+	return typeof token === "string" ? token : undefined;
 }
 
 function branchToContextMessages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -1792,7 +2009,7 @@ function sameJson(left: unknown, right: unknown): boolean {
 
 function isConversationBusyError(error: unknown): boolean {
 	if (error instanceof ConversationBusy) return true;
-	return error instanceof Error && (error.name === "ConversationBusy" || /(^|\s)busy(\s|$)/i.test(error.message));
+	return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "ConversationBusy";
 }
 
 function errorMessageOf(error: unknown): string {
