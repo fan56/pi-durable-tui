@@ -1,6 +1,6 @@
 # durable-tui e2e
 
-tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（deepseek）、按场景按键注入 + 屏幕断言。这是 v0.1–v0.4 验收清单的可重复执行版，22 个场景。
+tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。32 个场景。
 
 ## 跑法
 
@@ -8,13 +8,25 @@ tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（deep
 e2e/durable-tui/run.sh            # 全量
 e2e/durable-tui/run.sh --keep     # 失败时保留现场（lab 目录路径会打印）
 e2e/durable-tui/run.sh boot tool  # 只跑指定场景
+E2E_PROVIDER=minimax-cn E2E_MODEL=MiniMax-M3 e2e/durable-tui/run.sh boot
+E2E_ENTRY=packages/coding-agent/dist/bundle/durable-tui.js e2e/durable-tui/run.sh boot
 ```
+
+环境变量：
+
+- `E2E_PROVIDER`（默认 `zai-coding-cn`）、`E2E_MODEL`（默认 `glm-5.3-flash`）：写进每个 lab 的 `.pi/settings.json`，并作为场景中断言的模型名
+- `E2E_SWITCH_MODEL`（默认 `glm-5.4`）：`mswitch` 场景 `/model` 切换的目标模型（需该 provider 可用且支持 thinking 的模型）
+- `E2E_ENTRY`：覆盖入口（相对仓库根或绝对路径）。默认跑源码入口 `packages/coding-agent/src/experimental/durable-tui/main.ts`（走 source-resolver）；指向 `packages/coding-agent/dist/bundle/durable-tui.js` 或解包后的 `pi-durable-tui` 可跑 release 产物
+- `DEEPSEEK_API_KEY`：兼容旧用法（可选；默认走 `~/.pi/agent/auth.json` 共享凭据）
 
 前置：
 
-- 凭据：`~/.pi/agent/auth.json` 里有 deepseek（或环境变量 `DEEPSEEK_API_KEY`）
+- 凭据：`~/.pi/agent/auth.json` 里有 `E2E_PROVIDER` 对应的可用 provider（或环境变量凭据）
 - tmux；macOS 自带 bash 3.2 可跑（脚本按其方言写）
+- python3：`ext_pkg_rows`/`ext_total`/`ext_pkg_source`/manifest 校验解析全局 `settings.json` 与禁用清单
 - footer 场景需要本机存在 `~/repo/pi-powerline-footer`，缺失时 SKIP 不算失败
+- `defaultload`/`extnpm`/`extpick`/`extboot` 需要 `~/.pi/agent/settings.json` 的 `packages` 里有包（本机 9 个）；缺失时 SKIP
+- 思考档位断言依据模型支持的 level：`zai-coding-cn/glm-5.3-flash` 与 `glm-5.4` 的 `thinkingLevelMap` 均为 low/high/max（off 启动时 clamp 到 low）
 
 ## podman 容器内跑（Linux 环境）
 
@@ -39,13 +51,13 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 
 | 场景 | 断言 |
 |---|---|
-| boot | 干净基础版启动、footer 显示 deepseek-flash、一问一答 |
+| boot | 干净基础版启动（`-ne`）、footer 显示配置模型（默认 glm-5.3-flash）、一问一答 |
 | tool | bash 工具调用渲染 + 输出回传 |
 | mcp | 内置 MCP 服务器连接（无 deferred 警告）、模型直调 `mcp__echo-test__add(17,26)`=43 |
 | mcpcmd | `/mcp` 命令派发到扩展（面板显示 connected），且不泄漏给模型当 prompt |
 | compact | 手动 `/compact` 摘要条目渲染（Compacted from N tokens）、二连触发 Already compacted |
 | steer | 运行中插队：主命令 + 注入命令两条输出都出现 |
-| mswitch | `/model` 切到 deepseek-v4-pro，下一轮用新模型出答案 |
+| mswitch | `/model <E2E_SWITCH_MODEL>`（默认 glm-5.4）切换模型，下一轮用新模型出答案且 footer 显示新模型 |
 | killu | 工具运行中硬杀进程，`-c` 续跑：interrupted 语义或结果补完 |
 | cont | 续跑后历史重建（原 prompt 文本可见） |
 | list | `--list` 列出本目录会话 |
@@ -53,25 +65,34 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | sessionflag | `--session <id>` 精确续跑 `--list` 查到的会话 |
 | abort | 工具运行中 Esc 打断：durable interrupted 结果语义 |
 | queue | agent 忙时排队的消息可见、随后被执行 |
-| thinkcycle | 思考档位循环：off → low（BTab）→ high → max（再两下 BTab） |
+| thinkcycle | 思考档位循环：low（启动 clamp）→ high → max → low（BTab），loop 中完成一问一答 |
 | name | `/name` 改名后 `--list` 可见 |
 | sessionsnew | `/sessions new`（扩展路径）建新会话并在其上完成工作 |
 | locked | 单写者锁：B 持最新会话时，A 的选择器首行是 B 的会话、切过去被锁 |
 | bashprefix | `!` 前缀直接跑 bash |
 | toolerr | 工具失败（exit 7）错误回传渲染 |
 | compactcont | `/compact` 后硬杀再 `-c`：压缩条目在转录重建中存活 |
-| footer | powerline footer（☁️ 段 + 📁 边框）与 MCP 同载互不干扰 |
-| extpick | 首启零扩展加载 → `/extensions` 勾选 pi-powerline-footer → 保存后**重载即生效**（无需重启） |
-| extboot | `/extensions` 已保存的扩展组在裸启动时静默应用 |
+| footer | powerline footer（☁️ provider 段 + 📁 边框）与 MCP 同载互不干扰 |
+| lockloss | 外部删锁后降级为 warning（stderr），TUI 不崩且可继续对话 |
 | actpanel | 活动面板：思考期出 🧠 带、工具期出 🔧 带（含实时秒表），回合收尾后自动隐藏 |
+| defaultload | 默认启动（不带 `-ne`）按真实全局 settings 全量加载：stderr 为 `extensions: N loaded, 0 skipped`（本机 9 loaded） |
+| extnpm | `/extensions` 清单出现 npm 包两行：`[x] awesome-pi-themes`、`[x] pi-orchestrator` |
+| extpick | 默认无清单全启用（stderr N loaded, 0 skipped）→ `/extensions` 清单 N+完成+取消 = N+2 行、`[x] pi-powerline-footer` → 取消勾选保存 schema 2 `{disabled:[...]}` 禁用清单（仅下次启动生效，不触发 reload） |
+| extboot | 默认启动读取 extpick 的禁用清单：stderr 为 `extensions: N-1 loaded, 1 skipped`，被禁用的 powerline footer 不加载 |
+| hiddenmsg | 探针扩展 `before_agent_start` 返回 display:false 隐藏消息：模型能引用其末词（隐藏上下文可见），界面 pane 不出现 `PROBE-CTX` 文本 |
+| toolresult | 探针扩展收到 `tool_result`（marker 记录 toolName=bash、isError=false）且 pane 出现 ✓ bash 审计行；`context_with_system` 事件也到达 |
+| skill | 项目 `.pi/skills/e2e-probe-skill` 经 `/skill:e2e-probe-skill` 展开，模型回复 skill 正文记号 SKILL-TOKEN-5f3a |
+| print | `-p "Reply with exactly PRINT-OK"` 一次性模式：退出码 0 且 stdout 含 PRINT-OK |
 
-`extpick`/`extboot` 依赖全局 settings.json 里存在 pi-powerline-footer 包（容器默认不挂载全局 settings，自动 SKIP）。
+`defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。
 
 ## 现场与清理
 
-每次运行建独立 lab（mktemp），内含 `.pi/settings.json`（默认模型 + 验收用压缩阈值）与 `.pi/mcp.json`（内嵌 echo/add 测试服务器，exposure: direct）。durable 会话数据落在 `~/.pi/agent/experimental/durable-tui-sessions/<hash>/`，退出时连同 lab 一并删除（`--keep` 保留）。失败场景的屏幕快照存 `$LAB/<场景名>.pane`。
+每次运行建独立 lab（mktemp），内含 `.pi/settings.json`（`E2E_PROVIDER`/`E2E_MODEL` 默认模型 + 验收用压缩阈值）、`.pi/mcp.json`（内嵌 echo/add 测试服务器，exposure: direct）、`.pi/skills/e2e-probe-skill/SKILL.md`（skill 展开用）。durable 会话根目录按产品同款 `realpath` 字符串的无换行 sha256 前 24 位计算（`tuiSessionsRoot`），退出时连同 lab 一并删除（`--keep` 保留）。失败场景的屏幕/err 快照存 `$LAB/<tmux名>.pane` 与 `$LAB/*.err`。
 
 ## 已知约束
 
-- 真模型依赖网络与时延：断言均为轮询（60–150s 超时），个别场景偶发 flake 时重跑单场景即可（locked 对时序最敏感）
-- `/model` 选择器的按键序列（菜单 Enter → Down → Enter）与 TUI 交互耦合较深，上游改菜单行为时此场景最先红
+- 真模型依赖网络与时延：断言均为轮询（30–150s 超时），个别场景偶发 flake 时重跑单场景即可（locked 对时序最敏感）
+- `/model <id>` 直接输入精确模型 id（Escape 关补全后 Enter）；provider 模型列表或可用性变化时用 `E2E_SWITCH_MODEL` 覆盖
+- 思考档位断言依赖默认模型的 `thinkingLevelMap`（zai-coding-cn/glm-5.3-flash：low/high/max；起始 off 被 clamp 到 low）；换模型需同步核对 `packages/ai/src/providers/data/` 或 `~/.pi/agent/models-store.json`
+- 默认启动（不带 `-ne`）会加载真实全局扩展包，某些包会在 pane 打印主题碰撞等警告；扩展场景断言只匹配目标行与 stderr 计数

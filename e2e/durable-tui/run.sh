@@ -1,16 +1,39 @@
 #!/bin/bash
 # e2e for durable-tui: drives the real TUI in tmux through the acceptance
-# scenarios (real model via ~/.pi/agent/auth.json or DEEPSEEK_API_KEY).
-# Usage: e2e/durable-tui/run.sh [--keep]   (--keep preserves the lab dir on exit)
+# scenarios (real model via ~/.pi/agent/auth.json for the configured provider).
+# Usage: e2e/durable-tui/run.sh [--keep] [scenario...]
+#   --keep preserves the lab dir on exit
+# Env:
+#   E2E_PROVIDER (default zai-coding-cn) / E2E_MODEL (default glm-5.3-flash)
+#   E2E_SWITCH_MODEL (default glm-5.4) — /model switch target in mswitch
+#   E2E_ENTRY — override the entry (e.g. packages/coding-agent/dist/bundle/durable-tui.js)
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ENTRY="$REPO_ROOT/packages/coding-agent/src/experimental/durable-tui/main.ts"
+SOURCE_ENTRY="$REPO_ROOT/packages/coding-agent/src/experimental/durable-tui/main.ts"
+ENTRY="${E2E_ENTRY:-$SOURCE_ENTRY}"
+case "$ENTRY" in
+	/*) ;;
+	*) ENTRY="$REPO_ROOT/$ENTRY" ;;
+esac
 RESOLVER="$REPO_ROOT/packages/coding-agent/src/experimental/source-resolver.ts"
 MCP_BUILTIN="$REPO_ROOT/packages/coding-agent/src/extensions/mcp/index.ts"
 MCP_FIXTURE="$REPO_ROOT/e2e/durable-tui/fixtures/mcp-server.mjs"
+PROBE_EXT="$REPO_ROOT/e2e/durable-tui/fixtures/probe-extension.ts"
+[ -f "$SOURCE_ENTRY" ] || { echo "FATAL: entry not found at $SOURCE_ENTRY" >&2; exit 2; }
 [ -f "$ENTRY" ] || { echo "FATAL: entry not found at $ENTRY" >&2; exit 2; }
 [ -f "$MCP_FIXTURE" ] || { echo "FATAL: MCP fixture missing" >&2; exit 2; }
+[ -f "$PROBE_EXT" ] || { echo "FATAL: probe extension fixture missing" >&2; exit 2; }
+
+case "$ENTRY" in
+	*.ts) ENTRY_KIND=resolver ;;
+	*.js|*.mjs) ENTRY_KIND=node ;;
+	*) if [ -x "$ENTRY" ]; then ENTRY_KIND=exec; else ENTRY_KIND=node; fi ;;
+esac
+
+PROVIDER="${E2E_PROVIDER:-zai-coding-cn}"
+MODEL="${E2E_MODEL:-glm-5.3-flash}"
+SWITCH_MODEL="${E2E_SWITCH_MODEL:-glm-5.4}"
 
 KEEP=0
 ONLY=()
@@ -38,17 +61,44 @@ CURRENT=""
 
 t() { tmux "$@"; }
 
+entry_shell_prefix() {
+	case "$ENTRY_KIND" in
+		resolver) printf 'node --import %q %q' "$RESOLVER" "$ENTRY" ;;
+		node) printf 'node %q' "$ENTRY" ;;
+		exec) printf '%q' "$ENTRY" ;;
+	esac
+}
+
+run_entry() {
+	case "$ENTRY_KIND" in
+		resolver) node --import "$RESOLVER" "$ENTRY" "$@" ;;
+		node) node "$ENTRY" "$@" ;;
+		exec) "$ENTRY" "$@" ;;
+	esac
+}
+
+run_entry_limited() { # run_entry_limited <seconds> [args...]
+	local secs="$1"; shift
+	case "$ENTRY_KIND" in
+		resolver) perl -e 'alarm shift; exec @ARGV' "$secs" node --import "$RESOLVER" "$ENTRY" "$@" ;;
+		node) perl -e 'alarm shift; exec @ARGV' "$secs" node "$ENTRY" "$@" ;;
+		exec) perl -e 'alarm shift; exec @ARGV' "$secs" "$ENTRY" "$@" ;;
+	esac
+}
+
 tui_start() { # tui_start <name> [entry args...]
 	local name="$1"; shift
-	local -a quoted=()
-	local arg
-	for arg in "$@"; do quoted+=("$(printf '%q' "$arg")"); done
+	local quoted="" arg
+	for arg in "$@"; do quoted="${quoted} $(printf '%q' "$arg")"; done
+	local envassign=""
+	[ -n "${DEEPSEEK_API_KEY:-}" ] && envassign="${envassign} DEEPSEEK_API_KEY=$(printf '%q' "$DEEPSEEK_API_KEY")"
+	[ -n "${PI_DURABLE_EXT_CONFIG:-}" ] && envassign="${envassign} PI_DURABLE_EXT_CONFIG=$(printf '%q' "$PI_DURABLE_EXT_CONFIG")"
+	[ -n "${E2E_PROBE_MARKER:-}" ] && envassign="${envassign} E2E_PROBE_MARKER=$(printf '%q' "$E2E_PROBE_MARKER")"
 	local envprefix=""
-	[ -n "${DEEPSEEK_API_KEY:-}" ] && envprefix="env DEEPSEEK_API_KEY=$(printf '%q' "$DEEPSEEK_API_KEY") "
-	[ -n "${PI_DURABLE_EXT_CONFIG:-}" ] && envprefix="${envprefix}env PI_DURABLE_EXT_CONFIG=$(printf '%q' "$PI_DURABLE_EXT_CONFIG") "
+	[ -n "$envassign" ] && envprefix="env${envassign} "
 	t kill-session -t "$name" 2>/dev/null || true
 	t new-session -d -s "$name" -x 200 -y 50 \
-		"cd $(printf '%q' "$LAB") && ${envprefix}node --import $(printf '%q' "$RESOLVER") $(printf '%q' "$ENTRY") ${quoted[*]} 2>$(printf '%q' "$LAB/$name.err"); echo EXITED >>$(printf '%q' "$LAB/$name.err"); sleep 300"
+		"cd $(printf '%q' "$LAB") && ${envprefix}$(entry_shell_prefix)${quoted} 2>$(printf '%q' "$LAB/$name.err"); echo EXITED >>$(printf '%q' "$LAB/$name.err"); sleep 300"
 }
 
 tui_keys() { t send-keys -t "$1" "${@:2}"; }
@@ -85,9 +135,38 @@ tui_expect2() {
 
 tui_dead() { grep -q "^EXITED$" "$LAB/$1.err" 2>/dev/null; }
 
+# tui_expect_err <name> <timeout-sec> <egrep-pattern> — poll the TUI's stderr
+tui_expect_err() {
+	local name="$1" timeout="$2" pattern="$3" waited=0
+	while [ "$waited" -lt "$timeout" ]; do
+		if grep -qE -- "$pattern" "$LAB/$name.err" 2>/dev/null; then return 0; fi
+		if tui_dead "$name"; then return 1; fi
+		sleep 1; waited=$((waited + 1))
+	done
+	return 1
+}
+
+wait_file() { # wait_file <path> <timeout-sec>
+	local path="$1" timeout="$2" waited=0
+	while [ "$waited" -lt "$timeout" ]; do
+		[ -f "$path" ] && return 0
+		sleep 1; waited=$((waited + 1))
+	done
+	return 1
+}
+
+wait_file_contains() { # wait_file_contains <path> <fixed-substring> <timeout-sec>
+	local path="$1" needle="$2" timeout="$3" waited=0
+	while [ "$waited" -lt "$timeout" ]; do
+		grep -qF -- "$needle" "$path" 2>/dev/null && return 0
+		sleep 1; waited=$((waited + 1))
+	done
+	return 1
+}
+
 tui_kill() { t kill-session -t "$1" 2>/dev/null || true; }
 
-TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp"
+TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt"
 
 kill_all_tuis() {
 	local name
@@ -135,14 +214,21 @@ trap cleanup EXIT
 
 PI_DURABLE_EXT_CONFIG="$LAB/ext-selection.json"
 export PI_DURABLE_EXT_CONFIG
-mkdir -p "$LAB/.pi"
-cat >"$LAB/.pi/settings.json" <<'EOF'
+mkdir -p "$LAB/.pi/skills/e2e-probe-skill"
+cat >"$LAB/.pi/settings.json" <<EOF
 {
-	"defaultProvider": "deepseek",
-	"defaultModel": "deepseek-flash",
+	"defaultProvider": "$PROVIDER",
+	"defaultModel": "$MODEL",
 	"defaultThinkingLevel": "off",
 	"compaction": { "enabled": true, "keepRecentTokens": 50, "reserveTokens": 500 }
 }
+EOF
+cat >"$LAB/.pi/skills/e2e-probe-skill/SKILL.md" <<'EOF'
+---
+name: e2e-probe-skill
+description: Minimal skill for durable-tui e2e expansion tests
+---
+Reply with exactly SKILL-TOKEN-5f3a
 EOF
 cat >"$LAB/.pi/mcp.json" <<EOF
 {
@@ -156,8 +242,9 @@ cat >"$LAB/.pi/mcp.json" <<EOF
 	}
 }
 EOF
-# The per-cwd durable sessions root (hash of the lab path), removed on exit.
-SESSIONS_ROOT="$HOME/.pi/agent/experimental/durable-tui-sessions/$(realpath "$LAB" | shasum -a 256 | cut -c1-24)"
+# The per-cwd durable sessions root, matching product realpath + sha256 prefix
+# (no trailing newline; session-location.ts tuiSessionsRoot). Removed on exit.
+SESSIONS_ROOT="$HOME/.pi/agent/experimental/durable-tui-sessions/$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").realpathSync(process.argv[1])).digest("hex").slice(0,24))' "$LAB")"
 
 BOOT_ARGS=(-ne -e "$MCP_BUILTIN")
 
@@ -165,14 +252,14 @@ BOOT_ARGS=(-ne -e "$MCP_BUILTIN")
 
 s_boot() {
 	tui_start boot "${BOOT_ARGS[@]}"
-	tui_expect boot 60 "deepseek-flash" || return 1
+	tui_expect boot 60 "$MODEL" || return 1
 	tui_keys boot "Reply with exactly: e2e-boot-ok"; sleep 1; tui_keys boot Enter
-	tui_expect2 boot 90 "e2e-boot-ok" || return 1
+	tui_expect boot 90 "e2e-boot-ok" || return 1
 }
 
 s_tool() {
 	tui_start tool "${BOOT_ARGS[@]}"
-	tui_expect tool 60 "deepseek-flash" || return 1
+	tui_expect tool 60 "$MODEL" || return 1
 	tui_keys tool "Use the bash tool to run: echo e2e-tool-token — then reply with its exact output."; sleep 1; tui_keys tool Enter
 	tui_expect tool 120 "e2e-tool-token" || return 1
 	# activity panel hides the native block; the audit line takes over
@@ -181,17 +268,17 @@ s_tool() {
 
 s_mcp() {
 	tui_start mcp "${BOOT_ARGS[@]}"
-	tui_expect mcp 60 "deepseek-flash" || return 1
+	tui_expect mcp 60 "$MODEL" || return 1
 	# The MCP server must connect without the deferred-exposure warning.
 	pane mcp | grep -q "only reachable from the codemode" && return 1
 	tui_keys mcp "Call the tool mcp__echo-test__add with a=17 and b=26, then reply with just its result."; sleep 1; tui_keys mcp Enter
-	tui_expect mcp 120 "mcp__echo-test__add" || return 1
+	tui_expect mcp 120 "mcp__echo[_-]test__add" || return 1
 	tui_expect mcp 60 "43" || return 1
 }
 
 s_mcpcmd() {
 	tui_start mcpcmd "${BOOT_ARGS[@]}"
-	tui_expect mcpcmd 60 "deepseek-flash" || return 1
+	tui_expect mcpcmd 60 "$MODEL" || return 1
 	tui_keys mcpcmd "/mcp"; sleep 1; tui_keys mcpcmd Escape; sleep 1; tui_keys mcpcmd Enter
 	tui_expect mcpcmd 30 "echo-test.*connected|connected.*echo-test" || return 1
 	# The command must open the panel, not leak to the model as a prompt.
@@ -202,7 +289,7 @@ s_mcpcmd() {
 
 s_compact() {
 	tui_start compact "${BOOT_ARGS[@]}"
-	tui_expect compact 60 "deepseek-flash" || return 1
+	tui_expect compact 60 "$MODEL" || return 1
 	tui_keys compact "Write a 200-word story about a river ferry."; sleep 1; tui_keys compact Enter
 	tui_expect2 compact 150 "ferry" || return 1
 	tui_keys compact "/compact Focus on the ferry"; sleep 1; tui_keys compact Escape; sleep 1; tui_keys compact Enter
@@ -213,7 +300,7 @@ s_compact() {
 
 s_steer() {
 	tui_start steer "${BOOT_ARGS[@]}"
-	tui_expect steer 60 "deepseek-flash" || return 1
+	tui_expect steer 60 "$MODEL" || return 1
 	tui_keys steer "Use the bash tool to run: sleep 15 && echo steer-main-done — while waiting I will send another message. Report both outputs at the end."; sleep 1; tui_keys steer Enter
 	sleep 6
 	tui_keys steer "STEER: also run echo steer-inject-ok and include its output"; sleep 1; tui_keys steer Enter
@@ -223,20 +310,18 @@ s_steer() {
 
 s_mswitch() {
 	tui_start mswitch "${BOOT_ARGS[@]}"
-	tui_expect mswitch 60 "deepseek-flash" || return 1
-	tui_keys mswitch "/model"; sleep 2
-	tui_keys mswitch Enter; sleep 2      # select "model" from the command menu
-	tui_expect mswitch 20 "deepseek-v4-pro" || return 1
-	tui_keys mswitch Down; sleep 1; tui_keys mswitch Enter; sleep 3
-	tui_expect mswitch 20 "deepseek-v4-pro" || return 1
-	tui_keys mswitch "Reply with exactly: v4-ok"; sleep 1; tui_keys mswitch Enter
-	tui_expect mswitch 90 "v4-ok" || return 1
-	pane mswitch | grep -q "deepseek-v4-pro" || return 1
+	tui_expect mswitch 60 "$MODEL" || return 1
+	# switch to the second model of the configured provider (glm-5.4 by default)
+	tui_keys mswitch "/model $SWITCH_MODEL"; sleep 1; tui_keys mswitch Escape; sleep 1; tui_keys mswitch Enter
+	tui_expect mswitch 30 "Model: $SWITCH_MODEL" || return 1
+	tui_keys mswitch "Reply with exactly: mswitch-ok"; sleep 1; tui_keys mswitch Enter
+	tui_expect mswitch 90 "mswitch-ok" || return 1
+	pane mswitch | grep -qE "\([^)]*\) $SWITCH_MODEL([ ]|$)|Model: $SWITCH_MODEL" || return 1
 }
 
 s_killu() {
 	tui_start killu "${BOOT_ARGS[@]}"
-	tui_expect killu 60 "deepseek-flash" || return 1
+	tui_expect killu 60 "$MODEL" || return 1
 	tui_keys killu "Use the bash tool to run: sleep 20 && echo kill-survived — when it finishes reply DONE plus its output."; sleep 1; tui_keys killu Enter
 	tui_expect killu 30 "sleep 20" || return 1
 	sleep 5
@@ -256,25 +341,93 @@ s_cont() {
 }
 
 s_list() {
-	(cd "$LAB" && node --import "$RESOLVER" "$ENTRY" --list >"$LAB/list.out" 2>"$LAB/list.err")
+	(cd "$LAB" && run_entry --list >"$LAB/list.out" 2>"$LAB/list.err")
 	grep -q "No durable-tui sessions" "$LAB/list.out" && return 1
 	grep -qE "^[0-9]{4}-" "$LAB/list.out" || return 1
 	return 0
 }
 
-# /ext needs the pi-powerline-footer package present in GLOBAL settings; the
-# container has no global settings mounted by default, so both scenarios skip.
-ext_pkg_rows() { # prints "<footer-index> <row-count>" or nothing
+# Global settings packages as the product's extension picker sees them:
+# existing local directory sources (resolved relative to the settings file)
+# plus npm: specs, deduplicated in settings order, trimmed of scopes/versions
+# for the displayed name.
+ext_candidates() {
 	python3 - "$HOME/.pi/agent/settings.json" <<'PY' 2>/dev/null || true
 import json, os, sys
 try:
     pkgs = json.load(open(sys.argv[1])).get("packages", [])
 except Exception:
     sys.exit(0)
-agent = os.path.expanduser("~/.pi/agent")
-rows = [os.path.basename(p) for p in pkgs if isinstance(p, str) and os.path.isdir(os.path.join(agent, p))]
-if "pi-powerline-footer" in rows:
-    print(rows.index("pi-powerline-footer"), len(rows))
+base = os.path.dirname(sys.argv[1])
+def npm_name(spec):
+    s = spec.strip()
+    idx = s.find("@", s.find("/") + 1) if s.startswith("@") else s.find("@")
+    name = s if idx == -1 else s[:idx]
+    return name.split("/", 1)[1] if "/" in name else name
+seen = set()
+for entry in pkgs:
+    if isinstance(entry, str):
+        src = entry
+    elif isinstance(entry, dict) and isinstance(entry.get("source"), str):
+        src = entry["source"]
+    else:
+        continue
+    if not src or src in seen:
+        continue
+    seen.add(src)
+    if src.startswith("npm:"):
+        print(f"{npm_name(src[4:])}\t{src}")
+    else:
+        path = src if os.path.isabs(src) else os.path.normpath(os.path.join(base, src))
+        if os.path.isdir(path):
+            print(f"{os.path.basename(path)}\t{src}")
+PY
+}
+
+ext_total() { ext_candidates | wc -l | tr -d ' '; }
+
+ext_pkg_rows() { # prints "<index> <total>" for pi-powerline-footer or nothing
+	ext_candidates | python3 -c '
+import sys
+rows = [line.rstrip("\n").split("\t", 1) for line in sys.stdin if line.strip()]
+for i, (name, src) in enumerate(rows):
+    if name == "pi-powerline-footer":
+        print(i, len(rows))
+        break
+'
+}
+
+ext_pkg_source() { # prints the raw settings source for NAME
+	ext_candidates | python3 -c '
+import sys
+target = sys.argv[1]
+for line in sys.stdin:
+    name, src = line.rstrip("\n").split("\t", 1)
+    if name == target:
+        print(src)
+        break
+' "$1"
+}
+
+ext_manifest_check() { # ext_manifest_check <expected-source> <expected-disabled-count>
+	python3 - "$PI_DURABLE_EXT_CONFIG" "$1" "$2" <<'PY'
+import json, sys
+path, source, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    manifest = json.load(open(path))
+except Exception as error:
+    print(f"manifest unreadable: {error}")
+    sys.exit(1)
+if manifest.get("schema") != 2 or not isinstance(manifest.get("disabled"), list):
+    print("manifest is not schema 2 with a disabled list")
+    sys.exit(1)
+disabled = manifest["disabled"]
+if len(disabled) != count:
+    print(f"disabled count {len(disabled)} != expected {count}")
+    sys.exit(1)
+if source not in disabled:
+    print(f"disabled list missing {source!r}: {disabled!r}")
+    sys.exit(1)
 PY
 }
 
@@ -282,14 +435,17 @@ s_actpanel() {
 	# the activity panel shows live thinking/tool state above the editor and
 	# fully hides once the turn settles
 	tui_start actp "${BOOT_ARGS[@]}"
-	tui_expect actp 60 "deepseek" || return 1
+	tui_expect actp 60 "$MODEL" || return 1
+	# the configured model starts at its first supported level (low for
+	# zai-coding-cn/glm-5.3-flash: low → high → max)
+	tui_expect actp 20 "• low|low" || return 1
 	tui_keys actp BTab; sleep 1
 	tui_keys actp "Think first then act: use bash to run: sleep 8; echo actpanel-ok. Then reply done."; sleep 1; tui_keys actp Enter
 	# thinking and tool phases each surface a themed panel row
 	local w=0 saw=""
 	while [ $w -lt 60 ]; do
 		pane actp >"$LAB/actp-poll-$w.pane" 2>/dev/null
-		if grep -qE "🧠 Thinking: " "$LAB/actp-poll-$w.pane"; then saw="think"; fi
+		if grep -qE "🧠 " "$LAB/actp-poll-$w.pane"; then saw="think"; fi
 		if grep -qE "🔧 bash" "$LAB/actp-poll-$w.pane"; then saw="${saw}${saw:++}tool"; fi
 		[ -n "$saw" ] && grep -q "actpanel-ok\|Took" "$LAB/actp-poll-$w.pane" && break
 		sleep 1; w=$((w+1))
@@ -299,12 +455,12 @@ s_actpanel() {
 	tui_expect actp 90 "✓ bash" || return 1
 	local w2=0
 	while [ $w2 -lt 15 ]; do
-		pane actp | grep -qE "🧠 Thinking: |🔧 bash" || break
+		pane actp | grep -qE "🧠 |🔧 bash" || break
 		sleep 1; w2=$((w2+1))
 	done
 	# `grep -q … && return 1` alone would leave a no-match (correct) outcome
 	# as the function's own exit status — close with an explicit success.
-	if pane actp | grep -qE "🧠 Thinking: |🔧 bash"; then return 1; fi
+	if pane actp | grep -qE "🧠 |🔧 bash"; then return 1; fi
 	return 0
 }
 
@@ -312,7 +468,7 @@ s_lockloss() {
 	# external lock removal must degrade to a warning, never crash the TUI
 	# (2026-10-09 live crash: proper-lockfile's refresher stat ENOENT)
 	tui_start lloss "${BOOT_ARGS[@]}"
-	tui_expect lloss 60 "deepseek-flash" || return 1
+	tui_expect lloss 60 "$MODEL" || return 1
 	local root real lockdir
 	real="$(cd "$LAB" && pwd -P)"
 	# node (not python3): the e2e container image ships node only
@@ -333,43 +489,131 @@ s_lockloss() {
 	if tui_dead lloss; then return 1; fi
 }
 
-s_extpick() {
+s_defaultload() {
 	rm -f "$PI_DURABLE_EXT_CONFIG"
-	tui_start ext "${BOOT_ARGS[@]}"
-	tui_expect ext 60 "deepseek-flash" || return 1
-	# first boot with no saved selection: the package must NOT be loaded
-	pane ext | grep -q "pi-powerline-footer" && return 1
-	tui_keys ext "/extensions"; sleep 1; tui_keys ext Escape; sleep 1; tui_keys ext Enter
-	tui_expect ext 20 "启动加载的扩展" || return 1
-	local meta idx total i
+	local total
+	total="$(ext_total)"
+	tui_start dload
+	tui_expect_err dload 30 "extensions: $total loaded, 0 skipped" || return 1
+	tui_expect dload 60 "$MODEL" || return 1
+	return 0
+}
+
+s_extnpm() {
+	rm -f "$PI_DURABLE_EXT_CONFIG"
+	tui_start exnpm -e "$MCP_BUILTIN"
+	tui_expect exnpm 60 "$MODEL" || return 1
+	tui_keys exnpm "/extensions"; sleep 1; tui_keys exnpm Escape; sleep 1; tui_keys exnpm Enter
+	tui_expect exnpm 30 "启动加载的扩展" || return 1
+	pane exnpm | grep -qF "[x] awesome-pi-themes" || return 1
+	pane exnpm | grep -qF "[x] pi-orchestrator" || return 1
+	return 0
+}
+
+s_extpick() {
+	# default boot with no manifest: all global packages enabled
+	rm -f "$PI_DURABLE_EXT_CONFIG"
+	local meta idx total source i
 	meta="$(ext_pkg_rows)" || return 1
 	[ -n "$meta" ] || return 1
 	idx="${meta%% *}"; total="${meta##* }"
+	source="$(ext_pkg_source pi-powerline-footer)"
+	[ -n "$source" ] || return 1
+	tui_start ext -e "$MCP_BUILTIN"
+	tui_expect_err ext 30 "extensions: $total loaded, 0 skipped" || return 1
+	tui_expect ext 60 "$MODEL" || return 1
+	tui_keys ext "/extensions"; sleep 1; tui_keys ext Escape; sleep 1; tui_keys ext Enter
+	tui_expect ext 30 "启动加载的扩展" || return 1
+	# 9 package rows + 完成 + 取消 = 11 rows
+	pane ext | grep -qF "(1/$((total + 2)))" || return 1
+	pane ext | grep -qF "[x] pi-powerline-footer" || return 1
 	for i in $(seq 1 "$idx"); do tui_keys ext Down; sleep 0.3; done
-	tui_keys ext Enter; sleep 2
-	pane ext | grep -q "\[x\] pi-powerline-footer" || return 1
-	# cursor reset to row 0 after the toggle; 完成 sits at index <total>
+	tui_keys ext Enter
+	# toggling disables the package; the new checklist starts at row 0
+	tui_expect ext 20 "\[ \] pi-powerline-footer" || return 1
+	# 完成 sits at index <total> of the fresh list
 	for i in $(seq "$total"); do tui_keys ext Down; sleep 0.3; done
 	tui_keys ext Enter
-	# reload applies the new pick without a restart; the resources list does
-	# not re-render after reload (force:false), so prove the pick is live by
-	# the footer's own rendering
-	tui_expect ext 90 "Reloading keybindings" || return 1
-	tui_expect ext 30 "☁️ deepseek" || return 1
-	[ -f "$PI_DURABLE_EXT_CONFIG" ] || return 1
+	wait_file "$PI_DURABLE_EXT_CONFIG" 20 || return 1
+	ext_manifest_check "$source" 1 || return 1
+	# disabling only applies on next boot; no reload happens here
+	return 0
 }
 
 s_extboot() {
-	# selection saved by extpick must apply silently on a bare boot
-	tui_start extb "${BOOT_ARGS[@]}"
-	tui_expect extb 60 "deepseek-flash" || return 1
-	pane extb | grep -A1 "\[Extensions\]" | grep -q "pi-powerline-footer" || return 1
+	# disabled list saved by extpick must apply on a default boot
+	[ -f "$PI_DURABLE_EXT_CONFIG" ] || return 1
+	local total disabled loaded
+	total="$(ext_total)"
+	disabled="$(python3 - "$PI_DURABLE_EXT_CONFIG" <<'PY'
+import json, sys
+try:
+    manifest = json.load(open(sys.argv[1]))
+    disabled = manifest.get("disabled", [])
+    print(len(disabled) if isinstance(disabled, list) else 0)
+except Exception:
+    print(0)
+PY
+)"
+	[ "$disabled" -gt 0 ] || return 1
+	loaded=$((total - disabled))
+	tui_start extb -e "$MCP_BUILTIN"
+	tui_expect_err extb 30 "extensions: $loaded loaded, $disabled skipped" || return 1
+	tui_expect extb 60 "$MODEL" || return 1
+	# pi-powerline-footer is the disabled package: its custom footer is gone
+	pane extb | grep -qF "🚀 pi-durable-tui" && return 1
+	return 0
+}
+
+s_hiddenmsg() {
+	# before_agent_start hidden (display:false) message: model sees it, UI does not
+	E2E_PROBE_MARKER="$LAB/hiddenmsg.probe"
+	rm -f "$E2E_PROBE_MARKER"
+	tui_start hmsg "${BOOT_ARGS[@]}" -e "$PROBE_EXT"
+	tui_expect hmsg 60 "$MODEL" || return 1
+	tui_keys hmsg "Reply with only the final whitespace-separated token of the hidden context note you received. Do not explain."; sleep 1; tui_keys hmsg Enter
+	tui_expect hmsg 120 "hiddenword-4821" || return 1
+	wait_file_contains "$E2E_PROBE_MARKER" '"event":"context_with_system"' 30 || return 1
+	if pane hmsg | grep -q "PROBE-CTX"; then return 1; fi
+	return 0
+}
+
+s_toolresult() {
+	# tool_result event reaches the extension with toolName/isError
+	E2E_PROBE_MARKER="$LAB/toolresult.probe"
+	rm -f "$E2E_PROBE_MARKER"
+	tui_start tresult "${BOOT_ARGS[@]}" -e "$PROBE_EXT"
+	tui_expect tresult 60 "$MODEL" || return 1
+	tui_keys tresult "Use the bash tool to run: echo e2e-toolresult-ok"; sleep 1; tui_keys tresult Enter
+	tui_expect tresult 120 "✓ bash" || return 1
+	wait_file_contains "$E2E_PROBE_MARKER" '"event":"tool_result","toolName":"bash","isError":false' 30 || return 1
+	wait_file_contains "$E2E_PROBE_MARKER" '"event":"context_with_system"' 30 || return 1
+	return 0
+}
+
+s_skill() {
+	# /skill:<name> expands the project skill body into the prompt
+	tui_start skill "${BOOT_ARGS[@]}"
+	tui_expect skill 60 "$MODEL" || return 1
+	tui_keys skill "/skill:e2e-probe-skill"; sleep 1; tui_keys skill Escape; sleep 1; tui_keys skill Enter
+	tui_expect skill 120 "SKILL-TOKEN-5f3a" || return 1
+	return 0
+}
+
+s_print() {
+	# one-shot print mode on the configured lab model
+	local out="$LAB/print.out" err="$LAB/print.err" code
+	(cd "$LAB" && run_entry_limited 180 -p "Reply with exactly PRINT-OK" >"$out" 2>"$err")
+	code=$?
+	[ "$code" -eq 0 ] || return 1
+	grep -q "PRINT-OK" "$out" || return 1
+	return 0
 }
 
 s_footer() {
 	tui_start footer -ne -e "$HOME/repo/pi-powerline-footer" -e "$MCP_BUILTIN"
-	tui_expect footer 60 "deepseek-flash" || return 1
-	tui_expect footer 30 "☁️ deepseek" || return 1
+	tui_expect footer 60 "$MODEL" || return 1
+	tui_expect footer 30 "☁️ $PROVIDER" || return 1
 	pane footer | grep -qE "─ 📁 .*durable-e2e" || return 1
 	tui_keys footer "Call mcp__echo-test__echo with text=footer-e2e and reply with its output."; sleep 1; tui_keys footer Enter
 	tui_expect footer 120 "echo: footer-e2e" || return 1
@@ -378,7 +622,7 @@ s_footer() {
 
 s_sessions() {
 	tui_start sess "${BOOT_ARGS[@]}"
-	tui_expect sess 60 "deepseek-flash" || return 1
+	tui_expect sess 60 "$MODEL" || return 1
 	tui_keys sess "Remember the codeword: e2e-kiwi-21. Reply ok."; sleep 1; tui_keys sess Enter
 	tui_expect sess 90 "e2e-kiwi-21" || return 1
 	# /new: fresh durable session through the runtime factory
@@ -404,7 +648,7 @@ s_sessionflag() {
 	tui_kill sess
 	sleep 2
 	local id
-	id=$(cd "$LAB" && node --import "$RESOLVER" "$ENTRY" --list 2>/dev/null | grep "e2e-kiwi-21" | awk '{print $2}')
+	id=$(cd "$LAB" && run_entry --list 2>/dev/null | grep "e2e-kiwi-21" | awk '{print $2}')
 	[ -n "$id" ] || return 1
 	tui_start sflag "${BOOT_ARGS[@]}" --session "$id"
 	tui_expect sflag 60 "e2e-kiwi-21" || return 1
@@ -413,7 +657,7 @@ s_sessionflag() {
 
 s_abort() {
 	tui_start abort "${BOOT_ARGS[@]}"
-	tui_expect abort 60 "deepseek-flash" || return 1
+	tui_expect abort 60 "$MODEL" || return 1
 	tui_keys abort "Use the bash tool to run: sleep 20 && echo never-abort-ok"; sleep 1; tui_keys abort Enter
 	tui_expect abort 30 "sleep 20" || return 1
 	sleep 3
@@ -427,7 +671,7 @@ s_abort() {
 
 s_queue() {
 	tui_start queue "${BOOT_ARGS[@]}"
-	tui_expect queue 60 "deepseek-flash" || return 1
+	tui_expect queue 60 "$MODEL" || return 1
 	tui_keys queue "Use the bash tool to run: sleep 12 && echo queue-main-ok — I will queue more input; report every output at the end."; sleep 1; tui_keys queue Enter
 	tui_expect queue 30 "sleep 12" || return 1
 	sleep 4
@@ -442,29 +686,32 @@ s_queue() {
 
 s_thinkcycle() {
 	tui_start think "${BOOT_ARGS[@]}"
-	tui_expect think 60 "deepseek-flash" || return 1
-	tui_keys think BTab; sleep 2
-	pane think | grep -qE "thinking low|• low" || return 1
+	tui_expect think 60 "$MODEL" || return 1
+	# glm-5.3-flash supports low → high → max (off clamps to low at boot)
+	tui_expect think 20 "• low|Thinking level: low" || return 1
+	tui_keys think BTab; sleep 1
+	tui_expect think 20 "• high|Thinking level: high" || return 1
 	tui_keys think "Reply with exactly: think-ok"; sleep 1; tui_keys think Enter
 	tui_expect think 90 "think-ok" || return 1
-	tui_keys think BTab BTab; sleep 2
-	# off → low → high → max: two more steps from low land on max.
-	pane think | grep -qE "thinking max|• max" || return 1
+	tui_keys think BTab; sleep 1
+	tui_expect think 20 "• max|Thinking level: max" || return 1
+	tui_keys think BTab; sleep 1
+	tui_expect think 20 "• low|Thinking level: low" || return 1
 }
 
 s_name() {
 	tui_start nm "${BOOT_ARGS[@]}"
-	tui_expect nm 60 "deepseek-flash" || return 1
+	tui_expect nm 60 "$MODEL" || return 1
 	tui_keys nm "/name e2e-named-session"; sleep 1; tui_keys nm Escape; sleep 1; tui_keys nm Enter
 	sleep 2
 	tui_kill nm
-	(cd "$LAB" && node --import "$RESOLVER" "$ENTRY" --list >"$LAB/name-list.out" 2>/dev/null)
+	(cd "$LAB" && run_entry --list >"$LAB/name-list.out" 2>/dev/null)
 	grep -q "e2e-named-session" "$LAB/name-list.out" || return 1
 }
 
 s_snew() {
 	tui_start snew "${BOOT_ARGS[@]}"
-	tui_expect snew 60 "deepseek-flash" || return 1
+	tui_expect snew 60 "$MODEL" || return 1
 	tui_keys snew "/sessions new"; sleep 1; tui_keys snew Escape; sleep 1; tui_keys snew Enter
 	# The extension-driven path has no builtin /new toast; prove the fresh
 	# session by doing work on it and by the session count growing.
@@ -476,9 +723,9 @@ s_snew() {
 
 s_locked() {
 	tui_start lockA "${BOOT_ARGS[@]}"
-	tui_expect lockA 60 "deepseek-flash" || return 1
+	tui_expect lockA 60 "$MODEL" || return 1
 	tui_start lockB "${BOOT_ARGS[@]}"
-	tui_expect lockB 60 "deepseek-flash" || return 1
+	tui_expect lockB 60 "$MODEL" || return 1
 	# B (booted later) holds the newest session; A's picker lists it first.
 	tui_keys lockA "/sessions"; sleep 1; tui_keys lockA Escape; sleep 1; tui_keys lockA Enter
 	tui_expect lockA 20 "Switch to durable session" || return 1
@@ -491,14 +738,14 @@ s_locked() {
 
 s_bashprefix() {
 	tui_start bbash "${BOOT_ARGS[@]}"
-	tui_expect bbash 60 "deepseek-flash" || return 1
+	tui_expect bbash 60 "$MODEL" || return 1
 	tui_keys bbash "!echo e2e-bash-prefix-ok"; sleep 1; tui_keys bbash Enter
 	tui_expect bbash 20 "e2e-bash-prefix-ok" || return 1
 }
 
 s_toolerr() {
 	tui_start terr "${BOOT_ARGS[@]}"
-	tui_expect terr 60 "deepseek-flash" || return 1
+	tui_expect terr 60 "$MODEL" || return 1
 	tui_keys terr "Use the bash tool to run exactly: exit 7"; sleep 1; tui_keys terr Enter
 	tui_expect terr 30 "exit 7" || return 1
 	tui_expect terr 90 "⚡ bash|✗ bash|✓ bash · exit 7" || return 1
@@ -506,7 +753,7 @@ s_toolerr() {
 
 s_compactcont() {
 	tui_start ccnt "${BOOT_ARGS[@]}"
-	tui_expect ccnt 60 "deepseek-flash" || return 1
+	tui_expect ccnt 60 "$MODEL" || return 1
 	tui_keys ccnt "Write a 150-word story about a night train."; sleep 1; tui_keys ccnt Enter
 	tui_expect2 ccnt 150 "train" || return 1
 	tui_keys ccnt "/compact"; sleep 1; tui_keys ccnt Escape; sleep 1; tui_keys ccnt Enter
@@ -551,13 +798,29 @@ else
 fi
 want lockloss && scenario lockloss s_lockloss lloss
 want actpanel && scenario actpanel s_actpanel actp
+TOTAL_PKGS="$(ext_total)"
+if [ "$TOTAL_PKGS" -gt 0 ]; then
+	want defaultload && scenario defaultload s_defaultload dload
+	want extnpm && scenario extnpm s_extnpm exnpm
+else
+	skip_scenario defaultload "no packages in global settings.json"
+	skip_scenario extnpm "no packages in global settings.json"
+fi
 if [ -n "$(ext_pkg_rows)" ]; then
 	want extpick && scenario extpick s_extpick ext
-	want extboot && scenario extboot s_extboot extb
+	if [ -f "$PI_DURABLE_EXT_CONFIG" ]; then
+		want extboot && scenario extboot s_extboot extb
+	else
+		want extboot && skip_scenario extboot "requires extpick to save the disabled list first"
+	fi
 else
 	skip_scenario extpick "no pi-powerline-footer package in global settings"
 	skip_scenario extboot "no pi-powerline-footer package in global settings"
 fi
+want hiddenmsg && scenario hiddenmsg s_hiddenmsg hmsg
+want toolresult && scenario toolresult s_toolresult tresult
+want skill && scenario skill s_skill skill
+want print && scenario print s_print prnt
 
 echo
 echo "════ e2e summary: $PASS passed, $FAIL failed"
