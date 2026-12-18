@@ -153,7 +153,7 @@ tui_wait_idle() {
 	return 1
 }
 
-tui_dead() { grep -q "^EXITED$" "$LAB/$name.err" 2>/dev/null; }
+tui_dead() { grep -q "^EXITED$" "$LAB/$1.err" 2>/dev/null; }
 
 # tui_expect_err <name> <timeout-sec> <egrep-pattern> — poll the TUI's stderr
 tui_expect_err() {
