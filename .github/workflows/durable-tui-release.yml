@@ -47,7 +47,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # Match upstream ci.yml (Node 22). On Node 24 node:sqlite's setAuthorizer exists, so
+          # durable's D83 compile-count tests run, and bundled SQLite 3.54 re-prepares `LIMIT +?`
+          # scans (seen in CI as 4/5 unexpected compiles). Upstream skips those tests on Node 22.
+          node-version: 22
           cache: npm
 
       - name: Install system dependencies
@@ -172,7 +175,8 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # Same Node version as the build/Gate job and upstream ci.yml.
+          node-version: 22
           registry-url: https://registry.npmjs.org
 
       - uses: actions/download-artifact@v4
