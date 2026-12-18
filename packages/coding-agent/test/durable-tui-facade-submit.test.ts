@@ -424,6 +424,143 @@ describe("durable-tui facade prompt with a real durable harness", () => {
 		}
 	});
 
+	test("a prompt whose run ends before the first watch frame settles without the timeout", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-ended-first-frame-"));
+		const sessionDir = join(dir, "session");
+		mkdirSync(sessionDir, { recursive: true });
+		const faux = fauxProvider();
+		const models = createModels();
+		models.setProvider(faux.provider);
+		let reachedResolve!: () => void;
+		const reached = new Promise<void>((resolve) => {
+			reachedResolve = resolve;
+		});
+		let releaseResponse!: () => void;
+		const released = new Promise<void>((resolve) => {
+			releaseResponse = resolve;
+		});
+		const firstResponse: FauxResponseStep = async () => {
+			reachedResolve();
+			await released;
+			return fauxAssistantMessage("FAST-REPLY");
+		};
+		faux.setResponses([firstResponse]);
+		const fauxModel = models.getModel("faux", "faux-1");
+		if (fauxModel === undefined) throw new Error("faux model missing");
+		const modelRuntime = getModelRuntime(await createInMemoryModelRegistry(AuthStorage.inMemory()));
+		h.location = { ...h.location, cwd: dir, directory: sessionDir, database: join(sessionDir, "session.sqlite") };
+		h.registry = createRegistry();
+		h.harnessSettings = {};
+		h.services = {
+			cwd: dir,
+			agentDir: sessionDir,
+			modelRuntime: models,
+			settingsManager: {
+				getRetrySettings: () => ({ maxRetries: 0 }),
+				getCompactionSettings: () => ({}),
+				getSteeringMode: () => "one-at-a-time",
+				getFollowUpMode: () => "one-at-a-time",
+			},
+			resourceLoader: {
+				getSkills: () => ({ skills: [], diagnostics: [] }),
+				getPrompts: () => ({ prompts: [], diagnostics: [] }),
+			},
+			diagnostics: [],
+		};
+		h.sessionFactory = async (options: unknown) => {
+			const { sessionManager } = options as { sessionManager: SessionManager };
+			return new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					streamFn: streamSimple,
+					initialState: {
+						model: fauxModel,
+						systemPrompt: "You are a helpful assistant.",
+						tools: [],
+						thinkingLevel: "off",
+					},
+				}),
+				sessionManager,
+				settingsManager: SettingsManager.inMemory(),
+				cwd: dir,
+				modelRuntime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		let capturedRoot: { waitForIdle(context: typeof BACKGROUND_CONTEXT): Promise<void> } | undefined;
+		let releaseWatch!: () => void;
+		const watchGate = new Promise<void>((resolve) => {
+			releaseWatch = resolve;
+		});
+		const realOpen = Harness.open;
+		const openSpy = vi.spyOn(Harness, "open").mockImplementation(async (...args) => {
+			const harness = await realOpen(...args);
+			return new Proxy(harness, {
+				get(target, prop, receiver) {
+					if (prop === "root") {
+						return async (...rootArgs: Parameters<typeof target.root>) => {
+							const root = await target.root(...rootArgs);
+							capturedRoot = root;
+							return new Proxy(root, {
+								get(rootTarget, rootProp, rootReceiver) {
+									if (rootProp === "watch") {
+										return async (...watchArgs: Parameters<typeof rootTarget.watch>) => {
+											const handle = await rootTarget.watch(...watchArgs);
+											const wrapped: typeof handle = {
+												start(listener) {
+													void watchGate.then(() => handle.start(listener));
+												},
+												stop: () => handle.stop(),
+												closed: handle.closed,
+												get value() {
+													return handle.value;
+												},
+											};
+											return wrapped;
+										};
+									}
+									const value = Reflect.get(rootTarget, rootProp, rootReceiver);
+									return typeof value === "function" ? value.bind(rootTarget) : value;
+								},
+							});
+						};
+					}
+					const value = Reflect.get(target, prop, receiver);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		});
+		const created = await createDurableTuiSession({ cwd: dir, continueSession: false });
+		const events: AgentSessionEvent[] = [];
+		created.session.subscribe((event) => events.push(event));
+		try {
+			const startedAt = Date.now();
+			const promptPromise = created.session.prompt("Reply with exactly FAST-REPLY");
+			await reached;
+			releaseResponse();
+			// Let the durable run finish before the watcher ever delivers a view.
+			await vi.waitFor(() => expect(capturedRoot).toBeDefined());
+			await capturedRoot!.waitForIdle(BACKGROUND_CONTEXT);
+			releaseWatch();
+			await promptPromise;
+			expect(Date.now() - startedAt).toBeLessThan(3000);
+			const messages = created.session.state.messages;
+			expect(messages.some((message) => message.role === "user")).toBe(true);
+			const assistant = messages.find((message) => message.role === "assistant");
+			expect(assistant?.role === "assistant" ? JSON.stringify(assistant.content) : "").toContain("FAST-REPLY");
+			expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
+			const branch = created.session.sessionManager.getBranch();
+			expect(branch.filter((entry) => entry.type === "message" && entry.message.role === "assistant")).toHaveLength(
+				1,
+			);
+		} finally {
+			openSpy.mockRestore();
+			h.harnessSettings = {};
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("prompt rejects with login guidance when no model is configured", async () => {
 		vi.mocked(findInitialAgentModel).mockResolvedValueOnce({
 			model: undefined,

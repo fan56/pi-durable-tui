@@ -106,6 +106,79 @@ describe("DurableEventAdapter", () => {
 		expect((agentEnd.messages as AnyEvent[]).map((message) => message.role)).toEqual(["assistant"]);
 	});
 
+	test("a first view whose run ended before it arrived replays the completed run", () => {
+		const prompt = {
+			id: "u1",
+			kind: "pi.user",
+			model: [{ role: "user", content: "quick prompt", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const callMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { cmd: "ls" } }],
+			timestamp: "",
+		};
+		const call = assistantEntry("e1", callMessage);
+		const resultMessage = {
+			role: "toolResult",
+			content: [{ type: "text", text: "done" }],
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+		};
+		const result = { id: "e2", kind: "pi.tool-result", model: [resultMessage] } as unknown as EntryRecord;
+		const answerMessage = { role: "assistant", content: [{ type: "text", text: "all done" }], timestamp: "" };
+		const answer = assistantEntry("e3", answerMessage);
+		const adapter = new DurableEventAdapter([]);
+		const step = adapter.translate(view([prompt, call, result, answer]));
+		expect(step.appendedEntries.map((entry) => entry.id)).toEqual(["u1", "e1", "e2", "e3"]);
+		const events = step.events as AnyEvent[];
+		expect(events.map((event) => event.type)).toEqual([
+			"agent_start",
+			"message_start",
+			"message_end",
+			"turn_start",
+			"message_start",
+			"message_end",
+			"message_start",
+			"message_end",
+			"turn_end",
+			"turn_start",
+			"message_start",
+			"message_end",
+			"turn_end",
+			"agent_end",
+		]);
+		const pairs = events.filter((event) => event.type === "message_start" || event.type === "message_end");
+		expect(pairs).toHaveLength(8);
+		for (let index = 0; index < pairs.length; index += 2) {
+			expect(pairs[index]!.message).toBe(pairs[index + 1]!.message);
+		}
+		const tail = events.slice(-2);
+		expect((tail[0]!.message as AnyEvent).role).toBe("assistant");
+		expect((tail[1]!.messages as AnyEvent[]).map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+		// A rewritten view repeats the same entries and emits nothing; a later
+		// live run starts clean instead of closing the old turn message.
+		expect(adapter.translate(view([prompt, call, result, answer])).events).toHaveLength(0);
+		const restarted = adapter.translate(view([prompt, call, result, answer], live({ run: { ...RUN } })));
+		expect(restarted.events.map((event) => event.type)).toEqual(["agent_start"]);
+		const secondAnswer = assistantEntry("e4", {
+			role: "assistant",
+			content: [{ type: "text", text: "second answer" }],
+			timestamp: "",
+		});
+		const liveStep = adapter.translate(view([prompt, call, result, answer, secondAnswer], live({ run: { ...RUN } })));
+		expect(liveStep.events.map((event) => event.type)).toEqual(["turn_start", "message_start", "message_end"]);
+		const end = adapter.translate(view([prompt, call, result, answer, secondAnswer]));
+		expect(end.events.map((event) => event.type)).toEqual(["turn_end", "agent_end"]);
+		expect((end.events[0] as AnyEvent).message).toMatchObject({ role: "assistant" });
+		expect(((end.events[1] as AnyEvent).messages as AnyEvent[]).length).toBe(1);
+	});
+
 	test("snapshot watermark keeps compacted transcript entries silent when not in the snapshot set", () => {
 		const compacted = {
 			id: "3",
@@ -249,11 +322,18 @@ describe("DurableEventAdapter", () => {
 		expect(events.map((event) => event.type)).toEqual(["agent_start", "turn_start", "message_start", "message_end"]);
 	});
 
-	test("idle catch-up entries (no run announced) stream nothing", () => {
+	test("entries outside the baseline with no live run replay as a completed run", () => {
 		const adapter = new DurableEventAdapter();
-		const message = { role: "assistant", content: [{ type: "text", text: "from elsewhere" }], timestamp: "" };
+		const message = { role: "assistant", content: [{ type: "text", text: "finished run" }], timestamp: "" };
 		const events = translateViews(adapter, [view([]), view([assistantEntry("e1", message)])]);
-		expect(events).toHaveLength(0);
+		expect(events.map((event) => event.type)).toEqual([
+			"agent_start",
+			"turn_start",
+			"message_start",
+			"message_end",
+			"turn_end",
+			"agent_end",
+		]);
 	});
 
 	test("tool execution events carry buffered output and the final result", () => {

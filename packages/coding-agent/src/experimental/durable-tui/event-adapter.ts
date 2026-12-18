@@ -56,6 +56,8 @@ export class DurableEventAdapter {
 	private runMessages: AgentMessage[] = [];
 	/** User entries emitted before the run they belong to was announced. */
 	private pendingRunMessages: AgentMessage[] = [];
+	/** Replaying a run that ended before its first view arrived. */
+	private replayingCompletedRun = false;
 	private turnMessage: AgentMessage | undefined;
 	private turnToolResults: ToolResultMessage[] = [];
 	private readonly seenEntryIds = new Set<string>();
@@ -93,13 +95,16 @@ export class DurableEventAdapter {
 		if (!this.started) {
 			this.started = true;
 			if (running) {
-				this.runAnnounced = true;
-				this.runMessages = this.pendingRunMessages;
-				this.pendingRunMessages = [];
-				events.push({ type: "agent_start" });
+				this.announceRun(events);
 				this.adoptPartial(live, events);
 			}
 			const appended = this.computeAppended(view);
+			if (!running && !this.runAnnounced && hasRunMessages(appended)) {
+				// The run started and ended before the first view arrived: replay
+				// it as a complete run so its entries are not dropped.
+				this.replayingCompletedRun = true;
+				this.announceRun(events);
+			}
 			this.syncEntries(appended, events);
 			if (running) this.adoptSlots(live, events);
 			if (!running) this.endRun(events);
@@ -107,16 +112,17 @@ export class DurableEventAdapter {
 		}
 
 		if (running && !this.runAnnounced) {
-			this.runAnnounced = true;
-			this.runMessages = this.pendingRunMessages;
-			this.pendingRunMessages = [];
-			events.push({ type: "agent_start" });
+			this.announceRun(events);
 		}
 		const appended = this.computeAppended(view);
 		// The streamed partial first, so the entry that completes it lands after
 		// the last deltas (the same commit clears `generation` and places the
 		// entry — message_end must not re-announce the message).
 		this.syncPartial(live, events);
+		if (!running && !this.runAnnounced && hasRunMessages(appended)) {
+			this.replayingCompletedRun = true;
+			this.announceRun(events);
+		}
 		this.syncEntries(appended, events);
 		this.syncSlots(live, events);
 		if (!running) this.endRun(events);
@@ -188,13 +194,14 @@ export class DurableEventAdapter {
 					if (this.runAnnounced) {
 						if (this.turnMessage !== undefined) events.push(...this.closeTurn());
 						events.push({ type: "turn_start" }, { type: "message_start", message });
+						this.turnMessage = message;
 					}
 				} else {
 					events.push(...this.closeStreamingBlocks());
+					this.turnMessage = message;
 				}
 				this.partial = undefined;
 				this.partialAttempt = undefined;
-				this.turnMessage = message;
 			} else if (message.role === "user" && this.turnMessage !== undefined && this.runAnnounced) {
 				// A user entry while a turn is open starts the next one.
 				events.push(...this.closeTurn(), { type: "turn_start" });
@@ -204,7 +211,9 @@ export class DurableEventAdapter {
 			// stay silent while idle; the bootstrap baseline never reaches here.
 			if (!this.runAnnounced && !userEntry) continue;
 			const normalized = message.role === "user" ? normalizeUserMessage(message) : (message as AgentMessage);
-			if (message.role === "user") events.push({ type: "message_start", message: normalized });
+			if (message.role === "user" || (this.replayingCompletedRun && message.role === "toolResult")) {
+				events.push({ type: "message_start", message: normalized });
+			}
 			events.push({ type: "message_end", message: normalized });
 			if (this.runAnnounced) this.runMessages.push(normalized);
 			else this.pendingRunMessages.push(normalized);
@@ -489,6 +498,13 @@ export class DurableEventAdapter {
 
 	// --- run framing ---
 
+	private announceRun(events: AgentEvent[]): void {
+		this.runAnnounced = true;
+		this.runMessages = this.pendingRunMessages;
+		this.pendingRunMessages = [];
+		events.push({ type: "agent_start" });
+	}
+
 	private closeTurn(): AgentEvent[] {
 		if (this.turnMessage === undefined) return [];
 		const events: AgentEvent[] = [{ type: "turn_end", message: this.turnMessage, toolResults: this.turnToolResults }];
@@ -519,6 +535,7 @@ export class DurableEventAdapter {
 			});
 		}
 		this.runAnnounced = false;
+		this.replayingCompletedRun = false;
 		events.push({ type: "agent_end", messages: this.runMessages });
 		this.runMessages = [];
 	}
@@ -636,6 +653,23 @@ function customTimestamp(timestamp: unknown): number {
 		if (!Number.isNaN(parsed)) return parsed;
 	}
 	return Date.now();
+}
+
+/** Whether the entries carry assistant or tool-result messages that need run framing. */
+function hasRunMessages(entries: readonly EntryRecord[]): boolean {
+	for (const entry of entries) {
+		if (
+			entry.kind !== "pi.user" &&
+			entry.kind !== "pi.assistant" &&
+			entry.kind !== "pi.tool-result" &&
+			entry.kind !== "pi.reset"
+		) {
+			continue;
+		}
+		const role = entryMessage(entry)?.role;
+		if (role === "assistant" || role === "toolResult") return true;
+	}
+	return false;
 }
 
 function entryMessage(entry: EntryRecord): AgentMessage | undefined {
