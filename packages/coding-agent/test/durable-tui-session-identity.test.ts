@@ -157,6 +157,13 @@ class FakeAgentSession {
 	isIdle = true;
 	isCompacting = false;
 	model: { provider: string; id: string } | undefined = { provider: "faux", id: "faux-1" };
+	thinkingLevel: string | undefined = "off";
+	setModel = vi.fn(async (model: { provider: string; id: string }) => {
+		this.model = model;
+	});
+	setThinkingLevel = vi.fn((level: string) => {
+		this.thinkingLevel = level;
+	});
 	promptTemplates: readonly unknown[] = [];
 	dispose = vi.fn(async () => undefined);
 	sessionManager: SessionManager;
@@ -300,7 +307,11 @@ function setupSession(options: { location: TuiSessionLocation; rootId?: number; 
 				...(change.thinkingLevel === undefined ? {} : { thinkingLevel: change.thinkingLevel }),
 			};
 		}),
-		agent: vi.fn(async () => h.agentState),
+		agent: vi.fn(async () => ({
+			...(h.agentState.model === undefined ? {} : { model: h.agentState.model }),
+			thinkingLevel: h.agentState.thinkingLevel ?? "off",
+			tools: h.agentState.tools,
+		})),
 		context: vi.fn(async () => fakeContextView(h.rootEntries)),
 		commit: vi.fn(
 			async (
@@ -364,7 +375,10 @@ function setupSession(options: { location: TuiSessionLocation; rootId?: number; 
 	};
 	h.sessionFactory = async (opts: unknown) => {
 		const manager = (opts as { sessionManager: SessionManager }).sessionManager;
-		return new FakeAgentSession(manager, location.cwd);
+		const agent = new FakeAgentSession(manager, location.cwd);
+		const thinkingLevel = (opts as { thinkingLevel?: string }).thinkingLevel;
+		if (thinkingLevel !== undefined) agent.thinkingLevel = thinkingLevel;
+		return agent;
 	};
 }
 
@@ -874,5 +888,153 @@ describe("durable-tui facade close and failed creation cleanup", () => {
 		createdSessions.pop();
 		expect(existsSync(`${directory}.lock`)).toBe(false);
 		expect(existsSync(directory)).toBe(true);
+	});
+});
+
+describe("durable-tui facade fork introspection (WP7a)", () => {
+	type RootMock = {
+		context: {
+			(context?: Context): Promise<{ entries: EntryRecord[] }>;
+			mock: { calls: unknown[][] };
+		};
+	};
+	const rootMock = (): RootMock => h.root as RootMock;
+
+	test("activeEntries matches root.context(context).entries order for an uncompacted session", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, false);
+		const entries: EntryRecord[] = [
+			userEntry(),
+			{ id: 2, kind: "pi.assistant", model: [importedAssistant("answer")] } as unknown as EntryRecord,
+			{ id: 3, kind: "pi.user", model: [importedUser("follow-up")] } as unknown as EntryRecord,
+		];
+		const created = await openFacade(location, entries);
+
+		const context = rootMock().context.mock.calls[0]?.[0] as Context;
+		const expected = await rootMock().context(context);
+		const active = await created.activeEntries();
+
+		expect(active.map((entry) => ({ id: String(entry.id), kind: entry.kind }))).toEqual(
+			expected.entries.map((entry) => ({ id: String(entry.id), kind: entry.kind })),
+		);
+		expect(active.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+		expect(active.map((entry) => String(entry.id))).toEqual(["1", "2", "3"]);
+	});
+
+	test("activeEntries puts the pi.compaction marker first, then retained and later entries", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, false);
+		const compaction = {
+			id: 4,
+			kind: "pi.compaction",
+			head: 2,
+			model: [
+				{
+					role: "user",
+					content: [{ type: "text", text: "<summary>compacted</summary>" }],
+					timestamp: 5,
+				},
+			],
+			data: { reason: "manual" },
+		} as unknown as EntryRecord;
+		const entries: EntryRecord[] = [
+			userEntry(),
+			{ id: 2, kind: "pi.user", model: [importedUser("kept")] } as unknown as EntryRecord,
+			{ id: 3, kind: "pi.assistant", model: [importedAssistant("kept answer")] } as unknown as EntryRecord,
+			compaction,
+			{ id: 5, kind: "pi.user", model: [importedUser("after compaction")] } as unknown as EntryRecord,
+		];
+		const created = await openFacade(location, entries);
+
+		const context = rootMock().context.mock.calls[0]?.[0] as Context;
+		const expected = await rootMock().context(context);
+		const active = await created.activeEntries();
+
+		expect(active.map((entry) => ({ id: String(entry.id), kind: entry.kind }))).toEqual(
+			expected.entries.map((entry) => ({ id: String(entry.id), kind: entry.kind })),
+		);
+		expect(active.map((entry) => entry.kind)).toEqual(["pi.compaction", "pi.user", "pi.assistant", "pi.user"]);
+		expect(active.map((entry) => String(entry.id))).toEqual(["4", "2", "3", "5"]);
+		expect(String(active[0]?.head)).toBe("2");
+	});
+
+	test("activeEntries returns a snapshot copy whose mutation leaves the next read unchanged", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, false);
+		const entries: EntryRecord[] = [
+			userEntry(),
+			{ id: 2, kind: "pi.assistant", model: [importedAssistant("answer")] } as unknown as EntryRecord,
+		];
+		const created = await openFacade(location, entries);
+		const root = rootMock();
+
+		const backingEntries = h.rootEntries.slice();
+		root.context = vi.fn(async () => ({
+			entries: backingEntries,
+			contributions: backingEntries.map(() => []),
+			messages: [],
+		}));
+		const first = await created.activeEntries();
+		expect(first).not.toBe(backingEntries);
+		expect(first.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+		first.push({ id: 99, kind: "pi.user" } as unknown as EntryRecord);
+		expect(first).toHaveLength(3);
+		expect(backingEntries).toHaveLength(2);
+		expect((await created.activeEntries()).map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+
+		// Durable hands out fresh entry records per read; mutating one does not leak.
+		root.context = vi.fn(async () => {
+			const freshEntries = backingEntries.map((entry) => structuredClone(entry));
+			return { entries: freshEntries, contributions: freshEntries.map(() => []), messages: [] };
+		});
+		const read = await created.activeEntries();
+		(read[0] as { kind: string }).kind = "mutated";
+		expect((await created.activeEntries()).map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+	});
+
+	test("agentConfig returns the seedAgent model and thinking level", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		h.models.set("faux/faux-1", { provider: "faux", id: "faux-1", reasoning: true });
+		const created = await openFacade(location, undefined, {
+			seedAgent: { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "high" },
+		});
+
+		expect(await created.agentConfig()).toEqual({
+			model: { provider: "faux", modelId: "faux-1" },
+			thinkingLevel: "high",
+		});
+	});
+
+	test("agentConfig returns durable default thinkingLevel off and no model when none was seeded", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const created = await openFacade(location);
+
+		expect(await created.agentConfig()).toEqual({ thinkingLevel: "off" });
+	});
+
+	test("agentConfig reflects a mid-session model switch and thinking level change", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const firstModel = { provider: "faux", id: "faux-1", reasoning: true };
+		const secondModel = { provider: "faux", id: "faux-2", reasoning: true };
+		h.models.set("faux/faux-1", firstModel);
+		h.models.set("faux/faux-2", secondModel);
+		const created = await openFacade(location, undefined, {
+			seedAgent: { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "medium" },
+		});
+		expect(await created.agentConfig()).toEqual({
+			model: { provider: "faux", modelId: "faux-1" },
+			thinkingLevel: "medium",
+		});
+
+		await created.session.setModel(secondModel as never, {});
+		expect(await created.agentConfig()).toEqual({
+			model: { provider: "faux", modelId: "faux-2" },
+			thinkingLevel: "medium",
+		});
+
+		created.session.setThinkingLevel("high");
+		await vi.waitFor(async () => {
+			expect(await created.agentConfig()).toEqual({
+				model: { provider: "faux", modelId: "faux-2" },
+				thinkingLevel: "high",
+			});
+		});
 	});
 });
