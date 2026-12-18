@@ -130,16 +130,18 @@ export class DurableEventAdapter {
 				const message = {
 					role: "custom",
 					customType: record.customType,
-					content: content as CustomMessage["content"],
+					content: cloneValue(content as CustomMessage["content"]),
 					display: true,
+					...(record.details === undefined ? {} : { details: cloneValue(record.details) }),
 					timestamp: customTimestamp(source.timestamp),
 				} as CustomMessage;
 				events.push({ type: "message_start", message }, { type: "message_end", message });
 				this.runMessages.push(message);
 				continue;
 			}
-			const message = entryMessage(entry);
-			if (message === undefined) continue;
+			const rawMessage = entryMessage(entry);
+			if (rawMessage === undefined) continue;
+			const message = cloneValue(rawMessage);
 			if (message.role === "system") continue; // stable never emits system messages as agent events
 			if (message.role === "assistant") {
 				// A streamed assistant already had its message_start from the partial;
@@ -161,6 +163,7 @@ export class DurableEventAdapter {
 			}
 			if (!this.runAnnounced) continue; // idle catch-up: record, don't stream
 			const normalized = message.role === "user" ? normalizeUserMessage(message) : (message as AgentMessage);
+			if (message.role === "user") events.push({ type: "message_start", message: normalized });
 			events.push({ type: "message_end", message: normalized });
 			this.runMessages.push(normalized);
 			if (message.role === "toolResult") this.turnToolResults.push(message);
@@ -235,14 +238,14 @@ export class DurableEventAdapter {
 			this.adoptPartial(live, events);
 			return;
 		}
-		this.partial.usage = streamed.usage;
+		this.partial.usage = cloneValue(streamed.usage);
 		const prevContent = this.partial.content;
 		const nextContent = streamed.content as ContentBlock[];
 		// The stored partial only ever appends blocks in step; a shrink means the
 		// response restarted — re-anchor without events, as the old whole-message
 		// sync ("message" change) did.
 		if (nextContent.length < prevContent.length) {
-			this.partial.content = nextContent.map((block) => ({ ...block }));
+			this.partial.content = nextContent.map((block) => cloneValue(block));
 			this.openBlocks.clear();
 			this.partial.content.forEach((_, index) => {
 				this.openBlocks.add(index);
@@ -259,7 +262,7 @@ export class DurableEventAdapter {
 				if (predecessor !== undefined && this.openBlocks.has(index - 1)) {
 					events.push(...this.closeBlock(index - 1, predecessor));
 				}
-				this.partial.content[index] = { ...block };
+				this.partial.content[index] = cloneValue(block);
 				this.openBlocks.add(index);
 				if (block.type === "text") {
 					events.push(this.updateEvent({ type: "text_start", contentIndex: index, partial: this.partial }));
@@ -286,7 +289,7 @@ export class DurableEventAdapter {
 				}
 				continue;
 			}
-			const current = { ...tracked };
+			const current = cloneValue(tracked);
 			this.partial.content[index] = current;
 			if (block.type === "text" && current.type === "text") {
 				const delta = block.text.slice(current.text.length);
@@ -416,7 +419,9 @@ export class DurableEventAdapter {
 				type: "tool_execution_end",
 				toolCallId: slot.callId,
 				toolName: slot.name,
-				result: { content: result?.content ?? [{ type: "text", text: "(no result entry)" }] },
+				result: {
+					content: cloneValue(result?.content ?? [{ type: "text", text: "(no result entry)" }]),
+				},
 				isError: result?.isError === true,
 			},
 		];
@@ -493,7 +498,9 @@ function initialDelta(block: ContentBlock): string | undefined {
 function toolCallArgs(message: AssistantMessage | undefined, callId: string): AiJsonObject | undefined {
 	if (message === undefined) return undefined;
 	for (const block of message.content ?? []) {
-		if (block.type === "toolCall" && block.id === callId && !isArgsText(block.arguments)) return block.arguments;
+		if (block.type === "toolCall" && block.id === callId && !isArgsText(block.arguments)) {
+			return cloneValue(block.arguments);
+		}
 	}
 	return undefined;
 }
@@ -525,15 +532,28 @@ function applyToolcallBlock(
 	}
 	if (typeof holder.arguments === "string" && typeof streamed.arguments !== "string") {
 		// String -> parsed object: the block completed.
-		holder.arguments = streamed.arguments;
-		events.push(wrap({ type: "toolcall_end", contentIndex: index, toolCall: { ...block }, partial }));
+		holder.arguments = cloneValue(streamed.arguments);
+		events.push(wrap({ type: "toolcall_end", contentIndex: index, toolCall: cloneValue(block), partial }));
 		return;
 	}
-	holder.arguments = streamed.arguments;
+	holder.arguments = cloneValue(streamed.arguments);
 }
 
 function cloneAssistant(message: AssistantMessage): AssistantMessage {
-	return { ...message, content: message.content.map((block) => ({ ...block })) };
+	return cloneValue(message);
+}
+
+/** Deep-copy a JSON-like value so frozen durable records never escape the adapter. */
+export function cloneValue<T>(value: T): T {
+	if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as unknown as T;
+	if (value !== null && typeof value === "object") {
+		const copy: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			copy[key] = cloneValue(item);
+		}
+		return copy as T;
+	}
+	return value;
 }
 
 /**
@@ -551,12 +571,19 @@ export function normalizeUserMessage(message: Message): AgentMessage {
 }
 
 /** The `data` payload of a `tui.custom-message` entry; `display` missing is hidden. */
-function customMessageRecord(entry: EntryRecord): { customType: string; display: boolean } | undefined {
+function customMessageRecord(
+	entry: EntryRecord,
+): { customType: string; display: boolean; details?: unknown } | undefined {
 	const value = entry.data;
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const customType = (value as { customType?: unknown }).customType;
 	if (typeof customType !== "string") return undefined;
-	return { customType, display: (value as { display?: unknown }).display === true };
+	const details = (value as { details?: unknown }).details;
+	return {
+		customType,
+		display: (value as { display?: unknown }).display === true,
+		...(details === undefined ? {} : { details }),
+	};
 }
 
 /** A millisecond timestamp for a CustomMessage from a durable user message. */

@@ -22,7 +22,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { CustomMessageEntry, FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
-import { normalizeUserMessage } from "./event-adapter.ts";
+import { cloneValue, normalizeUserMessage } from "./event-adapter.ts";
 
 const SUMMARY_OPEN = "<summary>";
 const SUMMARY_CLOSE = "</summary>";
@@ -53,7 +53,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined) return undefined;
 			return {
 				type: "message",
-				message: normalizeUserMessage(message),
+				message: normalizeUserMessage(cloneValue(message)),
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -64,7 +64,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined) return undefined;
 			return {
 				type: "message",
-				message: message as AgentMessage,
+				message: cloneValue(message) as AgentMessage,
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -76,7 +76,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			if (message === undefined || message.role !== "user") return undefined;
 			return {
 				type: "message",
-				message: normalizeUserMessage(message),
+				message: normalizeUserMessage(cloneValue(message)),
 				id: String(entry.id),
 				parentId: null,
 				timestamp,
@@ -102,6 +102,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 				type: "custom_message",
 				customType: payload.customType,
 				content: payload.content,
+				...(payload.details === undefined ? {} : { details: payload.details }),
 				display: payload.display,
 				id: String(entry.id),
 				parentId: null,
@@ -129,17 +130,19 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 /** Validate the stored `tui.custom-message` payload and content at the durable boundary. */
 function customMessagePayload(
 	entry: EntryRecord,
-): Pick<CustomMessageEntry, "customType" | "content" | "display"> | undefined {
+): Pick<CustomMessageEntry, "customType" | "content" | "display" | "details"> | undefined {
 	const value = entry.data;
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const customType = (value as { customType?: unknown }).customType;
 	if (typeof customType !== "string") return undefined;
 	const content = entry.model?.[0]?.content;
 	if (typeof content !== "string" && !Array.isArray(content)) return undefined;
+	const details = (value as { details?: unknown }).details;
 	return {
 		customType,
-		content: content as CustomMessageEntry["content"],
+		content: cloneValue(content as CustomMessageEntry["content"]),
 		display: (value as { display?: unknown }).display === true,
+		...(details === undefined ? {} : { details: cloneValue(details) }),
 	};
 }
 
@@ -150,7 +153,7 @@ function customEntryPayload(entry: EntryRecord): { customType: string; data?: un
 	const customType = (value as { customType?: unknown }).customType;
 	if (typeof customType !== "string") return undefined;
 	const data = (value as { data?: unknown }).data;
-	return data === undefined ? { customType } : { customType, data };
+	return data === undefined ? { customType } : { customType, data: cloneValue(data) };
 }
 
 /** Rebuild the active transcript of a durable conversation view. */

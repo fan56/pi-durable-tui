@@ -391,4 +391,132 @@ describe("DurableEventAdapter", () => {
 		expect(agentEnd.type).toBe("agent_end");
 		expect((agentEnd.messages as AnyEvent[]).map((message) => message.role)).toEqual(["custom"]);
 	});
+
+	test("user entries emit one paired message_start/message_end and rewritten views do not replay them", () => {
+		const adapter = new DurableEventAdapter();
+		const makeEntry = () =>
+			({
+				id: "u1",
+				kind: "pi.user",
+				model: [{ role: "user", content: "hello", timestamp: "" }],
+			}) as unknown as EntryRecord;
+		const events = translateViews(adapter, [
+			view([]),
+			view([], live({ run: { ...RUN } })),
+			view([makeEntry()], live({ run: { ...RUN } })),
+			// A rewritten view repeats the same entry id: no second start/end pair.
+			view([makeEntry()], live({ run: { ...RUN } })),
+			view([makeEntry()]),
+		]);
+		expect(events.map((event) => event.type)).toEqual(["agent_start", "message_start", "message_end", "agent_end"]);
+		const start = events[1]!;
+		const end = events[2]!;
+		expect(start.message).toBe(end.message);
+		expect(start.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "hello" }],
+		});
+	});
+
+	test("emitted messages are mutable copies of deeply frozen durable records", () => {
+		const deepFreeze = <T>(value: T): T => {
+			if (value !== null && typeof value === "object") {
+				for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+				Object.freeze(value);
+			}
+			return value;
+		};
+		const adapter = new DurableEventAdapter();
+		const userEntry = deepFreeze({
+			id: "u1",
+			kind: "pi.user",
+			model: [{ role: "user", content: [{ type: "text", text: "frozen" }], timestamp: "" }],
+		}) as unknown as EntryRecord;
+		const abortedEntry = deepFreeze({
+			id: "a1",
+			kind: "pi.assistant",
+			model: [
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "cut" }],
+					stopReason: "aborted",
+					usage: { input: 1, output: 2 },
+					timestamp: "",
+				},
+			],
+		}) as unknown as EntryRecord;
+		const events = translateViews(adapter, [
+			view([]),
+			view([], live({ run: { ...RUN } })),
+			view([userEntry, abortedEntry], live({ run: { ...RUN } })),
+		]);
+		const messages = events
+			.filter((event) => event.type === "message_start" || event.type === "message_end")
+			.map((event) => event.message as Record<string, unknown> & { content: Record<string, unknown>[] });
+		expect(messages).toHaveLength(4);
+		for (const message of messages) {
+			expect(Object.isFrozen(message)).toBe(false);
+			expect(Array.isArray(message.content)).toBe(true);
+			expect(Object.isFrozen(message.content)).toBe(false);
+			expect(Object.isFrozen(message.content[0])).toBe(false);
+			message.errorMessage = "Operation aborted";
+			expect(message.errorMessage).toBe("Operation aborted");
+		}
+		const assistant = messages.find((message) => message.role === "assistant")!;
+		expect(Object.isFrozen(assistant.usage)).toBe(false);
+		expect(assistant.stopReason).toBe("aborted");
+	});
+
+	test("streaming partials and custom messages are mutable copies and carry details", () => {
+		const deepFreeze = <T>(value: T): T => {
+			if (value !== null && typeof value === "object") {
+				for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+				Object.freeze(value);
+			}
+			return value;
+		};
+		const streamed = deepFreeze({
+			role: "assistant",
+			content: [{ type: "text", text: "stream" }],
+			usage: { input: 1, output: 2 },
+			timestamp: "",
+		});
+		const custom = deepFreeze({
+			id: "c1",
+			kind: "tui.custom-message",
+			data: { customType: "ext.note", display: true, details: { count: 2, tags: ["a"] } },
+			model: [{ role: "user", content: [{ type: "text", text: "shown" }], timestamp: 7 }],
+		}) as unknown as EntryRecord;
+		const adapter = new DurableEventAdapter();
+		adapter.translate(view([]));
+		const started = adapter.translate(
+			view([], live({ run: { ...RUN }, generation: { attempt: 1, message: streamed } })),
+		);
+		const next = adapter.translate(
+			view([custom], live({ run: { ...RUN }, generation: { attempt: 1, message: streamed } })),
+		);
+		const partial = (started.events as AnyEvent[]).find((event) => event.type === "message_start")!
+			.message as AnyEvent;
+		expect(Object.isFrozen(partial)).toBe(false);
+		expect(Object.isFrozen(partial.content)).toBe(false);
+		expect(Object.isFrozen((partial.content as AnyEvent[])[0])).toBe(false);
+		expect(Object.isFrozen(partial.usage)).toBe(false);
+
+		const customEvents = (next.events as AnyEvent[]).filter(
+			(event) => event.type === "message_start" || event.type === "message_end",
+		);
+		expect(customEvents.map((event) => event.type)).toEqual(["message_start", "message_end"]);
+		const message = customEvents[0]!.message as AnyEvent;
+		expect(message).toMatchObject({
+			role: "custom",
+			customType: "ext.note",
+			display: true,
+			details: { count: 2, tags: ["a"] },
+		});
+		expect(Object.isFrozen(message)).toBe(false);
+		expect(Object.isFrozen(message.content)).toBe(false);
+		expect(Object.isFrozen((message.content as AnyEvent[])[0])).toBe(false);
+		expect(Object.isFrozen(message.details)).toBe(false);
+		expect(Object.isFrozen((message.details as AnyEvent).tags)).toBe(false);
+	});
 });

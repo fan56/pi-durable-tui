@@ -268,4 +268,80 @@ describe("rebuildTranscript", () => {
 		expect(branch).toHaveLength(2);
 		expect(branch.filter((item) => item.type === "custom")).toHaveLength(1);
 	});
+
+	test("carries tui.custom-message details into custom_message entries", () => {
+		const entries = [
+			entry({
+				id: "e1",
+				kind: "tui.custom-message",
+				data: { customType: "ext.note", display: true, details: { count: 2, tags: ["a"] } },
+				model: [userMessage("note")],
+			}),
+			entry({
+				id: "e2",
+				kind: "tui.custom-message",
+				data: { customType: "ext.hidden", display: false },
+				model: [userMessage("hidden")],
+			}),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		expect(chain[0]).toMatchObject({
+			type: "custom_message",
+			customType: "ext.note",
+			details: { count: 2, tags: ["a"] },
+		});
+		expect(chain[1]!.details).toBeUndefined();
+	});
+
+	test("rebuilt messages and metadata are mutable copies of frozen durable entries", () => {
+		const deepFreeze = <T>(value: T): T => {
+			if (value !== null && typeof value === "object") {
+				for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+				Object.freeze(value);
+			}
+			return value;
+		};
+		const entries = [
+			deepFreeze(entry({ id: "e1", kind: "pi.user", model: [userMessage("hello")] })),
+			deepFreeze(entry({ id: "e2", kind: "pi.assistant", model: [assistantMessage("hi")] })),
+			deepFreeze(
+				entry({ id: "e3", kind: "tui.custom-entry", data: { customType: "ext.todo", data: { count: 2 } } }),
+			),
+			deepFreeze(
+				entry({
+					id: "e4",
+					kind: "tui.custom-message",
+					data: { customType: "ext.note", display: true, details: { count: 2 } },
+					model: [userMessage("note")],
+				}),
+			),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const chain = rebuilt.fileEntries.slice(1) as unknown as Record<string, unknown>[];
+		for (const item of chain) {
+			expect(Object.isFrozen(item)).toBe(false);
+			if (item.type === "message") {
+				const message = item.message as Record<string, unknown> & { content: Record<string, unknown>[] };
+				expect(Object.isFrozen(message)).toBe(false);
+				expect(Object.isFrozen(message.content)).toBe(false);
+				expect(Object.isFrozen(message.content[0])).toBe(false);
+				message.errorMessage = "Operation aborted";
+				expect(message.errorMessage).toBe("Operation aborted");
+			}
+			if (item.type === "custom") {
+				expect(Object.isFrozen(item.data)).toBe(false);
+				(item.data as { count: number }).count = 3;
+				expect((item.data as { count: number }).count).toBe(3);
+			}
+			if (item.type === "custom_message") {
+				expect(Object.isFrozen(item.content)).toBe(false);
+				expect(Object.isFrozen((item.content as Record<string, unknown>[])[0])).toBe(false);
+				expect(Object.isFrozen(item.details)).toBe(false);
+				((item.content as Record<string, unknown>[])[0] as { text: string }).text = "changed";
+				(item.details as { count: number }).count = 3;
+				expect((item.details as { count: number }).count).toBe(3);
+			}
+		}
+	});
 });
