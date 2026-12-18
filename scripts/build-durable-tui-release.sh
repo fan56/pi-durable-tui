@@ -22,8 +22,11 @@
 # Output:
 #   <out>/pi-durable-tui-<version>-<platform>.tar.gz
 #   <out>/pi-durable-tui-<version>-<platform>.tar.gz.sha256
+#   <out>/aiwayds-pi-durable-tui-<version>.tgz
+#   <out>/aiwayds-pi-durable-tui-<version>.tgz.sha256
 #
-# The archive unpacks to a directory containing:
+# The archive and the npm tarball package the same staged tree; platform only
+# changes the archive filename. Both unpacks contain:
 #   pi-durable-tui        launcher (node ./bundle/durable-tui.js)
 #   bundle/               esbuild output; every dependency except the externals
 #                         below is inlined here
@@ -125,27 +128,34 @@ cp packages/coding-agent/src/core/export-html/vendor/*.js "$BUNDLE_DIR/dist/core
 cp -r packages/coding-agent/docs "$BUNDLE_DIR/docs"
 cp -r packages/coding-agent/examples "$BUNDLE_DIR/examples"
 
-# The runtime packages the bundle keeps external (see allowedExternalPackages in
-# scripts/build-coding-agent-bundle.mjs) plus quickjs-wasi, whose JS is inlined
-# but whose quickjs.wasm is resolved from node_modules at codemode runtime
-# (getQuickJSWasmPath in src/config.ts). Keep this list in sync with that set:
-# shipping a missing one breaks the launch with ERR_MODULE_NOT_FOUND.
-cat > "$BUNDLE_DIR/package.json" <<EOF
-{
-	"name": "pi-durable-tui",
-	"version": "${VERSION}",
-	"private": true,
-	"description": "Experimental early-access coding agent: the stable pi TUI on the durable runtime",
-	"type": "module",
-	"license": "MIT",
-	"engines": { "node": ">=24.0.0" },
-	"dependencies": {
-		"@silvia-odwyer/photon-node": "0.3.4",
-		"jiti": "2.7.0",
-		"quickjs-wasi": "3.6.2"
+# The manifest template lives in scripts/ so it is reviewed as JSON instead of
+# hiding in a heredoc. __VERSION__ comes from VERSION. Dependency pins are
+# checked against the workspace's installed versions: a workspace dependency
+# bump that forgets this template fails the build instead of shipping a stale
+# pin. Keep the dependency list to packages the bundle actually resolves at
+# runtime: @silvia-odwyer/photon-node and jiti are external in
+# build-coding-agent-bundle.mjs, quickjs-wasi is resolved via createRequire for
+# quickjs.wasm (getQuickJSWasmPath in src/config.ts). bufferutil,
+# utf-8-validate and kerberos appear in the bundle only inside guarded optional
+# paths that work when absent; supports-color is not referenced at all.
+node - "$VERSION" "$BUNDLE_DIR/package.json" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [version, outPath] = process.argv.slice(2);
+const manifest = JSON.parse(
+	fs.readFileSync("scripts/durable-tui-package.json.template", "utf8").replaceAll("__VERSION__", version),
+);
+if (manifest.version !== version) {
+	throw new Error(`manifest version ${manifest.version} does not match VERSION ${version}`);
+}
+for (const [name, pin] of Object.entries(manifest.dependencies)) {
+	const installed = JSON.parse(fs.readFileSync(path.join("node_modules", name, "package.json"), "utf8")).version;
+	if (installed !== pin) {
+		throw new Error(`manifest pins ${name}@${pin}, but the workspace has ${installed}`);
 	}
 }
-EOF
+fs.writeFileSync(outPath, `${JSON.stringify(manifest, null, "\t")}\n`);
+NODE
 
 # Launcher. Mirrors the local pi-durable-tui wrapper's contract, but resolves
 # relative to its own directory so the archive is relocatable.
@@ -175,16 +185,32 @@ cp LICENSE "$BUNDLE_DIR/LICENSE" 2>/dev/null || true
 # manifest is kept, no node_modules is materialized.
 ( cd "$BUNDLE_DIR" && npm install --package-lock-only --omit=dev --no-audit --no-fund >/dev/null )
 
+write_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        ( cd "$OUTPUT_DIR" && sha256sum "$file" > "$file.sha256" )
+    else
+        ( cd "$OUTPUT_DIR" && shasum -a 256 "$file" > "$file.sha256" )
+    fi
+}
+
 ARCHIVE="pi-durable-tui-${VERSION}-${PLATFORM}.tar.gz"
 mkdir -p "$OUTPUT_DIR"
 tar -czf "$OUTPUT_DIR/$ARCHIVE" -C "$STAGE" pi-durable-tui
+write_sha256 "$ARCHIVE"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    ( cd "$OUTPUT_DIR" && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" )
-else
-    ( cd "$OUTPUT_DIR" && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256" )
+# npm tarball from the same staging directory. npm names a scoped package
+# @scope/name as scope-name-<version>.tgz; the files whitelist in the manifest
+# keeps package-lock.json out. Each platform run overwrites the same tarball
+# because platform only affects the archive filename.
+NPM_ARCHIVE="aiwayds-pi-durable-tui-${VERSION}.tgz"
+( cd "$BUNDLE_DIR" && npm pack --pack-destination "$OUTPUT_DIR" >/dev/null )
+if [[ ! -f "$OUTPUT_DIR/$NPM_ARCHIVE" ]]; then
+    echo "Expected npm tarball not found: $OUTPUT_DIR/$NPM_ARCHIVE"
+    exit 1
 fi
+write_sha256 "$NPM_ARCHIVE"
 
 echo "==> Done."
-ls -lh "$OUTPUT_DIR/$ARCHIVE"
-cat "$OUTPUT_DIR/$ARCHIVE.sha256"
+ls -lh "$OUTPUT_DIR/$ARCHIVE" "$OUTPUT_DIR/$NPM_ARCHIVE"
+cat "$OUTPUT_DIR/$ARCHIVE.sha256" "$OUTPUT_DIR/$NPM_ARCHIVE.sha256"

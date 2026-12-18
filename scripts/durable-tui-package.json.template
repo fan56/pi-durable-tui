@@ -1,0 +1,32 @@
+{
+	"name": "@aiwayds/pi-durable-tui",
+	"version": "__VERSION__",
+	"description": "Experimental early-access coding agent: the stable pi TUI on the durable runtime",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/fan56/pi-durable-tui.git"
+	},
+	"bin": {
+		"pi-durable-tui": "./pi-durable-tui"
+	},
+	"files": [
+		"pi-durable-tui",
+		"bundle",
+		"dist",
+		"docs",
+		"examples"
+	],
+	"engines": {
+		"node": ">=24.0.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"dependencies": {
+		"@silvia-odwyer/photon-node": "0.3.4",
+		"jiti": "2.7.0",
+		"quickjs-wasi": "3.6.2"
+	}
+}
