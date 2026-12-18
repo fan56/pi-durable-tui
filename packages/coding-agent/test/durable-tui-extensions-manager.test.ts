@@ -9,7 +9,11 @@ import {
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 type SelectAction = string | undefined | ((labels: string[]) => string | undefined);
-type TestSeam = { session: { addExtensionPaths(paths: string[]): void }; appliedExtensionPaths: Set<string> };
+type TestSeam = {
+	session: { addExtensionPaths(paths: string[]): void };
+	appliedExtensionPaths: Set<string>;
+	runtimeExtensionSources?: string[];
+};
 
 const DONE_ROW = "完成：保存并重载（新勾选立即生效）";
 const CANCEL_ROW = "取消：不保存退出";
@@ -32,6 +36,7 @@ interface HarnessOptions {
 	disabled: string[];
 	selections: SelectAction[];
 	applied?: string[];
+	runtimeExtensionSources?: string[];
 	resolveInstalledNpmDir?: (source: string) => Promise<string | undefined>;
 }
 
@@ -43,6 +48,7 @@ function createHarness(options: HarnessOptions) {
 	const seam: TestSeam = {
 		session: { addExtensionPaths },
 		appliedExtensionPaths: new Set(options.applied ?? []),
+		runtimeExtensionSources: options.runtimeExtensionSources,
 	};
 	setSeam(seam);
 
@@ -160,6 +166,7 @@ describe("/extensions disabled checklist", () => {
 		expect(harness.writes).toEqual([[]]);
 		expect(harness.addExtensionPaths).toHaveBeenCalledWith([LOCAL_B.path]);
 		expect(harness.seam.appliedExtensionPaths.has(LOCAL_B.path!)).toBe(true);
+		expect(harness.seam.runtimeExtensionSources).toEqual([LOCAL_B.path]);
 		expect(harness.reload).toHaveBeenCalledTimes(1);
 		expect(harness.notify).toHaveBeenCalledWith("已保存：启用 2 个扩展新开启的重载中…", "info");
 	});
@@ -176,6 +183,7 @@ describe("/extensions disabled checklist", () => {
 
 		expect(harness.writes).toEqual([[]]);
 		expect(harness.addExtensionPaths).toHaveBeenCalledWith(["npm:awesome-pi-themes"]);
+		expect(harness.seam.runtimeExtensionSources).toEqual(["npm:awesome-pi-themes"]);
 		expect(harness.reload).toHaveBeenCalledTimes(1);
 	});
 
@@ -198,6 +206,8 @@ describe("/extensions disabled checklist", () => {
 		expect(harness.writes).toEqual([[]]);
 		expect(harness.addExtensionPaths).toHaveBeenCalledWith([managedDir]);
 		expect(harness.seam.appliedExtensionPaths.has(NPM_THEMES.source)).toBe(true);
+		expect(harness.seam.runtimeExtensionSources).toEqual([managedDir]);
+		expect(harness.seam.runtimeExtensionSources).not.toContain(NPM_THEMES.source);
 		expect(harness.reload).toHaveBeenCalledTimes(1);
 	});
 

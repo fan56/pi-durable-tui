@@ -67,6 +67,7 @@ async function runtimePackageLoadSource(
 interface DurableTuiSeam {
 	session: { addExtensionPaths(paths: string[]): void };
 	appliedExtensionPaths: Set<string>;
+	runtimeExtensionSources?: string[];
 }
 
 /** Injectable state access for tests; production uses the manifest helpers. */
@@ -142,6 +143,13 @@ export function registerExtensionsManager(pi: ExtensionAPI, deps: ExtensionsMana
 			const disabledCount = [...seam.appliedExtensionPaths].filter((source) => !enabledKeys.has(source)).length;
 			if (addedSources.length > 0) {
 				for (const pkg of addedPackages) seam.appliedExtensionPaths.add(packageSourceKey(pkg));
+				// Track resolved load sources separately: switched facades pass them
+				// as extraExtensions, which need paths/dirs rather than npm: specs.
+				if (seam.runtimeExtensionSources === undefined) seam.runtimeExtensionSources = [];
+				const runtimeSources = seam.runtimeExtensionSources;
+				for (const source of addedSources) {
+					if (!runtimeSources.includes(source)) runtimeSources.push(source);
+				}
 				seam.session.addExtensionPaths(addedSources);
 			}
 			const suffix =

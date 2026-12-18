@@ -884,6 +884,28 @@ describe("durable-tui main runtime factory wiring", () => {
 		expect(existsSync(copyPath)).toBe(false);
 	});
 
+	test("passes boot plus runtime extension sources without replaying settings packages", async () => {
+		setupSeam();
+		const nextSession = makeFakeSession();
+		const { facade } = makeFacade(NEXT_ID, STARTUP_CWD);
+		const facadeWithSession = { ...facade, session: nextSession as unknown as AgentSession };
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => facadeWithSession);
+		const seam = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui;
+		if (seam === undefined) throw new Error("expected seam");
+		seam.appliedExtensionPaths = new Set(["/settings/loaded-by-upstream"]);
+		seam.runtimeExtensionSources = ["/ext/boot", "/ext/runtime"];
+		const factory = createMainRuntimeFactory({
+			createDurableTuiSession: create,
+			baseOptions: { extraExtensions: ["/ext/boot"] },
+		});
+
+		await factory(emptyManagerOptions({}));
+
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(create.mock.calls[0]![0].extraExtensions).toEqual(["/ext/boot", "/ext/runtime"]);
+		expect(nextSession.addExtensionPaths).not.toHaveBeenCalled();
+	});
+
 	test("fork host tracks onLocationChange and reads the updated live session", async () => {
 		setupSeam();
 		const { facade } = makeFacade(NEXT_ID, STARTUP_CWD);

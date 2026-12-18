@@ -52,7 +52,7 @@ export interface SwitchHostSeam {
 	getCurrent(): DurableTuiCurrentSession | undefined;
 	setCurrent(current: DurableTuiCurrentSession): void;
 	setSession(session: AgentSession): void;
-	getAppliedExtensionPaths(): ReadonlySet<string>;
+	getRuntimeExtensionSources(): readonly string[];
 }
 
 /** Boot-time facade options reused on every switch (no per-switch fields). */
@@ -74,8 +74,6 @@ export interface SessionSwitchHostDeps extends CreateRuntimeFactoryDeps {
 	closeCurrent?: (current: DurableTuiCurrentSession) => Promise<void>;
 	/** WP4b hook: discard a newly created session after a post-create failure. */
 	discardCreated?: (facade: DurableTuiSessionFacade, cwd: string) => Promise<void>;
-	/** Override for replaying applied extension paths onto a new facade. */
-	replayExtensions?: (session: AgentSession, appliedPaths: ReadonlySet<string>) => void;
 }
 
 type RuntimeFactoryOptions = Parameters<CreateAgentSessionRuntimeFactory>[0];
@@ -124,7 +122,7 @@ export function createGlobalSwitchHostSeam(): SwitchHostSeam {
 		setSession: (session) => {
 			ensureGlobalSeam().session = session as unknown as DurableTuiSeam["session"];
 		},
-		getAppliedExtensionPaths: () => ensureGlobalSeam().appliedExtensionPaths ?? new Set<string>(),
+		getRuntimeExtensionSources: () => ensureGlobalSeam().runtimeExtensionSources ?? [],
 	};
 }
 
@@ -136,26 +134,13 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 		(async (current: DurableTuiCurrentSession): Promise<void> => {
 			await current.close();
 		});
-	const replayExtensions =
-		deps.replayExtensions ??
-		((session: AgentSession, appliedPaths: ReadonlySet<string>): void => {
-			const already = new Set(deps.baseOptions.extraExtensions ?? []);
-			const pending = [...appliedPaths].filter((path) => !already.has(path));
-			if (pending.length === 0) return;
-			const target = session as unknown as { addExtensionPaths?: (paths: string[]) => void };
-			if (typeof target.addExtensionPaths !== "function") {
-				console.error(
-					"[durable-tui] new facade does not expose addExtensionPaths; applied extensions not replayed",
-				);
-				return;
-			}
-			target.addExtensionPaths(pending);
-		});
+	const baseOptions = (): SwitchHostBaseOptions =>
+		mergeRuntimeExtensions(deps.baseOptions, seam.getRuntimeExtensionSources());
 
 	const createFacade = (spec: CreateFacadeSpec, baseEvent: SessionStartEvent | undefined) => {
 		const startEvent = spec.sessionStartEvent ?? baseEvent;
 		const facadeOptions: DurableTuiSessionFacadeOptions = {
-			...deps.baseOptions,
+			...baseOptions(),
 			cwd: spec.cwd,
 			continueSession: spec.continueSession,
 			...(spec.sessionId === undefined ? {} : { sessionId: spec.sessionId }),
@@ -178,12 +163,6 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 		});
 		seam.setSession(facade.session);
 		deps.onLocationChange?.(facade.locationId);
-		try {
-			const applied = seam.getAppliedExtensionPaths();
-			if (applied.size > 0) replayExtensions(facade.session, applied);
-		} catch (error) {
-			console.error("[durable-tui] replaying applied extension paths failed:", error);
-		}
 	};
 
 	const cleanupImportCopy = async (token: ImportToken): Promise<void> => {
@@ -405,7 +384,7 @@ async function reopenPrevious(
 		previousFile === undefined ? undefined : durableIdFromCarrierPath(previousFile, previous.cwd, deps.sessionsRoot);
 	const sessionId = parsedId ?? previous.locationId;
 	const facadeOptions: DurableTuiSessionFacadeOptions = {
-		...deps.baseOptions,
+		...mergeRuntimeExtensions(deps.baseOptions, deps.seam.getRuntimeExtensionSources()),
 		cwd: previous.cwd,
 		continueSession: false,
 		sessionId,
@@ -416,6 +395,22 @@ async function reopenPrevious(
 		},
 	};
 	return deps.createDurableTuiSession(facadeOptions);
+}
+
+/** Merge runtime extension sources into the boot extraExtensions list, deduplicated. */
+function mergeRuntimeExtensions(
+	baseOptions: SwitchHostBaseOptions,
+	runtimeSources: readonly string[],
+): SwitchHostBaseOptions {
+	if (runtimeSources.length === 0) return baseOptions;
+	const merged: string[] = [];
+	const seen = new Set<string>();
+	for (const source of [...(baseOptions.extraExtensions ?? []), ...runtimeSources]) {
+		if (seen.has(source)) continue;
+		seen.add(source);
+		merged.push(source);
+	}
+	return { ...baseOptions, extraExtensions: merged };
 }
 
 function branchLabel(token: PendingSwitch | undefined, branch: SwitchBranch): string {

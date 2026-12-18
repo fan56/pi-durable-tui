@@ -243,7 +243,10 @@ export interface DurableTuiCurrentSession {
 /** The existing `globalThis.__durableTui` seam, extended (main.ts / extensions-manager.ts). */
 export interface DurableTuiSeam {
 	session: { addExtensionPaths(paths: string[]): void };
+	/** Settings identity keys applied at boot / through /extensions (tracking only). */
 	appliedExtensionPaths: Set<string>;
+	/** Load sources appended at runtime by /extensions; replayed into new facades. */
+	runtimeExtensionSources?: string[];
 	/** One-shot switch token (§4.0, §4.0.1). */
 	pendingSwitch?: PendingSwitchStore;
 	/** Fork host (§4.0.2). */

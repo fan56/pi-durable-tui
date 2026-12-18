@@ -117,11 +117,11 @@ function makeRuntimeOptions(
 	};
 }
 
-function makeSeam(initial: { current?: DurableTuiCurrentSession; applied?: string[] } = {}) {
+function makeSeam(initial: { current?: DurableTuiCurrentSession; runtime?: string[] } = {}) {
 	let pending: PendingSwitch | undefined;
 	let current = initial.current;
 	let session: AgentSession | undefined;
-	const applied = new Set(initial.applied ?? []);
+	const runtime = [...(initial.runtime ?? [])];
 	const seam: SwitchHostSeam = {
 		takePendingSwitch: () => {
 			const token = pending;
@@ -136,7 +136,7 @@ function makeSeam(initial: { current?: DurableTuiCurrentSession; applied?: strin
 		setSession: (next) => {
 			session = next;
 		},
-		getAppliedExtensionPaths: () => applied,
+		getRuntimeExtensionSources: () => runtime,
 	};
 	return {
 		seam,
@@ -682,9 +682,9 @@ describe("durable-tui session switch host", () => {
 		expect(options.continueSession).toBe(false);
 	});
 
-	test("updates the seam session and current after a switch and replays applied extensions", async () => {
+	test("updates the seam session and current after a switch and carries runtime extension sources", async () => {
 		const { previous } = makePrevious({ locationId: ID_A, cwd: STARTUP_CWD });
-		const seamInfo = makeSeam({ current: previous, applied: ["/ext/boot", "/ext/runtime"] });
+		const seamInfo = makeSeam({ current: previous, runtime: ["/ext/boot", "/ext/runtime", "/ext/runtime"] });
 		const nextSession = makeSession();
 		const nextFacade = makeFacade({ locationId: ID_B, cwd: STARTUP_CWD, session: nextSession });
 		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
@@ -706,7 +706,38 @@ describe("durable-tui session switch host", () => {
 		await current?.close();
 		expect(nextFacade.close).toHaveBeenCalledTimes(1);
 		expect(onLocationChange).toHaveBeenCalledWith(ID_B);
-		expect(nextSession.addExtensionPaths).toHaveBeenCalledTimes(1);
-		expect(nextSession.addExtensionPaths).toHaveBeenCalledWith(["/ext/runtime"]);
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(create.mock.calls[0]![0].extraExtensions).toEqual(["/ext/boot", "/ext/runtime"]);
+		expect(nextSession.addExtensionPaths).not.toHaveBeenCalled();
+	});
+
+	test("carries runtime extension sources when reopening the previous session after a failure", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const seamInfo = makeSeam({ current: previous, runtime: ["/ext/runtime"] });
+		const reopened = makeFacade({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const create = vi
+			.fn<SessionSwitchHostDeps["createDurableTuiSession"]>()
+			.mockRejectedValueOnce(new Error("switch failed"))
+			.mockResolvedValueOnce(reopened);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+
+		await factory(makeRuntimeOptions({ cwd: PREVIOUS_CWD, reason: "new" }));
+
+		expect(create).toHaveBeenCalledTimes(2);
+		expect(create.mock.calls[1]![0].extraExtensions).toEqual(["/ext/boot", "/ext/runtime"]);
+	});
+
+	test("keeps boot extraExtensions untouched when no runtime extension source exists", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: STARTUP_CWD });
+		const seamInfo = makeSeam({ current: previous });
+		const nextFacade = makeFacade({ locationId: ID_B, cwd: STARTUP_CWD });
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+
+		await factory(makeRuntimeOptions({ cwd: STARTUP_CWD, reason: "new" }));
+
+		expect(create.mock.calls[0]![0].extraExtensions).toEqual(["/ext/boot"]);
 	});
 });
