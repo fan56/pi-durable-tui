@@ -21,10 +21,16 @@ export const FORK_UNSUPPORTED_NOTICE =
 	"durable-tui: fork is not supported yet (planned) — staying in the current session";
 export const NON_DURABLE_SWITCH_NOTICE =
 	"durable-tui: that session is not a durable session — use /sessions to pick one";
+export const TREE_UNSUPPORTED_NOTICE =
+	"durable-tui: tree navigation is not supported — branch with /sessions or /new instead (staying in the current session)";
 
 export default function sessionGuardExtension(pi: ExtensionAPI): void {
 	pi.on("session_before_fork", (_event, ctx) => {
 		notify(ctx, FORK_UNSUPPORTED_NOTICE);
+		return { cancel: true };
+	});
+	pi.on("session_before_tree", (_event, ctx) => {
+		notify(ctx, TREE_UNSUPPORTED_NOTICE);
 		return { cancel: true };
 	});
 	pi.on("session_before_switch", (event, ctx) => {

@@ -5,10 +5,12 @@ import type {
 	ExtensionContext,
 	SessionBeforeForkEvent,
 	SessionBeforeSwitchEvent,
+	SessionBeforeTreeEvent,
 } from "../src/core/extensions/types.ts";
 import sessionGuardExtension, {
 	FORK_UNSUPPORTED_NOTICE,
 	NON_DURABLE_SWITCH_NOTICE,
+	TREE_UNSUPPORTED_NOTICE,
 } from "../src/experimental/durable-tui/session-guard.ts";
 import { tuiSessionsRoot } from "../src/experimental/durable-tui/session-location.ts";
 
@@ -46,6 +48,30 @@ describe("durable-tui session guard", () => {
 			cancel: true,
 		});
 		expect(notify).toHaveBeenCalledWith(FORK_UNSUPPORTED_NOTICE, "warning");
+	});
+
+	test("refuses tree navigation and stays in the current session", () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+
+		expect(
+			handler(
+				{
+					type: "session_before_tree",
+					preparation: {
+						targetId: "e1",
+						oldLeafId: "e2",
+						commonAncestorId: null,
+						entriesToSummarize: [],
+						userWantsSummary: false,
+					},
+					signal: new AbortController().signal,
+				},
+				ctx,
+			),
+		).toEqual({ cancel: true });
+		expect(notify).toHaveBeenCalledWith(TREE_UNSUPPORTED_NOTICE, "warning");
 	});
 
 	test("allows a switch through a durable carrier path", () => {
