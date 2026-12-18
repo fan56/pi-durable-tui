@@ -18,7 +18,7 @@
 // are skipped without reading the manifest. --with-extensions is the escape
 // hatch: it ignores the disabled list and lets upstream load everything.
 
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import {
@@ -37,6 +37,7 @@ import {
 	type DurablePrintArgs,
 	parsePrintArgs,
 	resolveEntryDecision,
+	resolveSiblingExtensionPath,
 	runDurablePrintMode,
 } from "./print-mode-entry.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
@@ -54,13 +55,7 @@ import { durableIdFromCarrierPath } from "./sessions-extension.ts";
  * working, and the `.js` sibling is what the release archive relies on.
  */
 function resolveSiblingExtension(relativeBase: string): string {
-	for (const candidate of [
-		new URL(`${relativeBase}.ts`, import.meta.url),
-		new URL(`${relativeBase}.js`, import.meta.url),
-	]) {
-		if (existsSync(candidate)) return candidate.pathname;
-	}
-	throw new Error(`durable-tui: cannot locate the bundled extension ${relativeBase}.{ts,js}`);
+	return resolveSiblingExtensionPath(relativeBase, import.meta.url);
 }
 
 type TuiSession = Awaited<ReturnType<typeof createDurableTuiSession>>;
@@ -137,8 +132,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n" +
-						"       main.ts -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
+					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n" +
+						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
 				break;

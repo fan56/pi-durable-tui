@@ -1,13 +1,16 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { resolveExtensionBootMode } from "../src/experimental/durable-tui/extensions-manager.ts";
 import {
 	parsePrintArgs,
 	printEntryFlags,
 	resolveEntryDecision,
+	resolveSiblingExtensionPath,
 	runDurablePrintMode,
 } from "../src/experimental/durable-tui/print-mode-entry.ts";
 
@@ -243,7 +246,60 @@ describe("printEntryFlags", () => {
 		const printArgs = await parsePrintArgs(["-p", "--session-id", "sess-2", "hi"]);
 		expect(printArgs).not.toBeNull();
 		if (printArgs === null) return;
-		expect(printEntryFlags(printArgs.parsed).sessionId).toBe("sess-2");
+		expect(printEntryFlags(printArgs.parsed, printArgs.withExtensions).sessionId).toBe("sess-2");
+	});
+
+	it("maps --with-extensions without swallowing the prompt", async () => {
+		const printArgs = await parsePrintArgs(["-p", "--with-extensions", "hi"]);
+		expect(printArgs?.withExtensions).toBe(true);
+		expect(printArgs?.options).toEqual({ mode: "text", initialMessage: "hi", messages: [] });
+		expect(printArgs?.parsed.unknownFlags.has("with-extensions")).toBe(false);
+		const decision = resolveEntryDecision(printArgs);
+		expect(decision.path).toBe("print");
+		if (decision.path !== "print") return;
+		expect(decision.flags.noExtensions).toBe(false);
+		expect(decision.flags.withExtensions).toBe(true);
+		expect(resolveExtensionBootMode(decision.flags)).toBe("all");
+	});
+
+	it("lets --no-extensions win over --with-extensions like the interactive path", async () => {
+		const printArgs = await parsePrintArgs(["-p", "--with-extensions", "--no-extensions", "hi"]);
+		const decision = resolveEntryDecision(printArgs);
+		expect(decision.path).toBe("print");
+		if (decision.path !== "print") return;
+		expect(decision.flags.noExtensions).toBe(true);
+		expect(decision.flags.withExtensions).toBe(true);
+		expect(resolveExtensionBootMode(decision.flags)).toBe("none");
+	});
+
+	it("leaves --with-extensions after -- as a prompt", async () => {
+		const printArgs = await parsePrintArgs(["-p", "--", "--with-extensions"]);
+		expect(printArgs?.withExtensions).toBe(false);
+		expect(printArgs?.options).toEqual({ mode: "text", initialMessage: "--with-extensions", messages: [] });
+	});
+});
+
+describe("resolveSiblingExtensionPath", () => {
+	it("decodes spaces and non-ASCII characters in the module path", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "durable tui 测试-"));
+		try {
+			const moduleUrl = pathToFileURL(join(dir, "main.ts")).href;
+			expect(moduleUrl).not.toContain("测试");
+			expect(moduleUrl).toContain("%E6%B5%8B%E8%AF%95");
+			const tsPath = join(dir, "sessions-extension.ts");
+			await writeFile(tsPath, "export {};\n", "utf8");
+			expect(resolveSiblingExtensionPath("./sessions-extension", moduleUrl)).toBe(tsPath);
+
+			const jsPath = join(dir, "other-extension.js");
+			await writeFile(jsPath, "export {};\n", "utf8");
+			expect(resolveSiblingExtensionPath("./other-extension", moduleUrl)).toBe(jsPath);
+
+			expect(() => resolveSiblingExtensionPath("./missing", moduleUrl)).toThrow(
+				"durable-tui: cannot locate the bundled extension ./missing.{ts,js}",
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -15,6 +15,8 @@
 //   followed by `await tui.close(); stopThemeWatcher();` and skip
 //   InteractiveMode. runPrintMode disposes runtimeHost itself in its finally.
 
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { type Args, parseArgs } from "../../cli/args.ts";
 import { processFileArguments } from "../../cli/file-processor.ts";
 import { buildInitialMessage } from "../../cli/initial-message.ts";
@@ -27,6 +29,8 @@ export interface DurablePrintArgs {
 	options: PrintModeOptions;
 	/** Upstream parse result for session and runtime setup flags. */
 	parsed: Args;
+	/** True when --with-extensions was passed; upstream parseArgs does not know it. */
+	withExtensions: boolean;
 }
 
 /** Session and extension boot flags shared by the interactive and print paths. */
@@ -48,20 +52,53 @@ export type DurableEntryDecision =
 /** Chooses print mode only when parsePrintArgs found print-mode arguments. */
 export function resolveEntryDecision(printArgs: DurablePrintArgs | null): DurableEntryDecision {
 	if (printArgs === null) return { path: "interactive" };
-	return { path: "print", printArgs, flags: printEntryFlags(printArgs.parsed) };
+	return { path: "print", printArgs, flags: printEntryFlags(printArgs.parsed, printArgs.withExtensions) };
 }
 
 /** Maps upstream parsed flags to the durable session's boot flags. */
-export function printEntryFlags(parsed: Args): DurableEntryFlags {
+export function printEntryFlags(parsed: Args, withExtensions: boolean): DurableEntryFlags {
 	return {
 		continueSession: parsed.continue === true,
 		sessionId: parsed.session ?? parsed.sessionId,
 		provider: parsed.provider,
 		model: parsed.model,
 		noExtensions: parsed.noExtensions === true,
-		withExtensions: false,
+		withExtensions,
 		extraExtensions: parsed.extensions ?? [],
 	};
+}
+
+/**
+ * Resolve a sibling extension beside the running entry module, trying `.ts`
+ * then `.js`. fileURLToPath decodes spaces and non-ASCII characters in the
+ * install path.
+ */
+export function resolveSiblingExtensionPath(
+	relativeBase: string,
+	moduleUrl: string | URL,
+	exists: (path: string) => boolean = existsSync,
+): string {
+	for (const extension of [".ts", ".js"]) {
+		const candidate = fileURLToPath(new URL(`${relativeBase}${extension}`, moduleUrl));
+		if (exists(candidate)) return candidate;
+	}
+	throw new Error(`durable-tui: cannot locate the bundled extension ${relativeBase}.{ts,js}`);
+}
+
+/** Pull --with-extensions out of argv before upstream parsing; stop at `--`. */
+function splitWithExtensions(argv: readonly string[]): { argv: string[]; withExtensions: boolean } {
+	const remaining: string[] = [];
+	let withExtensions = false;
+	let afterDoubleDash = false;
+	for (const arg of argv) {
+		if (!afterDoubleDash && arg === "--") afterDoubleDash = true;
+		if (!afterDoubleDash && arg === "--with-extensions") {
+			withExtensions = true;
+			continue;
+		}
+		remaining.push(arg);
+	}
+	return { argv: remaining, withExtensions };
 }
 
 /**
@@ -70,7 +107,8 @@ export function printEntryFlags(parsed: Args): DurableEntryFlags {
  * own flag handling.
  */
 export async function parsePrintArgs(argv: readonly string[]): Promise<DurablePrintArgs | null> {
-	const parsed = parseArgs([...argv]);
+	const split = splitWithExtensions(argv);
+	const parsed = parseArgs(split.argv);
 	if (parsed.mode === "rpc") return null;
 	if (!parsed.print && parsed.mode !== "json") return null;
 
@@ -97,6 +135,7 @@ export async function parsePrintArgs(argv: readonly string[]): Promise<DurablePr
 			...(initialImages === undefined ? {} : { initialImages }),
 		},
 		parsed,
+		withExtensions: split.withExtensions,
 	};
 }
 
