@@ -55,7 +55,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | tool | bash 工具调用渲染 + 输出回传 |
 | mcp | 内置 MCP 服务器连接（无 deferred 警告）、模型直调 `mcp__echo-test__add(17,26)`=43 |
 | mcpcmd | `/mcp` 命令派发到扩展（面板显示 connected），且不泄漏给模型当 prompt |
-| compact | 手动 `/compact` 摘要条目渲染（Compacted from N tokens）、二连触发 Already compacted |
+| compact | 模型输出结束记号 `FERRYEND22`（prompt 中逐字母拼写，不依赖 prompt 回显）、回合结束后手动 `/compact` 摘要条目渲染（Compacted from N tokens）、二连触发 Already compacted |
 | steer | 运行中插队：主命令 + 注入命令两条输出都出现 |
 | mswitch | `/model <E2E_SWITCH_MODEL>`（默认 glm-5.4）切换模型，下一轮用新模型出答案且 footer 显示新模型 |
 | killu | 工具运行中硬杀进程，`-c` 续跑：interrupted 语义或结果补完 |
@@ -71,7 +71,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | locked | 单写者锁：B 持最新会话时，A 的选择器首行是 B 的会话、切过去被锁 |
 | bashprefix | `!` 前缀直接跑 bash |
 | toolerr | 工具失败（exit 7）错误回传渲染 |
-| compactcont | `/compact` 后硬杀再 `-c`：压缩条目在转录重建中存活 |
+| compactcont | 等回合结束（`tui_wait_idle`）后 `/compact`，硬杀再 `-c`：压缩条目在转录重建中存活 |
 | footer | powerline footer（☁️ provider 段 + 📁 边框）与 MCP 同载互不干扰 |
 | lockloss | 外部删锁后降级为 warning（stderr），TUI 不崩且可继续对话 |
 | actpanel | 活动面板：思考期出 🧠 带、工具期出 🔧 带（含实时秒表），回合收尾后自动隐藏 |
@@ -93,6 +93,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 ## 已知约束
 
 - 真模型依赖网络与时延：断言均为轮询（30–150s 超时），个别场景偶发 flake 时重跑单场景即可（locked 对时序最敏感）
+- 回合结束判定：`tui_wait_idle <name> <timeout>` 轮询编辑器上边框的运行指示（Loader 帧 + `Working`，`agent_end` 清除），要求连续 3 次空闲才返回；`/compact`、`/new`、`/sessions`、思考档位切换等后续命令在发之前先等回合真正结束。killu/abort/queue 用活动面板工具行 `🔧 bash.*<命令>` 确认工具已启动，避免匹配到用户 prompt 回显
 - `/model <id>` 直接输入精确模型 id（Escape 关补全后 Enter）；provider 模型列表或可用性变化时用 `E2E_SWITCH_MODEL` 覆盖
 - 思考档位断言依赖默认模型的 `thinkingLevelMap`（zai-coding-cn/glm-5.3-flash：low/high/max；起始 off 被 clamp 到 low）；换模型需同步核对 `packages/ai/src/providers/data/` 或 `~/.pi/agent/models-store.json`
 - 默认启动（不带 `-ne`）会加载真实全局扩展包，某些包会在 pane 打印主题碰撞等警告；扩展场景断言只匹配目标行与 stderr 计数

@@ -133,7 +133,27 @@ tui_expect2() {
 	return 1
 }
 
-tui_dead() { grep -q "^EXITED$" "$LAB/$1.err" 2>/dev/null; }
+# tui_wait_idle <name> <timeout-sec> — wait until the turn's working status line
+# is gone. While a turn runs the editor's top border embeds the Loader spinner
+# followed by "Working" (packages/tui loader frames + defaultWorkingMessage);
+# agent_end clears it. Require 3 consecutive idle polls so a just-submitted
+# prompt cannot slip through before the status line appears.
+tui_wait_idle() {
+	local name="$1" timeout="$2" waited=0 idle=0
+	while [ "$waited" -lt "$timeout" ]; do
+		if pane "$name" | grep -qE '[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working'; then
+			idle=0
+		else
+			idle=$((idle + 1))
+			[ "$idle" -ge 3 ] && return 0
+		fi
+		if grep -q "^EXITED$" "$LAB/$name.err" 2>/dev/null; then return 1; fi
+		sleep 1; waited=$((waited + 1))
+	done
+	return 1
+}
+
+tui_dead() { grep -q "^EXITED$" "$LAB/$name.err" 2>/dev/null; }
 
 # tui_expect_err <name> <timeout-sec> <egrep-pattern> — poll the TUI's stderr
 tui_expect_err() {
@@ -290,8 +310,12 @@ s_mcpcmd() {
 s_compact() {
 	tui_start compact "${BOOT_ARGS[@]}"
 	tui_expect compact 60 "$MODEL" || return 1
-	tui_keys compact "Write a 200-word story about a river ferry."; sleep 1; tui_keys compact Enter
-	tui_expect2 compact 150 "ferry" || return 1
+	# Completion token spelled out letter-by-letter in the prompt: the joined
+	# token can only come from model output, never from the user-prompt echo,
+	# and matching any case tolerates models that ignore the uppercase hint.
+	tui_keys compact "Write a 200-word story about a river ferry. End your reply on its own line with the single word formed by these letters in order: F E R R Y E N D 2 2 (uppercase, no spaces or punctuation)."; sleep 1; tui_keys compact Enter
+	tui_expect compact 150 "[Ff][Ee][Rr][Rr][Yy][Ee][Nn][Dd]22" || return 1
+	tui_wait_idle compact 60 || return 1
 	tui_keys compact "/compact Focus on the ferry"; sleep 1; tui_keys compact Escape; sleep 1; tui_keys compact Enter
 	tui_expect compact 90 "Compacted from" || return 1
 	tui_keys compact "/compact again"; sleep 1; tui_keys compact Escape; sleep 1; tui_keys compact Enter
@@ -323,7 +347,8 @@ s_killu() {
 	tui_start killu "${BOOT_ARGS[@]}"
 	tui_expect killu 60 "$MODEL" || return 1
 	tui_keys killu "Use the bash tool to run: sleep 20 && echo kill-survived — when it finishes reply DONE plus its output."; sleep 1; tui_keys killu Enter
-	tui_expect killu 30 "sleep 20" || return 1
+	# Match the live activity-panel tool row (🔧 bash · <args>), not the prompt text.
+	tui_expect killu 30 "🔧 bash.*sleep 20" || return 1
 	sleep 5
 	t kill-session -t killu     # hard kill mid-tool
 	sleep 2
@@ -625,11 +650,13 @@ s_sessions() {
 	tui_expect sess 60 "$MODEL" || return 1
 	tui_keys sess "Remember the codeword: e2e-kiwi-21. Reply ok."; sleep 1; tui_keys sess Enter
 	tui_expect sess 90 "e2e-kiwi-21" || return 1
+	tui_wait_idle sess 90 || return 1
 	# /new: fresh durable session through the runtime factory
 	tui_keys sess "/new"; sleep 1; tui_keys sess Escape; sleep 1; tui_keys sess Enter
 	tui_expect sess 30 "New session started" || return 1
 	tui_keys sess "Reply with exactly: blank-ok"; sleep 1; tui_keys sess Enter
 	tui_expect sess 90 "blank-ok" || return 1
+	tui_wait_idle sess 90 || return 1
 	# /sessions picker: previous session listed, current one excluded
 	tui_keys sess "/sessions"; sleep 1; tui_keys sess Escape; sleep 1; tui_keys sess Enter
 	tui_expect sess 30 "Switch to durable session" || return 1
@@ -659,7 +686,7 @@ s_abort() {
 	tui_start abort "${BOOT_ARGS[@]}"
 	tui_expect abort 60 "$MODEL" || return 1
 	tui_keys abort "Use the bash tool to run: sleep 20 && echo never-abort-ok"; sleep 1; tui_keys abort Enter
-	tui_expect abort 30 "sleep 20" || return 1
+	tui_expect abort 30 "🔧 bash.*sleep 20" || return 1
 	sleep 3
 	tui_keys abort Escape
 	# Interrupted unsafe tool reports the durable interrupted result.
@@ -673,7 +700,7 @@ s_queue() {
 	tui_start queue "${BOOT_ARGS[@]}"
 	tui_expect queue 60 "$MODEL" || return 1
 	tui_keys queue "Use the bash tool to run: sleep 12 && echo queue-main-ok — I will queue more input; report every output at the end."; sleep 1; tui_keys queue Enter
-	tui_expect queue 30 "sleep 12" || return 1
+	tui_expect queue 30 "🔧 bash.*sleep 12" || return 1
 	sleep 4
 	tui_keys queue "Also run echo queue-steer-1-ok and include it"; sleep 1; tui_keys queue Enter
 	# The queued message is displayed while the agent is busy.
@@ -693,6 +720,7 @@ s_thinkcycle() {
 	tui_expect think 20 "• high|Thinking level: high" || return 1
 	tui_keys think "Reply with exactly: think-ok"; sleep 1; tui_keys think Enter
 	tui_expect think 90 "think-ok" || return 1
+	tui_wait_idle think 90 || return 1
 	tui_keys think BTab; sleep 1
 	tui_expect think 20 "• max|Thinking level: max" || return 1
 	tui_keys think BTab; sleep 1
@@ -756,6 +784,8 @@ s_compactcont() {
 	tui_expect ccnt 60 "$MODEL" || return 1
 	tui_keys ccnt "Write a 150-word story about a night train."; sleep 1; tui_keys ccnt Enter
 	tui_expect2 ccnt 150 "train" || return 1
+	# The second "train" can stream early; wait for the turn to settle before /compact.
+	tui_wait_idle ccnt 150 || return 1
 	tui_keys ccnt "/compact"; sleep 1; tui_keys ccnt Escape; sleep 1; tui_keys ccnt Enter
 	tui_expect ccnt 90 "Compacted from" || return 1
 	tui_kill ccnt
