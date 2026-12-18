@@ -1,0 +1,280 @@
+import type { JsonValue } from "@earendil-works/chord/json";
+import type {
+	Extension,
+	JsonObject,
+	Registry,
+	TaskId,
+	ToolExecutionApi,
+	ToolExecutionResult,
+	ToolHookCall,
+} from "@earendil-works/pi-durable";
+import { describe, expect, test, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import type { SeamToolCall } from "../src/experimental/durable-tui/durable-runtime-seam.ts";
+import { createStableToolBridge, type StableToolBridgeHooks } from "../src/experimental/durable-tui/tool-bridge.ts";
+
+type FakeTool = {
+	readonly name: string;
+	readonly description: string;
+	readonly parameters: Record<string, unknown>;
+	readonly sourcePath?: string;
+	readonly execute: (...args: unknown[]) => Promise<unknown>;
+};
+
+type ToolHooks = {
+	beforeTool(
+		call: ToolHookCall,
+		api: unknown,
+		context: { abortSignal?: AbortSignal },
+	): Promise<{ arguments?: JsonObject; block?: string } | undefined>;
+	afterTool(
+		call: ToolHookCall,
+		result: ToolExecutionResult,
+		api: unknown,
+		context: unknown,
+	): Promise<ToolExecutionResult | undefined>;
+};
+
+/** Minimal stable session exposing only what the bridge reads. */
+function fakeSession(tools: readonly FakeTool[] = []) {
+	const definitions = new Map(tools.map((tool) => [tool.name, tool]));
+	const infos = tools.map((tool) => ({
+		name: tool.name,
+		description: tool.description,
+		parameters: tool.parameters,
+		sourceInfo: { path: tool.sourcePath ?? "extensions/test-extension.ts" },
+	}));
+	const emitToolCall = vi.fn(
+		async (_event: unknown): Promise<{ block?: boolean; reason?: string } | undefined> => undefined,
+	);
+	const session = {
+		getAllTools: () => infos,
+		getActiveToolNames: () => tools.map((tool) => tool.name),
+		getToolDefinition: (name: string) => definitions.get(name),
+		extensionRunner: { emitToolCall },
+		sessionManager: {},
+		model: undefined,
+		getContextUsage: () => undefined,
+		abort: () => {},
+	};
+	return { session: session as unknown as AgentSession, emitToolCall };
+}
+
+/** Minimal durable registry capturing the bridge extension installed by sync(). */
+function fakeRegistry() {
+	let installed: Extension | undefined;
+	const registry = {
+		snapshot: () => ({
+			installed: () => (installed === undefined ? [] : [installed]),
+			extension: (name: string) => (installed?.name === name ? installed : undefined),
+			tools: () => {
+				const extension = installed;
+				if (extension === undefined) return [];
+				return (extension.tools ?? []).map((tool) => ({ extension, tool }));
+			},
+			sections: () => [],
+			tasks: () => [],
+			task: () => undefined,
+		}),
+		subscribe: () => () => {},
+		install: (extension: Extension) => {
+			installed = extension;
+		},
+		uninstall: () => {},
+	};
+	return { registry: registry as unknown as Registry, installed: () => installed };
+}
+
+function hooksOf(extension: Extension): ToolHooks {
+	const registration = extension.hooks?.[0];
+	if (registration === undefined || registration.task !== "pi.tool") throw new Error("pi.tool hook missing");
+	return registration.handlers as unknown as ToolHooks;
+}
+
+function setupBridge(tools: readonly FakeTool[] = [], hooks?: StableToolBridgeHooks) {
+	const { session, emitToolCall } = fakeSession(tools);
+	const { registry, installed } = fakeRegistry();
+	const bridge = createStableToolBridge({
+		session,
+		registry,
+		cwd: "/tmp/work",
+		...(hooks === undefined ? {} : { hooks }),
+	});
+	bridge.sync();
+	const extension = installed();
+	if (extension === undefined) throw new Error("bridge extension was not installed");
+	return { bridge, extension, runnerEmitToolCall: emitToolCall, hooks: () => hooksOf(extension) };
+}
+
+function callFixture(overrides: Partial<ToolHookCall> = {}): ToolHookCall {
+	return {
+		type: "toolCall",
+		id: "call-1",
+		name: "echo",
+		arguments: { text: "hi" },
+		...overrides,
+	};
+}
+
+describe("tool bridge beforeTool hooks", () => {
+	test("blocks when emitToolCall returns a block", async () => {
+		const emitToolCall = vi.fn(
+			async (_call: SeamToolCall): Promise<{ arguments?: JsonObject; block?: string }> => ({
+				block: "blocked by seam",
+			}),
+		);
+		const emitToolResult = vi.fn(async (_call: SeamToolCall, result: ToolExecutionResult) => result);
+		const { hooks } = setupBridge([], { emitToolCall, emitToolResult });
+
+		const outcome = await hooks().beforeTool(callFixture(), undefined, {});
+
+		expect(outcome).toEqual({ block: "blocked by seam" });
+		expect(emitToolCall).toHaveBeenCalledTimes(1);
+	});
+
+	test("passes a mutable copy of arguments and returns rewritten arguments", async () => {
+		const emitToolCall = vi.fn(async (call: SeamToolCall): Promise<{ arguments?: JsonObject }> => {
+			call.input.text = "rewritten";
+			return { arguments: call.input as unknown as JsonObject };
+		});
+		const emitToolResult = vi.fn(async (_call: SeamToolCall, result: ToolExecutionResult) => result);
+		const { hooks } = setupBridge([], { emitToolCall, emitToolResult });
+		const call = callFixture({
+			parent: { taskId: "task-1" as unknown as TaskId, callId: "parent-1" },
+		});
+
+		const outcome = await hooks().beforeTool(call, undefined, {});
+
+		expect(outcome).toEqual({ arguments: { text: "rewritten" } });
+		// The callback sees the resolved call fields and a copy it may mutate.
+		const seamCall = emitToolCall.mock.calls[0]![0];
+		expect(seamCall).toMatchObject({
+			toolCallId: "call-1",
+			toolName: "echo",
+			parentToolCallId: "parent-1",
+		});
+		expect(seamCall.input).toEqual({ text: "rewritten" });
+		expect(seamCall.input).not.toBe(call.arguments);
+		expect(call.arguments).toEqual({ text: "hi" });
+	});
+
+	test("passes through when emitToolCall leaves the call unchanged", async () => {
+		const emitToolCall = vi.fn(async (_call: SeamToolCall): Promise<{ arguments?: JsonObject }> => ({}));
+		const emitToolResult = vi.fn(async (_call: SeamToolCall, result: ToolExecutionResult) => result);
+		const { hooks } = setupBridge([], { emitToolCall, emitToolResult });
+
+		const outcome = await hooks().beforeTool(callFixture(), undefined, {});
+
+		expect(outcome).toBeUndefined();
+		expect(emitToolCall).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("tool bridge afterTool hook", () => {
+	test("maps the call payload and returns the replacement result", async () => {
+		const emitToolCall = vi.fn(async (_call: SeamToolCall): Promise<{ arguments?: JsonObject }> => ({}));
+		const emitToolResult = vi.fn(
+			async (_call: SeamToolCall, result: ToolExecutionResult): Promise<ToolExecutionResult> => ({
+				...result,
+				output: [{ type: "text", text: "redacted" }],
+				details: { redacted: true },
+				isError: true,
+			}),
+		);
+		const { hooks } = setupBridge([], { emitToolCall, emitToolResult });
+		const call = callFixture({
+			id: "call-2",
+			name: "mcp__echo",
+			arguments: { text: "secret" },
+			parent: { taskId: "task-2" as unknown as TaskId, callId: "parent-2" },
+		});
+		const result: ToolExecutionResult = {
+			output: [{ type: "text", text: "secret" }],
+			details: { original: true },
+			isError: false,
+			diagnostics: [{ severity: "info", message: "kept" }],
+		};
+
+		const replaced = await hooks().afterTool(call, result, undefined, undefined);
+
+		expect(emitToolResult).toHaveBeenCalledTimes(1);
+		const [seamCall, passedResult] = emitToolResult.mock.calls[0]!;
+		expect(seamCall).toEqual({
+			toolCallId: "call-2",
+			toolName: "mcp__echo",
+			input: { text: "secret" },
+			parentToolCallId: "parent-2",
+		});
+		expect(seamCall.input).not.toBe(call.arguments);
+		expect(passedResult).toBe(result);
+		expect(replaced).toMatchObject({
+			output: [{ type: "text", text: "redacted" }],
+			details: { redacted: true },
+			isError: true,
+		});
+		expect(replaced?.diagnostics).toEqual(result.diagnostics);
+	});
+});
+
+describe("tool bridge without hooks", () => {
+	test("keeps direct runner tool_call forwarding and passes results through", async () => {
+		const { runnerEmitToolCall, hooks } = setupBridge([
+			{
+				name: "echo",
+				description: "echo",
+				parameters: { type: "object" },
+				execute: async () => ({ content: [] }),
+			},
+		]);
+		const result: ToolExecutionResult = { output: [{ type: "text", text: "ok" }], isError: false };
+
+		runnerEmitToolCall.mockResolvedValueOnce({ block: true, reason: "no" });
+		expect(await hooks().beforeTool(callFixture(), undefined, {})).toEqual({ block: "no" });
+		expect(runnerEmitToolCall).toHaveBeenCalledWith({
+			type: "tool_call",
+			toolCallId: "call-1",
+			toolName: "echo",
+			input: { text: "hi" },
+		});
+
+		runnerEmitToolCall.mockResolvedValueOnce(undefined);
+		expect(await hooks().beforeTool(callFixture(), undefined, {})).toBeUndefined();
+		// The stable-known tool-name gate still applies on the legacy path.
+		expect(await hooks().beforeTool(callFixture({ name: "unknown" }), undefined, {})).toBeUndefined();
+		expect(runnerEmitToolCall).toHaveBeenCalledTimes(2);
+
+		expect(await hooks().afterTool(callFixture(), result, undefined, undefined)).toBeUndefined();
+	});
+});
+
+describe("tool bridge adapted execute", () => {
+	test("turns a park returned by a bridged tool into an explicit error result", async () => {
+		const park = { kind: "sleep", until: 123 };
+		const { extension } = setupBridge([
+			{
+				name: "park_tool",
+				description: "returns a park",
+				parameters: { type: "object" },
+				execute: async () => park,
+			},
+		]);
+		const registration = extension.tools?.[0];
+		if (registration === undefined) throw new Error("bridged tool missing");
+		const output = vi.fn();
+		const details = vi.fn(async () => {});
+		const api = { callId: "call-1", output, details } as unknown as ToolExecutionApi<JsonValue>;
+
+		const outcome = await registration.execute({}, api, {} as never);
+
+		expect(outcome).toMatchObject({
+			isError: true,
+			output: [{ type: "text" }],
+		});
+		const text = (outcome as ToolExecutionResult).output?.[0];
+		expect(text?.type).toBe("text");
+		expect(text?.type === "text" ? text.text : "").toContain("park_tool");
+		expect(text?.type === "text" ? text.text : "").toContain("kind sleep");
+		expect(output).not.toHaveBeenCalled();
+		expect(details).not.toHaveBeenCalled();
+	});
+});

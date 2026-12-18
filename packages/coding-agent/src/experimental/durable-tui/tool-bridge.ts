@@ -15,23 +15,39 @@
 // tool-search, llama.cpp need the full stable ExtensionToolContext, which the
 // bridge does not provide).
 //
-// Also bridged: stable `tool_call` extension events, forwarded only for tools
-// the stable side itself knows (durable's own read/bash/etc. never reach
-// stable handlers). Fail-closed on handler errors — a throwing handler blocks
-// the call on both hosts. Argument mutation by tool_call handlers propagates
-// through the shared `arguments` reference today; durable clones before hook
-// dispatch, this degrades silently (no known consumer mutates).
+// Also bridged: stable `tool_call` and `tool_result` extension events through
+// the optional `hooks` option (the DurableRuntimeSeam methods). `beforeTool`
+// hands `emitToolCall` a mutable copy of the call arguments and forwards its
+// returned `{ arguments }` or `{ block }` back to durable; `afterTool` hands
+// `emitToolResult` the call and result and returns the replacement result
+// (`output` / `details` / `isError`). Callers wire this as
+//
+//   createStableToolBridge({
+//     session, registry, cwd,
+//     hooks: {
+//       emitToolCall: seam.emitToolCall.bind(seam),
+//       emitToolResult: seam.emitToolResult.bind(seam),
+//     },
+//   })
+//
+// Omitting `hooks` keeps the legacy behavior: `beforeTool` forwards
+// `tool_call` directly through `session.extensionRunner` (block only, gated to
+// stable-known tools) and `afterTool` passes every result through untouched.
 
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ToolExecutionApi, ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { JsonObject, ToolExecutionApi, ToolExecutionResult, ToolHookCall } from "@earendil-works/pi-durable";
 import { defineExtension, type Extension, type Registry, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionToolContext, ToolCallEvent, ToolDefinition } from "../../core/extensions/types.ts";
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
+import type { DurableRuntimeSeam, SeamToolCall } from "./durable-runtime-seam.ts";
 
 const BRIDGE_EXTENSION_NAME = "pi-bridge-stable-tools";
 /** Builtin extensions whose tools run fine on the minimal bridge context. */
 const BRIDGED_BUILTIN_EXTENSIONS = new Set(["builtin:mcp"]);
+
+/** Tool hook callbacks exposed by the `DurableRuntimeSeam` facade. */
+export type StableToolBridgeHooks = Pick<DurableRuntimeSeam, "emitToolCall" | "emitToolResult">;
 
 export interface StableToolBridgeOptions {
 	/** The facade's real AgentSession (tool source of truth on the stable side). */
@@ -40,6 +56,8 @@ export interface StableToolBridgeOptions {
 	registry: Registry;
 	/** Working directory for the minimal extension tool context. */
 	cwd: string;
+	/** Seam tool-hook callbacks; omit for the legacy direct-emission path. */
+	hooks?: StableToolBridgeHooks;
 }
 
 export interface StableToolBridge {
@@ -49,8 +67,18 @@ export interface StableToolBridge {
 	readonly knownToolNames: ReadonlySet<string>;
 }
 
+/** Race a hook call against durable's abort signal, as the legacy path did. */
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	const aborted = new Promise<never>((_, reject) => {
+		if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+		else signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+	});
+	return Promise.race([promise, aborted]);
+}
+
 export function createStableToolBridge(options: StableToolBridgeOptions): StableToolBridge {
-	const { session, registry, cwd } = options;
+	const { session, registry, cwd, hooks } = options;
 	let knownToolNames = new Set<string>();
 
 	const buildToolContext = (): ExtensionToolContext =>
@@ -66,33 +94,57 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 
 	const toolHooks = {
 		beforeTool: async (
-			call: { id: string; name: string; arguments: Record<string, unknown> },
+			call: ToolHookCall,
 			_api: unknown,
 			context: { abortSignal?: AbortSignal },
-		): Promise<{ block?: string } | undefined> => {
+		): Promise<{ arguments?: JsonObject; block?: string } | undefined> => {
+			const signal = context.abortSignal;
+			if (hooks !== undefined) {
+				const seamCall: SeamToolCall = {
+					toolCallId: call.id,
+					toolName: call.name,
+					input: structuredClone(call.arguments),
+					...(call.parent === undefined ? {} : { parentToolCallId: call.parent.callId }),
+				};
+				// Seam emitToolCall catches handler throws into a block; the abort
+				// race keeps durable-side Esc from hanging on waiting handlers.
+				const decision = await withAbort(hooks.emitToolCall(seamCall), signal);
+				if (decision.block !== undefined) return { block: decision.block };
+				if (decision.arguments !== undefined) return { arguments: decision.arguments };
+				return undefined;
+			}
 			// Durable's own tools (read/bash/...) never reach stable handlers;
 			// allowlist-style extensions would otherwise block everything.
 			if (!knownToolNames.has(call.name)) return undefined;
-			const signal = context.abortSignal;
-			const aborted = new Promise<never>((_, reject) => {
-				if (signal === undefined) return;
-				if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
-				else signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
-			});
 			// Fail-closed: a throwing handler blocks the call (both hosts treat
 			// hook throws as block). The abort race keeps durable-side Esc from
 			// hanging on handlers that wait on the (never-firing) stable signal.
-			const result = (await Promise.race([
+			const result = (await withAbort(
 				session.extensionRunner.emitToolCall({
 					type: "tool_call",
 					toolCallId: call.id,
 					toolName: call.name,
 					input: call.arguments,
 				} as ToolCallEvent),
-				aborted,
-			])) as { block?: boolean; reason?: string } | undefined;
+				signal,
+			)) as { block?: boolean; reason?: string } | undefined;
 			if (result?.block) return { block: result.reason ?? "blocked by extension" };
 			return undefined;
+		},
+		afterTool: async (
+			call: ToolHookCall,
+			result: ToolExecutionResult,
+			_api: unknown,
+			_context: unknown,
+		): Promise<ToolExecutionResult | undefined> => {
+			if (hooks === undefined) return undefined;
+			const seamCall: SeamToolCall = {
+				toolCallId: call.id,
+				toolName: call.name,
+				input: structuredClone(call.arguments),
+				...(call.parent === undefined ? {} : { parentToolCallId: call.parent.callId }),
+			};
+			return await hooks.emitToolResult(seamCall, result);
 		},
 	};
 
@@ -130,13 +182,18 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				}
 			};
 			try {
-				const result = await definition.execute(
+				const returned: unknown = await definition.execute(
 					api.callId,
 					args as never,
 					context.abortSignal,
 					onUpdate as never,
 					buildToolContext(),
 				);
+				// Durable and stable share the discriminator: a defined `kind` is
+				// a ToolPark. Bridged stable tools cannot park, so never read its
+				// fields as a result.
+				if (isParkResult(returned)) return parkFailure(definition.name, returned.kind);
+				const result = returned as Awaited<ReturnType<ToolDefinition["execute"]>>;
 				// durable 1.2.0 renamed the model-facing channel: stable's `content`
 				// becomes durable `output` (structuredOutput stays unset — these
 				// mirrored tools declare no schema).
@@ -204,6 +261,24 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				console.error("[durable-tui] tool bridge sync failed:", error);
 			}
 		},
+	};
+}
+
+/** Whether an execute return carries the park discriminator (`kind !== undefined`). */
+function isParkResult(value: unknown): value is { readonly kind: unknown } {
+	return typeof value === "object" && value !== null && "kind" in value && value.kind !== undefined;
+}
+
+/** Explicit error result for a bridged tool that returned a park (never expected). */
+function parkFailure(name: string, kind: unknown): ToolExecutionResult<JsonValue> {
+	return {
+		output: [
+			{
+				type: "text",
+				text: `Tool error: bridged extension tool ${name} returned a park (kind ${String(kind)}); mirrored tools cannot park`,
+			},
+		],
+		isError: true,
 	};
 }
 
