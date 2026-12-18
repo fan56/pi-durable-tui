@@ -336,6 +336,105 @@ describe("durable-tui facade prompt with a real durable harness", () => {
 	});
 });
 
+describe("durable-tui facade: busy custom messages stay out of queue mirrors", () => {
+	test.each(["steer", "followUp"] as const)(
+		"display:false sendMessage during a run leaves mirrors empty and does not continue at agent_end (%s)",
+		async (behavior) => {
+			let reachedResolve!: () => void;
+			const reached = new Promise<void>((resolve) => {
+				reachedResolve = resolve;
+			});
+			let release!: () => void;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let requests = 0;
+			const extras: FauxResponseStep[] = Array.from({ length: 10 }, () => () => {
+				requests++;
+				return fauxAssistantMessage(`EXTRA-${requests}`);
+			});
+			const { created, session, dir } = await createFauxFacade([
+				async (_request, options) => {
+					requests++;
+					reachedResolve();
+					const signal = options?.signal;
+					if (signal?.aborted) throw signal.reason;
+					await Promise.race([
+						released,
+						new Promise<never>((_, reject) => {
+							signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+						}),
+					]);
+					return fauxAssistantMessage("FIRST");
+				},
+				...extras,
+			]);
+			try {
+				const emitError = vi.fn();
+				const runner = session.extensionRunner as unknown as {
+					hasHandlers: (eventType: string) => boolean;
+					emitBoundary: (event: unknown, buildContext: unknown) => Promise<unknown>;
+					emitError: (error: unknown) => void;
+				};
+				runner.hasHandlers = (eventType) => eventType === "agent_before_settle";
+				runner.emitBoundary = async () => ({
+					entries: [],
+					continue: true,
+					context: {
+						contextEntries: [],
+						contextMessages: [],
+						llmMessages: [],
+						pendingMessages: [],
+						canContinue: false,
+					},
+					valid: true,
+				});
+				runner.emitError = emitError;
+
+				const events: AgentSessionEvent[] = [];
+				created.session.subscribe((event) => events.push(event));
+				const promptPromise = created.session.prompt("start");
+				await reached;
+				await vi.waitFor(() => expect(created.session.isStreaming).toBe(true));
+
+				const runtime = (
+					session.extensionRunner as unknown as {
+						runtime: { sendMessage: (message: unknown, options?: unknown) => void };
+					}
+				).runtime;
+				runtime.sendMessage(
+					{ customType: "orchestrator:handoff", content: "handoff", display: false },
+					{ deliverAs: behavior },
+				);
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(created.session.pendingMessageCount).toBe(0);
+				expect(created.session.getSteeringMessages()).toEqual([]);
+				expect(created.session.getFollowUpMessages()).toEqual([]);
+				expect(emitError.mock.calls.some(([error]) => (error as { event?: string }).event === "send_message")).toBe(
+					false,
+				);
+
+				release();
+				await promptPromise;
+
+				expect(created.session.pendingMessageCount).toBe(0);
+				expect(created.session.getSteeringMessages()).toEqual([]);
+				expect(created.session.getFollowUpMessages()).toEqual([]);
+				expect(requests).toBe(2);
+				expect(emitError).toHaveBeenCalledWith({
+					extensionPath: "<boundary>",
+					event: "agent_before_settle",
+					error: "agent_before_settle requested continuation without runnable model context",
+				});
+				expect(events.filter((event) => event.type === "agent_settled")).toHaveLength(1);
+			} finally {
+				await created.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+});
+
 async function createFauxFacade(
 	responses: FauxResponseStep[],
 ): Promise<{ created: DurableTuiSession; session: AgentSession; dir: string; faux: ReturnType<typeof fauxProvider> }> {

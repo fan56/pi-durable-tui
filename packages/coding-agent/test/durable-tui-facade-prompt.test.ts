@@ -22,7 +22,7 @@ import {
 import { createStableToolBridge } from "../src/experimental/durable-tui/tool-bridge.ts";
 
 vi.mock("../src/utils/sleep.ts", () => ({
-	sleep: async () => undefined,
+	sleep: vi.fn(async () => undefined),
 }));
 
 const h = vi.hoisted(() => ({
@@ -144,7 +144,7 @@ class FakeAgentSession {
 	_entryIdsByMessage = new WeakMap<object, string>();
 	isIdle = true;
 	isCompacting = false;
-	model = undefined;
+	model: { provider: string; id: string } | undefined = { provider: "faux", id: "faux-1" };
 	extensionRunner: {
 		runtime: {
 			sendMessage: (message: unknown, options?: unknown) => void;
@@ -307,7 +307,7 @@ async function setupFacade(): Promise<{
 	const services = {
 		cwd: h.location.cwd,
 		agentDir: h.location.directory,
-		modelRuntime: { getModel: vi.fn(() => undefined) },
+		modelRuntime: { getModel: vi.fn(() => undefined), hasConfiguredAuth: vi.fn(() => true) },
 		settingsManager: {
 			getRetrySettings: vi.fn(() => ({ maxRetries: 1 })),
 			getCompactionSettings: vi.fn(() => ({})),
@@ -1040,6 +1040,9 @@ describe("durable-tui facade prompt: submit failure and queue lifecycle", () => 
 			docs: { "pi.live": { run: { taskId: "t1", inputs: ["sub-1"], turns: 0 } } },
 		});
 		await vi.waitFor(() => expect(target._handleAgentEvent.mock.calls.length).toBeGreaterThan(callsBefore));
+		const raw = target as unknown as { _steeringMessages: string[]; _followUpMessages: string[] };
+		expect(raw._steeringMessages).toEqual([]);
+		expect(raw._followUpMessages).toEqual(["still queued"]);
 
 		(target as unknown as { clearQueue: () => { steering: string[]; followUp: string[] } }).clearQueue = vi.fn(
 			() => ({ steering: ["placed input"], followUp: ["still queued"] }),
@@ -1048,6 +1051,186 @@ describe("durable-tui facade prompt: submit failure and queue lifecycle", () => 
 
 		expect(abortPlaced).not.toHaveBeenCalled();
 		expect(abortQueued).toHaveBeenCalledWith(BACKGROUND_CONTEXT);
+	});
+});
+
+describe("durable-tui facade prompt: idle preparation and preflight", () => {
+	test("prompt rejects with no-model guidance before before_agent_start and durable writes", async () => {
+		const { session, runner, beforeStart, submitted, target } = await setupFacade();
+		target.model = undefined;
+
+		await expect(session.prompt("hello")).rejects.toThrow(/No model selected\./);
+
+		expect(beforeStart.triggers).toEqual([]);
+		expect(runner.emitBeforeAgentStart).not.toHaveBeenCalled();
+		expect(submitted).toEqual([]);
+	});
+
+	test("reports orphaned injected context when a before_agent_start write fails midway", async () => {
+		const { session, runner, beforeStart, root, submitted } = await setupFacade();
+		beforeStart.messages = [
+			{ customType: "ctx.first", content: "first", display: false },
+			{ customType: "ctx.second", content: "second", display: false },
+		];
+		const defaultSubmit = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		if (defaultSubmit === undefined) throw new Error("missing default submit implementation");
+		let writes = 0;
+		root.submit.mockImplementation(async (draft: SubmissionDraft, context: Context) => {
+			if (draft.type === "write") {
+				writes++;
+				if (writes === 2) throw new Error("second write failed");
+			}
+			return defaultSubmit(draft, context);
+		});
+
+		await expect(session.prompt("hello")).rejects.toThrow("second write failed");
+
+		expect(submitted.map((draft) => draft.type)).toEqual(["write"]);
+		expect(runner.emitError).toHaveBeenCalledWith({
+			extensionPath: "<durable-tui>",
+			event: "before_agent_start",
+			error: expect.stringContaining("1 message(s); the injected context remains orphaned"),
+		});
+	});
+
+	test("before_agent_start nested sendUserMessage, steer, and followUp queue without deadlock", async () => {
+		const { session, runner, beforeStart, submitted, emitError } = await setupFacade();
+		runner.emitBeforeAgentStart.mockImplementation(async (trigger: unknown, options: unknown) => {
+			beforeStart.triggers.push(trigger);
+			runner.runtime.sendUserMessage("nested message", { deliverAs: "steer" });
+			await session.steer("nested steer");
+			await session.followUp("nested follow up");
+			return {
+				messages: beforeStart.messages,
+				systemPromptOptions: normalizeBuildSystemPromptOptions(
+					options as Parameters<typeof normalizeBuildSystemPromptOptions>[0],
+				),
+			};
+		});
+
+		await withDeadline(session.prompt("outer prompt"), 1000);
+
+		const inputs = submitted.filter(
+			(draft): draft is Extract<SubmissionDraft, { type: "input" }> => draft.type === "input",
+		);
+		await vi.waitFor(
+			() =>
+				expect(inputs.map((draft) => [draft.content, draft.whenBusy])).toEqual(
+					expect.arrayContaining([
+						["nested message", "steer"],
+						["nested steer", "steer"],
+						["nested follow up", "followUp"],
+						["outer prompt", "steer"],
+					]),
+				),
+			{ timeout: 1000 },
+		);
+		expect(emitError).not.toHaveBeenCalled();
+	});
+
+	test("a concurrent prompt reports a timeout when idle preparation never finishes", async () => {
+		type BeforeStartOutcome = {
+			messages: BeforeAgentStartEventResult["message"][];
+			systemPromptOptions: ReturnType<typeof normalizeBuildSystemPromptOptions>;
+		};
+		const { session, runner, beforeStart, submitted, emitError } = await setupFacade();
+		let releaseFirst!: (value: BeforeStartOutcome) => void;
+		const firstGate = new Promise<BeforeStartOutcome>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let firstResult: BeforeStartOutcome | undefined;
+		runner.emitBeforeAgentStart.mockImplementationOnce(async (trigger: unknown, options: unknown) => {
+			beforeStart.triggers.push(trigger);
+			firstResult = {
+				messages: [],
+				systemPromptOptions: normalizeBuildSystemPromptOptions(
+					options as Parameters<typeof normalizeBuildSystemPromptOptions>[0],
+				),
+			};
+			return await firstGate;
+		});
+
+		const first = session.prompt("slow");
+		first.catch(() => undefined);
+		await vi.waitFor(() => expect(beforeStart.triggers).toHaveLength(1));
+		vi.useFakeTimers();
+		try {
+			const second = session.prompt("waiter");
+			await vi.advanceTimersByTimeAsync(30_000);
+			vi.useRealTimers();
+			await withDeadline(second, 1000);
+			expect(emitError).toHaveBeenCalledWith({
+				extensionPath: "<durable-tui>",
+				event: "before_agent_start",
+				error: expect.stringContaining("timed out waiting for idle preparation"),
+			});
+			expect(
+				submitted.some(
+					(draft) =>
+						draft.type === "input" &&
+						(draft as { content?: unknown }).content === "waiter" &&
+						(draft as { whenBusy?: unknown }).whenBusy === "steer",
+				),
+			).toBe(true);
+			if (firstResult === undefined) throw new Error("first before_agent_start result missing");
+			releaseFirst(firstResult);
+			await withDeadline(first, 1000);
+		} finally {
+			vi.useRealTimers();
+			if (firstResult !== undefined) releaseFirst(firstResult);
+		}
+	});
+
+	test("prompt waits for the delayed watch terminal view instead of returning early", async () => {
+		const { session, root, submitted, target, pushView } = await setupFacade();
+		pushView({ conversation: { id: "conv-1" }, entries: [], docs: {} });
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		let resolveWait!: (value: unknown) => void;
+		const waitPromise = new Promise<unknown>((resolve) => {
+			resolveWait = resolve;
+		});
+		const delayedSubmission = {
+			id: "sub-delayed",
+			status: vi.fn(async () => ({})),
+			wait: vi.fn(async () => await waitPromise),
+			abort: vi.fn(async () => "aborted" as const),
+		};
+		const defaultSubmit = root.submit.getMockImplementation() as
+			| ((draft: SubmissionDraft, context: Context) => Promise<Submission>)
+			| undefined;
+		if (defaultSubmit === undefined) throw new Error("missing default submit implementation");
+		root.submit.mockImplementationOnce(async (draft: SubmissionDraft, context: Context) => {
+			await defaultSubmit(draft, context);
+			return delayedSubmission as unknown as Submission;
+		});
+
+		let promptResolved = false;
+		const promptPromise = session.prompt("delayed").then(() => {
+			promptResolved = true;
+		});
+		await vi.waitFor(() => expect(submitted).toHaveLength(1));
+		resolveWait({ status: "done", entry: "e1", answer: "a1" });
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(promptResolved).toBe(false);
+
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		expect(promptResolved).toBe(false);
+
+		pushView({ conversation: { id: "conv-1" }, entries: [], docs: {} });
+		await withDeadline(promptPromise, 1000);
+		expect(promptResolved).toBe(true);
+		expect(session.isStreaming).toBe(false);
+		expect(
+			target._handleAgentEvent.mock.calls.some(([event]) => (event as { type?: string }).type === "agent_end"),
+		).toBe(true);
 	});
 });
 

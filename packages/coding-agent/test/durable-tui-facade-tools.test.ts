@@ -684,6 +684,25 @@ describe("durable-tui facade compaction events", () => {
 });
 
 describe("durable-tui facade agent_before_settle", () => {
+	test("aborted run skips the settle boundary and settles as aborted", async () => {
+		const { created, runner, session } = await setupFacade();
+		runner.hasHandlers.mockImplementation((event: string) => event === "agent_before_settle");
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+		const view = (docs: Record<string, unknown>) => ({ docs, entries: [] });
+		callback({ kind: "value", value: view({}) });
+		callback({ kind: "value", value: view({ "pi.live": { run: {} } }) });
+		await vi.waitFor(() => expect(created.session.isIdle).toBe(false));
+
+		await created.session.abort();
+		callback({ kind: "value", value: view({}) });
+
+		await vi.waitFor(() => expect(runner.emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: true }));
+		expect(runner.emitBoundary).not.toHaveBeenCalled();
+		expect(created.session.isStreaming).toBe(false);
+		expect(session._emit).toHaveBeenCalledWith({ type: "agent_settled", aborted: true });
+	});
+
 	test("settles normally when no agent_before_settle handlers are registered", async () => {
 		const { runner, session } = await setupFacade();
 

@@ -17,6 +17,7 @@
 //      session_info_changed events
 //   6. tool-loadout visibility backed by the durable registry
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
@@ -98,6 +99,12 @@ export const MAX_CONSECUTIVE_CONTINUATIONS = 5;
 /** Upper bound for waiting on the watch chain to apply a run's terminal view. */
 const RUN_SETTLE_TIMEOUT_MS = 5000;
 
+/** Upper bound for waiting on another prompt's idle preparation before giving up and queueing. */
+const IDLE_PREPARATION_TIMEOUT_MS = 30_000;
+
+/** Marks calls made from inside a claimed idle preparation chain (before_agent_start handlers). */
+const idlePreparationContext = new AsyncLocalStorage<boolean>();
+
 /** Non-empty text for the busy-continuation followUp fallback (an empty input would surface as an empty user message). */
 const CONTINUATION_FOLLOW_UP_TEXT = "Continue.";
 
@@ -136,10 +143,12 @@ export interface DurableTuiSession {
 	close(): Promise<void>;
 }
 
-/** One queued input plus the submission handle that can withdraw it. */
-interface QueuedInput {
+/** One queued input plus the submission handle that can withdraw it and its queue mirror linkage. */
+export interface QueuedInput {
 	text: string;
 	submission: Submission | undefined;
+	behavior?: "steer" | "followUp";
+	mirrored?: boolean;
 }
 
 export async function createDurableTuiSession(options: DurableTuiSessionOptions): Promise<DurableTuiSession> {
@@ -379,6 +388,13 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					);
 				} catch (error) {
 					if (echoToken !== undefined) cancelVisibleEcho(echoToken);
+					if (written > 0) {
+						session.extensionRunner.emitError({
+							extensionPath: "<durable-tui>",
+							event: "before_agent_start",
+							error: `before_agent_start failed after writing ${written} message(s); the injected context remains orphaned: ${errorMessageOf(error)}`,
+						});
+					}
 					throw error;
 				}
 				written++;
@@ -413,7 +429,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		/** Mirror AgentSession's model/auth preflight so prompt() throws before a doomed durable run starts. */
 		const assertModelAndAuth = async (): Promise<void> => {
 			const model = session.model;
-			if (model === undefined) return;
+			if (model === undefined) throw new Error(formatNoModelSelectedMessage());
 			const runtime = services.modelRuntime as {
 				hasConfiguredAuth?: (providerId: string) => boolean;
 				checkAuth?: (providerId: string) => Promise<unknown>;
@@ -433,28 +449,73 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			throw new Error(formatNoApiKeyFoundMessage(model.provider));
 		};
 		// One idle prompt at a time prepares before_agent_start; a concurrent
-		// prompt waits for that preparation, then queues behind the started run.
+		// prompt waits for that preparation (bounded), then queues behind the
+		// started run. Nested calls from the same preparation chain (extension
+		// handlers) skip the gate and queue directly instead of deadlocking.
 		let idlePreparation: Promise<void> | undefined;
-		type IdlePreparationClaim = { claimed: boolean; waited: boolean; release: () => void };
+		/** Count of claimed preparations that submitted their input (settled or not). */
+		let preparationSubmissions = 0;
+		type IdlePreparationClaim = {
+			claimed: boolean;
+			waited: boolean;
+			nested: boolean;
+			queued: boolean;
+			release: () => void;
+		};
+		const waitForIdlePreparation = async (pending: Promise<void>): Promise<boolean> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				return await Promise.race([
+					pending.then(() => false),
+					new Promise<boolean>((resolve) => {
+						timer = setTimeout(() => resolve(true), IDLE_PREPARATION_TIMEOUT_MS);
+					}),
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+		};
 		const acquireIdlePreparation = async (): Promise<IdlePreparationClaim> => {
 			let waited = false;
+			const submissionsBefore = preparationSubmissions;
 			while (idlePreparation !== undefined) {
+				if (idlePreparationContext.getStore() === true) {
+					return { claimed: false, waited, nested: true, queued: false, release: () => undefined };
+				}
 				waited = true;
-				await idlePreparation;
+				const timedOut = await waitForIdlePreparation(idlePreparation);
+				if (timedOut) {
+					session.extensionRunner.emitError({
+						extensionPath: "<durable-tui>",
+						event: "before_agent_start",
+						error: `timed out waiting for idle preparation after ${IDLE_PREPARATION_TIMEOUT_MS}ms`,
+					});
+					return { claimed: false, waited, nested: true, queued: false, release: () => undefined };
+				}
 			}
-			if (runState.running) return { claimed: false, waited, release: () => undefined };
+			const queuedBehindSubmit = waited && preparationSubmissions > submissionsBefore;
+			if (runState.running || queuedBehindSubmit) {
+				return {
+					claimed: false,
+					waited,
+					nested: false,
+					queued: queuedBehindSubmit,
+					release: () => undefined,
+				};
+			}
 			let resolve!: () => void;
-			idlePreparation = new Promise<void>((done) => {
+			const own = new Promise<void>((done) => {
 				resolve = done;
 			});
+			idlePreparation = own;
 			let released = false;
 			const release = (): void => {
 				if (released) return;
 				released = true;
-				idlePreparation = undefined;
+				if (idlePreparation === own) idlePreparation = undefined;
 				resolve();
 			};
-			return { claimed: true, waited, release };
+			return { claimed: true, waited, nested: false, queued: false, release };
 		};
 		const submitInputChecked = async (promise: Promise<void>, writtenInjection: number): Promise<void> => {
 			try {
@@ -494,46 +555,67 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			if (handled === undefined) return;
 			const expandedText = expandInputText(handled.text, expandPromptTemplates);
 			const images = handled.images ?? promptOptions?.images;
-			const prep = await acquireIdlePreparation();
-			let writtenInjection = 0;
-			try {
-				if (prep.claimed) {
-					// A prompt sent while a run streams is queued without requiring a model and auth.
-					await assertModelAndAuth();
-					const outcome = await runBeforeStart("prompt", expandedText, images);
-					if (outcome !== undefined && outcome.messages.length > 0) {
-						writtenInjection = await writeBeforeStartMessages(outcome.messages);
-					}
-				}
-			} catch (error) {
-				prep.release();
-				throw error;
-			}
-			// A concurrent submission may start a run while before_agent_start is
-			// awaited: queue this input instead of throwing, without emitting
-			// before_agent_start again.
-			const raced = prep.claimed && runState.running;
-			const queuedByRace = raced || (prep.waited && runState.running);
-			let submitPromise: Promise<void> = Promise.resolve();
-			try {
-				submitPromise = seam.submitInput({
+			const queueNested = async (): Promise<void> => {
+				await seam.queueNestedInput({
 					text: expandedText,
 					...(images === undefined ? {} : { images }),
-					whenBusy: queuedByRace
-						? (promptOptions?.streamingBehavior ?? "steer")
-						: promptOptions?.streamingBehavior,
+					whenBusy: promptOptions?.streamingBehavior ?? "steer",
 				});
-			} finally {
-				prep.release();
+			};
+			if (idlePreparationContext.getStore() === true) {
+				await queueNested();
+				return;
 			}
+			const prep = await acquireIdlePreparation();
+			if (prep.nested) {
+				await queueNested();
+				return;
+			}
+			let writtenInjection = 0;
+			let submitPromise: Promise<void> = Promise.resolve();
+			const prepareAndSubmit = async (): Promise<void> => {
+				try {
+					if (prep.claimed) {
+						// A prompt sent while a run streams is queued without requiring a model and auth.
+						await assertModelAndAuth();
+						const outcome = await runBeforeStart("prompt", expandedText, images);
+						if (outcome !== undefined && outcome.messages.length > 0) {
+							writtenInjection = await writeBeforeStartMessages(outcome.messages);
+						}
+					}
+				} catch (error) {
+					prep.release();
+					throw error;
+				}
+				// A concurrent submission may start a run while before_agent_start is
+				// awaited: queue this input instead of throwing, without emitting
+				// before_agent_start again.
+				const raced = prep.claimed && runState.running;
+				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
+				try {
+					submitPromise = seam.submitInput({
+						text: expandedText,
+						...(images === undefined ? {} : { images }),
+						whenBusy: queuedByRace
+							? (promptOptions?.streamingBehavior ?? "steer")
+							: promptOptions?.streamingBehavior,
+					});
+					if (prep.claimed) preparationSubmissions++;
+				} finally {
+					prep.release();
+				}
+			};
+			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
 			await submitInputChecked(submitPromise, writtenInjection);
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.
-		const waitForRunSettled = async (runStartsBefore: number): Promise<void> => {
-			if (runState.runStarts === runStartsBefore) return;
+		const waitForRunSettled = async (runStartsBefore: number, settledRun: boolean): Promise<void> => {
+			if (!settledRun && runState.runStarts === runStartsBefore) return;
 			const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
-			while (runState.running && Date.now() < deadline) await sleep(10);
+			while (runState.running && Date.now() < deadline) {
+				await new Promise<void>((resolve) => setTimeout(resolve, 10));
+			}
 		};
 		seam = createRuntimeSeam({
 			root,
@@ -686,6 +768,14 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		};
 
 		const pendingQueuedTexts = (): string[] => [...internals.steeringMessages, ...internals.followUpMessages];
+		/** Remove one mirrored text entry from the session's live queue display. */
+		const removeMirrorEntry = (behavior: "steer" | "followUp", text: string): void => {
+			const mirror = behavior === "followUp" ? internals.followUpMessages : internals.steeringMessages;
+			const index = mirror.indexOf(text);
+			if (index === -1) return;
+			mirror.splice(index, 1);
+			internals.emitQueueUpdate();
+		};
 
 		const reportBoundaryError = (message: string): void => {
 			session.extensionRunner.emitError({
@@ -1024,6 +1114,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 						const queued = pendingQueuedInputs[index];
 						if (queued?.submission !== undefined && placedIds.has(String(queued.submission.id))) {
 							pendingQueuedInputs.splice(index, 1);
+							if (queued.mirrored === true && queued.behavior !== undefined) {
+								removeMirrorEntry(queued.behavior, queued.text);
+							}
 						}
 					}
 				}
@@ -1100,25 +1193,28 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				}
 				if (hasAgentEnd) {
 					let shouldContinue = false;
-					try {
-						shouldContinue = await runBeforeSettleBoundary(
-							outcomeFromAgentEnd(agentEndMessages),
-							consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS,
-						);
-					} catch (error) {
-						console.error("[durable-tui] agent_before_settle failed:", error);
-					}
-					if (shouldContinue && !runState.abortRequested) {
-						const submission = await continueRunAfterBoundary();
-						if (submission === undefined) {
-							shouldContinue = false;
-						} else {
-							consecutiveContinuations++;
-							continuationPending = true;
-							trackContinuationSubmission(submission);
+					// Abort-triggered ends skip the settle boundary, like the base session.
+					if (!runState.abortRequested) {
+						try {
+							shouldContinue = await runBeforeSettleBoundary(
+								outcomeFromAgentEnd(agentEndMessages),
+								consecutiveContinuations >= MAX_CONSECUTIVE_CONTINUATIONS,
+							);
+						} catch (error) {
+							console.error("[durable-tui] agent_before_settle failed:", error);
 						}
-					} else {
-						shouldContinue = false;
+						if (shouldContinue && !runState.abortRequested) {
+							const submission = await continueRunAfterBoundary();
+							if (submission === undefined) {
+								shouldContinue = false;
+							} else {
+								consecutiveContinuations++;
+								continuationPending = true;
+								trackContinuationSubmission(submission);
+							}
+						} else {
+							shouldContinue = false;
+						}
 					}
 					if (shouldContinue) {
 						runState.running = true;
@@ -1156,29 +1252,53 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
-				const prep = await acquireIdlePreparation();
-				let writtenInjection = 0;
-				try {
-					if (prep.claimed) {
-						const outcome = await runBeforeStart("steer", expandedText, handled.images);
-						if (outcome !== undefined && outcome.messages.length > 0) {
-							writtenInjection = await writeBeforeStartMessages(outcome.messages);
-						}
-					}
-				} catch (error) {
-					prep.release();
-					throw error;
-				}
-				let submitPromise: Promise<void> = Promise.resolve();
-				try {
-					submitPromise = seam.submitInput({
+				const queueNested = async (): Promise<QueuedInputDisposition> => {
+					await seam.queueNestedInput({
 						text: expandedText,
 						...(handled.images === undefined ? {} : { images: handled.images }),
 						whenBusy: "steer",
 					});
-				} finally {
-					prep.release();
+					return "queued";
+				};
+				if (idlePreparationContext.getStore() === true) return queueNested();
+				if (runState.running) {
+					// Busy queueing never waits on the idle preparation gate.
+					const submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "steer",
+					});
+					await submitInputChecked(submitPromise, 0);
+					return "queued";
 				}
+				const prep = await acquireIdlePreparation();
+				if (prep.nested || prep.queued) return queueNested();
+				let writtenInjection = 0;
+				let submitPromise: Promise<void> = Promise.resolve();
+				const prepareAndSubmit = async (): Promise<void> => {
+					try {
+						if (prep.claimed) {
+							const outcome = await runBeforeStart("steer", expandedText, handled.images);
+							if (outcome !== undefined && outcome.messages.length > 0) {
+								writtenInjection = await writeBeforeStartMessages(outcome.messages);
+							}
+						}
+					} catch (error) {
+						prep.release();
+						throw error;
+					}
+					try {
+						submitPromise = seam.submitInput({
+							text: expandedText,
+							...(handled.images === undefined ? {} : { images: handled.images }),
+							whenBusy: "steer",
+						});
+						if (prep.claimed) preparationSubmissions++;
+					} finally {
+						prep.release();
+					}
+				};
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
 				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
@@ -1192,29 +1312,53 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
-				const prep = await acquireIdlePreparation();
-				let writtenInjection = 0;
-				try {
-					if (prep.claimed) {
-						const outcome = await runBeforeStart("followUp", expandedText, handled.images);
-						if (outcome !== undefined && outcome.messages.length > 0) {
-							writtenInjection = await writeBeforeStartMessages(outcome.messages);
-						}
-					}
-				} catch (error) {
-					prep.release();
-					throw error;
-				}
-				let submitPromise: Promise<void> = Promise.resolve();
-				try {
-					submitPromise = seam.submitInput({
+				const queueNested = async (): Promise<QueuedInputDisposition> => {
+					await seam.queueNestedInput({
 						text: expandedText,
 						...(handled.images === undefined ? {} : { images: handled.images }),
 						whenBusy: "followUp",
 					});
-				} finally {
-					prep.release();
+					return "queued";
+				};
+				if (idlePreparationContext.getStore() === true) return queueNested();
+				if (runState.running) {
+					// Busy queueing never waits on the idle preparation gate.
+					const submitPromise = seam.submitInput({
+						text: expandedText,
+						...(handled.images === undefined ? {} : { images: handled.images }),
+						whenBusy: "followUp",
+					});
+					await submitInputChecked(submitPromise, 0);
+					return "queued";
 				}
+				const prep = await acquireIdlePreparation();
+				if (prep.nested || prep.queued) return queueNested();
+				let writtenInjection = 0;
+				let submitPromise: Promise<void> = Promise.resolve();
+				const prepareAndSubmit = async (): Promise<void> => {
+					try {
+						if (prep.claimed) {
+							const outcome = await runBeforeStart("followUp", expandedText, handled.images);
+							if (outcome !== undefined && outcome.messages.length > 0) {
+								writtenInjection = await writeBeforeStartMessages(outcome.messages);
+							}
+						}
+					} catch (error) {
+						prep.release();
+						throw error;
+					}
+					try {
+						submitPromise = seam.submitInput({
+							text: expandedText,
+							...(handled.images === undefined ? {} : { images: handled.images }),
+							whenBusy: "followUp",
+						});
+						if (prep.claimed) preparationSubmissions++;
+					} finally {
+						prep.release();
+					}
+				};
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
 				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
@@ -1549,7 +1693,7 @@ export interface DurableRuntimeSeamDeps {
 	followUpMessages: string[];
 	emitQueueUpdate: () => void;
 	recordTitle: (text: string) => void;
-	pendingQueuedInputs: { text: string; submission: Submission | undefined }[];
+	pendingQueuedInputs: QueuedInput[];
 	/** Show a display:true custom message in the live session (in-memory append + message events). */
 	recordVisibleCustomMessage?: (message: VisibleCustomMessage) => void;
 	/** Allocate a unique durable echo token before writing a visible custom message. */
@@ -1558,7 +1702,7 @@ export interface DurableRuntimeSeamDeps {
 	cancelVisibleEcho?: (token: string) => void;
 	reportError: (message: string, error: unknown) => void;
 	/** Wait until the watch chain has applied the terminal view of a run started after `runStartsBefore`. */
-	waitForRunSettled?: (runStartsBefore: number) => Promise<void>;
+	waitForRunSettled?: (runStartsBefore: number, settledRun: boolean) => Promise<void>;
 }
 
 export type VisibleCustomMessage = {
@@ -1569,7 +1713,14 @@ export type VisibleCustomMessage = {
 	timestamp: number;
 };
 
-export type DurableFacadeSeam = DurableRuntimeSeam;
+export type DurableFacadeSeam = DurableRuntimeSeam & {
+	/** Queue a nested input from inside before_agent_start without waiting on the idle preparation gate. */
+	queueNestedInput(input: {
+		text: string;
+		images?: readonly ImageContent[];
+		whenBusy: "steer" | "followUp";
+	}): Promise<void>;
+};
 
 /**
  * Map the seven stable extension-facing entry points onto the durable root
@@ -1622,12 +1773,16 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		entry: InputEntry | undefined,
 		recordTitle: boolean,
 	): Promise<void> => {
-		// The parent's queue display: durable delivers the input as a user
-		// entry, whose message_start de-queues it again in the pipeline.
+		// The parent's queue display mirrors user input only: a custom-message
+		// entry is placed as a custom message and, like upstream sendCustomMessage,
+		// never enters the steering/followUp text mirrors.
+		const isCustomMessage = entry?.kind === "tui.custom-message";
 		const mirror = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
 		const mirrorIndex = mirror.length;
-		mirror.push(text);
-		deps.emitQueueUpdate();
+		if (!isCustomMessage) {
+			mirror.push(text);
+			deps.emitQueueUpdate();
+		}
 		let submission: Submission;
 		try {
 			submission = await root.submit(
@@ -1642,18 +1797,20 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		} catch (error) {
 			// Roll back the queue mirror: nothing was admitted. Re-read the
 			// current array in case clearQueue replaced it while submitting.
-			const current = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
-			if (current === mirror) {
-				const index = current[mirrorIndex] === text ? mirrorIndex : current.lastIndexOf(text);
-				if (index !== -1 && current[index] === text) current.splice(index, 1);
+			if (!isCustomMessage) {
+				const current = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
+				if (current === mirror) {
+					const index = current[mirrorIndex] === text ? mirrorIndex : current.lastIndexOf(text);
+					if (index !== -1 && current[index] === text) current.splice(index, 1);
+				}
+				deps.emitQueueUpdate();
 			}
-			deps.emitQueueUpdate();
 			throw error;
 		}
 		if (recordTitle) deps.recordTitle(text);
 		// Queued input returns at admission, like the stable steer()/followUp();
 		// durable settles it only when the run ends, and failures surface later.
-		const queued: QueuedInput = { text, submission };
+		const queued: QueuedInput = { text, submission, behavior, mirrored: !isCustomMessage };
 		deps.pendingQueuedInputs.push(queued);
 		watchQueuedSettlement(queued, submission);
 	};
@@ -1689,18 +1846,20 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			throw error;
 		}
 		if (recordTitle) deps.recordTitle(text);
+		let settledRun = false;
 		try {
 			const settled = await submission.wait(context);
 			if (settled.status === "unanswered" && settled.reason === "no_model") {
 				throw new Error(formatNoModelSelectedMessage());
 			}
+			settledRun = settled.status === "done" || settled.status === "unanswered";
 		} catch (error) {
 			if (runState.runStarts === before) runState.running = wasRunning;
 			throw error;
 		}
 		// The submission can settle before the watch chain applies the run's
 		// final view; prompt() must resolve with that view already ingested.
-		await deps.waitForRunSettled?.(before);
+		await deps.waitForRunSettled?.(before, settledRun);
 		// If no run ever started (input dropped before a run began), clear
 		// the busy flag here; otherwise the agent_end translation clears it.
 		if (runState.runStarts === before) {
@@ -1708,7 +1867,7 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			if (runState.runStarts === before) {
 				runState.running = wasRunning;
 			} else {
-				await deps.waitForRunSettled?.(before);
+				await deps.waitForRunSettled?.(before, settledRun);
 			}
 		}
 	};
@@ -1759,6 +1918,9 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 	return {
 		async submitInput(input) {
 			await submitPreparedInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined);
+		},
+		async queueNestedInput(input) {
+			await queueInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined, true);
 		},
 		async submitWrite(entry) {
 			if (entry.kind.startsWith("pi.")) {

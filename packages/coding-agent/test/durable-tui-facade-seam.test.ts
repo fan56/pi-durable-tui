@@ -255,7 +255,9 @@ describe("durable-tui runtime seam: queued input admission and settlement", () =
 		await expect(harness.seam.submitInput({ text: "later", whenBusy: "followUp" })).resolves.toBeUndefined();
 
 		expect(harness.followUpMessages).toEqual(["later"]);
-		expect(harness.pendingQueuedInputs).toEqual([{ text: "later", submission: harness.submission }]);
+		expect(harness.pendingQueuedInputs).toEqual([
+			{ text: "later", submission: harness.submission, behavior: "followUp", mirrored: true },
+		]);
 		expect(harness.submission.wait).toHaveBeenCalledWith(BACKGROUND_CONTEXT);
 	});
 
@@ -440,7 +442,10 @@ describe("durable-tui runtime seam: sendUserMessage and sendMessage", () => {
 			},
 			BACKGROUND_CONTEXT,
 		);
-		expect(harness.steeringMessages).toEqual(["handoff"]);
+		// Like upstream sendCustomMessage, custom messages never enter the
+		// steering/followUp text mirrors that drive pending message counts.
+		expect(harness.steeringMessages).toEqual([]);
+		expect(harness.emitQueueUpdate).not.toHaveBeenCalled();
 		expect(harness.recordTitle).not.toHaveBeenCalled();
 	});
 
@@ -453,7 +458,8 @@ describe("durable-tui runtime seam: sendUserMessage and sendMessage", () => {
 			whenBusy: "followUp",
 			entry: { kind: "tui.custom-message", data: { customType: "x" } },
 		});
-		expect(followUp.followUpMessages).toEqual(["later"]);
+		expect(followUp.followUpMessages).toEqual([]);
+		expect(followUp.steeringMessages).toEqual([]);
 
 		const nextTurn = createSeamHarness({ running: true });
 		await nextTurn.seam.sendMessage({ customType: "x", content: "next" }, { deliverAs: "nextTurn" });
@@ -732,7 +738,7 @@ class FakeAgentSession {
 	_entryIdsByMessage = new WeakMap<object, string>();
 	isIdle = true;
 	isCompacting = false;
-	model = undefined;
+	model: { provider: string; id: string } | undefined = { provider: "faux", id: "faux-1" };
 	_emit = vi.fn();
 	_emitQueueUpdate = vi.fn();
 	_handleAgentEvent = vi.fn(async (_event: unknown) => undefined);
@@ -886,7 +892,7 @@ describe("durable-tui facade runtime seam wiring", () => {
 		const services = {
 			cwd: h.location.cwd,
 			agentDir: h.location.directory,
-			modelRuntime: { getModel: vi.fn(() => undefined) },
+			modelRuntime: { getModel: vi.fn(() => undefined), hasConfiguredAuth: vi.fn(() => true) },
 			settingsManager: {
 				getRetrySettings: vi.fn(() => ({ maxRetries: 1 })),
 				getCompactionSettings: vi.fn(() => ({})),
