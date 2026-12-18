@@ -1,28 +1,42 @@
-// durable-tui: refuse session switches and forks the durable runtime factory
-// cannot serve, BEFORE AgentSessionRuntime tears the live session down.
+// durable-tui: gate session switches and forks BEFORE AgentSessionRuntime
+// tears the live session down (ticket 016 §4.1.6, §4.1.7, WP6c).
 //
 // AgentSessionRuntime.switchSession()/fork() call teardownCurrent() first and
-// the runtime factory last, so a factory refusal (main.ts: "fork"/non-durable
-// resume) fires after the live session is already disposed: the extension path
-// leaves the TUI bound to a dead session, and the built-in fork command hits
-// handleFatalRuntimeError() and exits the process.
-//
-// Upstream 1.5.2 (PR #11975) added a Continue/Fork/Cancel prompt when a stored
-// session cwd no longer exists, reachable here through ctx.switchSession()
-// (durable-tui's /sessions uses a carrier path, but any extension call is
-// subject to the prompt). Picking Fork routes into the factory refusal above.
-// Cancelling at session_before_switch / session_before_fork — both emitted
-// before teardown — keeps the user in the current session instead.
+// the runtime factory last, so a factory refusal fires after the live session
+// is already disposed. The handler runs before teardown:
+//   - carrier paths pass through (the factory opens that durable directory);
+//   - a stock JSONL path is pre-flighted and confirmed, then a one-shot
+//     switch token tells the factory whether to reuse or import it;
+//   - a missing target path is an /import copy (upstream creates it after the
+//     event), registered as an import token.
+// /fork and /tree stay refused until WP7b wires the fork host.
 
+import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import { clearPendingSwitch, setPendingSwitch } from "./session-import-seam.ts";
+import { planStockImport } from "./session-import-wiring.ts";
+import { tuiSessionsRoot } from "./session-location.ts";
+import { findImportedByHash } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
 
 export const FORK_UNSUPPORTED_NOTICE =
 	"durable-tui: fork is not supported yet (planned) — staying in the current session";
-export const NON_DURABLE_SWITCH_NOTICE =
-	"durable-tui: that session is not a durable session — use /sessions to pick one";
 export const TREE_UNSUPPORTED_NOTICE =
 	"durable-tui: tree navigation is not supported — branch with /sessions or /new instead (staying in the current session)";
+export const RESUME_IMPORT_CONFIRM_TITLE = "Import stock session";
+export const RESUME_IMPORT_CONFIRM_MESSAGE =
+	"This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.";
+export const RESUME_IMPORT_CANCELLED_NOTICE = "durable-tui: import cancelled — staying in the current session";
+export const RESUME_CONFIRM_UNAVAILABLE_NOTICE =
+	"durable-tui: cannot confirm the import without the TUI — staying in the current session";
+
+/**
+ * Target whose stored cwd was missing on the previous event. The upstream
+ * Continue/Fork/Cancel prompt happens after this event; Continue re-emits it
+ * with a cwdOverride that the event does not carry, so the matching second
+ * event resumes the normal confirmation/registration flow.
+ */
+let awaitingMissingCwdRetry: string | undefined;
 
 export default function sessionGuardExtension(pi: ExtensionAPI): void {
 	pi.on("session_before_fork", (_event, ctx) => {
@@ -33,18 +47,112 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 		notify(ctx, TREE_UNSUPPORTED_NOTICE);
 		return { cancel: true };
 	});
-	pi.on("session_before_switch", (event, ctx) => {
+	pi.on("session_before_switch", async (event, ctx) => {
+		// Every switch event starts clean: a token left by an earlier failed
+		// upstream step must never leak into this one (§4.0.1).
+		clearPendingSwitch();
+		if (awaitingMissingCwdRetry !== undefined && awaitingMissingCwdRetry !== event.targetSessionFile) {
+			awaitingMissingCwdRetry = undefined;
+		}
 		// "new" (ctx.newSession, /new, /clear) has no target file to inspect.
 		if (event.reason !== "resume" || event.targetSessionFile === undefined) return;
-		// Only the carrier paths this fork's picker hands to the factory are
-		// switchable; the factory resolves the durable id from them.
-		if (durableIdFromCarrierPath(event.targetSessionFile, ctx.cwd) !== undefined) return;
-		notify(ctx, NON_DURABLE_SWITCH_NOTICE);
-		return { cancel: true };
+		try {
+			return await handleResumeTarget(event.targetSessionFile, ctx);
+		} catch (error) {
+			clearPendingSwitch();
+			const detail = error instanceof Error ? error.message : String(error);
+			notify(ctx, `durable-tui: could not prepare the session switch (${detail}) — staying in the current session`);
+			return { cancel: true };
+		}
 	});
 }
 
-function notify(ctx: ExtensionContext, message: string): void {
-	if (ctx.hasUI) ctx.ui.notify(message, "warning");
+async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Promise<{ cancel: boolean } | undefined> {
+	// Only the carrier paths this fork's picker hands to the factory are
+	// durable; the factory resolves the durable id from them.
+	if (durableIdFromCarrierPath(targetPath, ctx.cwd) !== undefined) return undefined;
+
+	// /import emits session_before_switch("resume", <copy>) before copying;
+	// the copy does not exist yet (except sourceAlreadyStored, which exists and
+	// follows the resume path safely: no copy cleanup is attempted).
+	if (!existsSync(targetPath)) {
+		setPendingSwitch({
+			kind: "import",
+			targetPath,
+			destinationExistedBefore: false,
+		});
+		return undefined;
+	}
+
+	// Pre-flight the stock JSONL file without touching it (planImport file
+	// source is read-only; no newline repair, no migration rewrite).
+	try {
+		readFileSync(targetPath);
+	} catch {
+		clearPendingSwitch();
+		notify(
+			ctx,
+			`durable-tui: cannot read ${targetPath} — check the path and its permissions, then try /resume again (staying in the current session)`,
+		);
+		return { cancel: true };
+	}
+	const plan = planStockImport({ kind: "file", path: targetPath });
+	if (plan.empty) {
+		clearPendingSwitch();
+		if (plan.source.id === "" && plan.source.cwd === "" && plan.source.createdAt === "") {
+			notify(
+				ctx,
+				`durable-tui: ${targetPath} is not a valid pi session file (missing session header) — pick another session with /resume (staying in the current session)`,
+			);
+		} else {
+			notify(
+				ctx,
+				`durable-tui: ${targetPath} has no messages to import — pick another session with /resume (staying in the current session)`,
+			);
+		}
+		return { cancel: true };
+	}
+
+	// Missing source cwd: leave it to upstream's Continue/Fork/Cancel prompt
+	// (no token, no cancel) on the first event. Continue re-emits this event
+	// with cwdOverride; the retry registers the token as usual.
+	const sourceCwdMissing = plan.source.cwd !== "" && !existsSync(plan.source.cwd);
+	if (sourceCwdMissing) {
+		if (awaitingMissingCwdRetry !== targetPath) {
+			awaitingMissingCwdRetry = targetPath;
+			return undefined;
+		}
+	} else {
+		awaitingMissingCwdRetry = undefined;
+	}
+
+	const existing = await findImportedByHash(tuiSessionsRoot(ctx.cwd), plan.contentHash);
+	if (existing !== undefined) {
+		setPendingSwitch({
+			kind: "reuse",
+			targetPath,
+			locationId: existing.id,
+			sourcePath: targetPath,
+		});
+		return undefined;
+	}
+
+	if (!ctx.hasUI) {
+		clearPendingSwitch();
+		notify(ctx, RESUME_CONFIRM_UNAVAILABLE_NOTICE);
+		return { cancel: true };
+	}
+	const confirmed = await ctx.ui.confirm(RESUME_IMPORT_CONFIRM_TITLE, RESUME_IMPORT_CONFIRM_MESSAGE);
+	if (!confirmed) {
+		clearPendingSwitch();
+		notify(ctx, RESUME_IMPORT_CANCELLED_NOTICE, "info");
+		return { cancel: true };
+	}
+	setPendingSwitch({ kind: "resume", targetPath, sourcePath: targetPath });
+	return undefined;
+}
+
+function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {
+	if (ctx.hasUI) ctx.ui.notify(message, type);
 	else console.error(message);
 }
