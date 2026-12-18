@@ -1,0 +1,674 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { Submission, SubmissionDraft, ToolExecutionResult } from "@earendil-works/pi-durable";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import type { BeforeAgentStartEventResult } from "../src/core/extensions/types.ts";
+import type { PromptTemplate } from "../src/core/prompt-templates.ts";
+import type { Skill } from "../src/core/skills.ts";
+import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
+import { normalizeBuildSystemPromptOptions } from "../src/core/system-prompt.ts";
+import {
+	createDurableTuiSession,
+	createRuntimeSeam,
+	type DurableFacadeRunState,
+	type DurableRuntimeSeamDeps,
+	type DurableTuiSession,
+	type VisibleCustomMessage,
+} from "../src/experimental/durable-tui/durable-agent-session.ts";
+import { createStableToolBridge } from "../src/experimental/durable-tui/tool-bridge.ts";
+
+vi.mock("../src/utils/sleep.ts", () => ({
+	sleep: async () => undefined,
+}));
+
+const h = vi.hoisted(() => ({
+	session: undefined as unknown,
+	root: undefined as unknown,
+	harness: undefined as unknown,
+	services: undefined as unknown,
+	sessionManager: undefined as unknown,
+	location: {
+		cwd: "/tmp/pi-durable-tui-facade-prompt-test/project",
+		directory: "/tmp/pi-durable-tui-facade-prompt-test/session",
+		database: "/tmp/pi-durable-tui-facade-prompt-test/session/session.sqlite",
+		id: "location-1",
+		created: true,
+		release: vi.fn(async () => undefined),
+	},
+	registry: {
+		install: vi.fn(),
+		subscribe: vi.fn(),
+		snapshot: vi.fn(() => ({ tools: () => [] })),
+	},
+}));
+
+vi.mock("@earendil-works/pi-durable", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@earendil-works/pi-durable")>();
+	return { ...actual, Harness: { open: vi.fn(async () => h.harness) } };
+});
+vi.mock("@earendil-works/pi-durable/storage/sqlite/node", () => ({
+	openNodeSqliteStorage: vi.fn(async () => ({})),
+}));
+vi.mock("../src/core/agent-session-services.ts", () => ({
+	createAgentSessionServices: vi.fn(async () => h.services),
+	createAgentSessionFromServices: vi.fn(async () => ({ session: h.session, extensionsResult: {} })),
+}));
+vi.mock("../src/core/session-manager.ts", () => ({
+	SessionManager: { inMemory: vi.fn(() => h.sessionManager) },
+}));
+vi.mock("../src/experimental/durable-tui/harness-setup.ts", () => ({
+	configureHarnessHttp: vi.fn(),
+	createCodingRegistry: vi.fn(() => h.registry),
+	createHarnessSettings: vi.fn(() => ({})),
+	ExecutionEnvs: class {
+		env = {};
+		async cleanup(): Promise<void> {}
+	},
+	findInitialAgentModel: vi.fn(async () => ({
+		model: undefined,
+		thinkingLevel: undefined,
+		fallbackMessage: undefined,
+	})),
+}));
+vi.mock("../src/experimental/durable-tui/session-location.ts", () => ({
+	selectTuiSession: vi.fn(async () => h.location),
+	selectTuiSessionById: vi.fn(async () => h.location),
+}));
+vi.mock("../src/experimental/durable-tui/session-meta.ts", () => ({
+	readMeta: vi.fn(async () => ({})),
+	setCurrentTuiSessionId: vi.fn(),
+	updateMeta: vi.fn(async () => undefined),
+	writeInitialMeta: vi.fn(async () => undefined),
+}));
+vi.mock("../src/experimental/durable-tui/tool-bridge.ts", () => ({
+	createStableToolBridge: vi.fn(() => ({ sync: vi.fn(), knownToolNames: new Set<string>() })),
+}));
+vi.mock("../src/experimental/durable-tui/transcript-rebuild.ts", () => ({
+	rebuildTranscript: vi.fn(() => ({ fileEntries: [], idMap: new Map(), stats: { mapped: 0, skipped: 0 } })),
+}));
+
+const tempDirs: string[] = [];
+const createdSessions: DurableTuiSession[] = [];
+
+function makeTempDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-prompt-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function makeSkill(dir: string, name: string, fileContents?: string): Skill {
+	const filePath = join(dir, `${name}.md`);
+	if (fileContents !== undefined) writeFileSync(filePath, fileContents);
+	return {
+		name,
+		description: "fixture skill",
+		filePath,
+		baseDir: dir,
+		sourceInfo: createSyntheticSourceInfo(filePath, { source: "local", baseDir: dir }),
+		disableModelInvocation: false,
+	};
+}
+
+function makeTemplate(name: string, content: string): PromptTemplate {
+	return {
+		name,
+		description: "fixture template",
+		content,
+		sourceInfo: createSyntheticSourceInfo(`/tmp/${name}.md`, { source: "local" }),
+		filePath: `/tmp/${name}.md`,
+	};
+}
+
+function normalizeUserContent(content: string | (TextContent | ImageContent)[] | undefined): string | null {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return null;
+	return content
+		.filter((part): part is TextContent => part.type === "text")
+		.map((part) => part.text)
+		.join("\n");
+}
+
+type BeforeStartState = {
+	messages: BeforeAgentStartEventResult["message"][];
+	systemPrompt: string | undefined;
+	triggers: unknown[];
+};
+
+class FakeAgentSession {
+	_steeringMessages: string[] = [];
+	_followUpMessages: string[] = [];
+	_entryIdsByMessage = new WeakMap<object, string>();
+	isIdle = true;
+	isCompacting = false;
+	model = undefined;
+	extensionRunner: {
+		runtime: {
+			sendMessage: (message: unknown, options?: unknown) => void;
+			sendUserMessage: (content: unknown, options?: unknown) => void;
+			appendEntry: (customType: string, data?: unknown) => void;
+		};
+		emitError: ReturnType<typeof vi.fn>;
+		emit: ReturnType<typeof vi.fn>;
+		emitToolCall: ReturnType<typeof vi.fn>;
+		emitToolResult: ReturnType<typeof vi.fn>;
+		getCommand: ReturnType<typeof vi.fn>;
+		createCommandContext: ReturnType<typeof vi.fn>;
+		emitBeforeAgentStart: ReturnType<typeof vi.fn>;
+		hasHandlers: (eventType: string) => boolean;
+		emitInput: (
+			text: string,
+			images: ImageContent[] | undefined,
+			source: string,
+			streamingBehavior?: "steer" | "followUp",
+		) => Promise<
+			{ action: "handled" } | { action: "continue" } | { action: "transform"; text: string; images?: ImageContent[] }
+		>;
+		hasUI: () => boolean;
+		getUIContext: () => { notify: ReturnType<typeof vi.fn> };
+	};
+	promptTemplates: readonly PromptTemplate[];
+	_emit = vi.fn();
+	_emitQueueUpdate = vi.fn();
+	_handleAgentEvent = vi.fn(async (_event: unknown) => undefined);
+	_tryExecuteExtensionCommand = vi.fn(async (_text: string) => false);
+	_runInputHandlers = vi.fn(async (text: string) => ({
+		text,
+		images: undefined as ImageContent[] | undefined,
+	}));
+	dispose = vi.fn(async () => undefined);
+	sessionManager = h.sessionManager;
+
+	constructor(runner: FakeAgentSession["extensionRunner"], templates: readonly PromptTemplate[]) {
+		this.extensionRunner = runner;
+		this.promptTemplates = templates;
+	}
+
+	_refreshToolRegistry(): void {}
+
+	getActiveToolNames(): string[] {
+		return [];
+	}
+
+	getAllTools(): [] {
+		return [];
+	}
+
+	getToolDefinition(): undefined {
+		return undefined;
+	}
+
+	getContextUsage(): undefined {
+		return undefined;
+	}
+
+	abort(): void {}
+}
+
+async function setupFacade(): Promise<{
+	created: DurableTuiSession;
+	root: {
+		submit: ReturnType<typeof vi.fn>;
+	};
+	submitted: SubmissionDraft[];
+	session: AgentSession;
+	runner: FakeAgentSession["extensionRunner"];
+	beforeStart: BeforeStartState;
+	notify: ReturnType<typeof vi.fn>;
+	emitError: ReturnType<typeof vi.fn>;
+	skills: Skill[];
+	templates: PromptTemplate[];
+	sessionManager: {
+		appendCustomMessageEntry: ReturnType<typeof vi.fn>;
+	};
+	emit: ReturnType<typeof vi.fn>;
+}> {
+	const templates: PromptTemplate[] = [];
+	const skills: Skill[] = [];
+	const beforeStart: BeforeStartState = {
+		messages: [],
+		systemPrompt: undefined,
+		triggers: [],
+	};
+	const notify = vi.fn();
+	const emitError = vi.fn();
+	const runner: FakeAgentSession["extensionRunner"] = {
+		runtime: {
+			sendMessage: vi.fn(),
+			sendUserMessage: vi.fn(),
+			appendEntry: vi.fn(),
+		},
+		emitError,
+		emit: vi.fn(async () => undefined),
+		emitToolCall: vi.fn(async () => undefined),
+		emitToolResult: vi.fn(async () => undefined),
+		getCommand: vi.fn(() => undefined),
+		createCommandContext: vi.fn(() => ({
+			getSystemPromptOptions: () => normalizeBuildSystemPromptOptions({ cwd: h.location.cwd }),
+		})),
+		emitBeforeAgentStart: vi.fn(async (trigger: unknown, options: unknown) => {
+			beforeStart.triggers.push(trigger);
+			const normalized = normalizeBuildSystemPromptOptions(
+				options as Parameters<typeof normalizeBuildSystemPromptOptions>[0],
+			);
+			if (beforeStart.systemPrompt !== undefined) normalized.forceSystemPrompt = beforeStart.systemPrompt;
+			return { messages: beforeStart.messages, systemPromptOptions: normalized };
+		}),
+		hasHandlers: vi.fn(() => false),
+		emitInput: vi.fn(async () => ({ action: "continue" as const })),
+		hasUI: () => true,
+		getUIContext: () => ({ notify }),
+	};
+	const sessionManager = {
+		appendCompaction: vi.fn(() => "entry-1"),
+		appendCustomEntry: vi.fn(() => "custom-1"),
+		appendCustomMessageEntry: vi.fn(() => "custom-message-1"),
+		getEntry: vi.fn(),
+	};
+	h.sessionManager = sessionManager;
+	const session = new FakeAgentSession(runner, templates);
+	const submitted: SubmissionDraft[] = [];
+	const submission = {
+		id: "sub-1",
+		status: vi.fn(async () => ({})),
+		wait: vi.fn(async () => ({})),
+		abort: vi.fn(async () => "aborted" as const),
+	};
+	const root = {
+		id: "conv-1",
+		configure: vi.fn(async () => undefined),
+		agent: vi.fn(async () => ({ model: undefined, thinkingLevel: undefined, tools: [] })),
+		context: vi.fn(async () => ({ entries: [] })),
+		watch: vi.fn(async () => ({ start: vi.fn(), stop: vi.fn(async () => undefined) })),
+		submit: vi.fn(async (draft: SubmissionDraft, _context: Context) => {
+			submitted.push(draft);
+			return submission as unknown as Submission;
+		}),
+		abort: vi.fn(async () => undefined),
+		compact: vi.fn(async () => "task-1"),
+		entries: vi.fn(async () => ({ items: [] })),
+	};
+	const harness = {
+		root: vi.fn(async () => root),
+		close: vi.fn(async () => undefined),
+		resume: vi.fn(),
+	};
+	const services = {
+		cwd: h.location.cwd,
+		agentDir: h.location.directory,
+		modelRuntime: { getModel: vi.fn(() => undefined) },
+		settingsManager: {
+			getRetrySettings: vi.fn(() => ({ maxRetries: 1 })),
+			getCompactionSettings: vi.fn(() => ({})),
+		},
+		resourceLoader: {
+			getSkills: vi.fn(() => ({ skills, diagnostics: [] })),
+			getPrompts: vi.fn(() => ({ prompts: templates, diagnostics: [] })),
+		},
+		diagnostics: [],
+	};
+	h.session = session;
+	h.root = root;
+	h.harness = harness;
+	h.services = services;
+	const created = await createDurableTuiSession({ cwd: h.location.cwd, continueSession: false });
+	createdSessions.push(created);
+	return {
+		created,
+		root,
+		submitted,
+		session: created.session,
+		runner,
+		beforeStart,
+		notify,
+		emitError,
+		skills,
+		templates,
+		sessionManager,
+		emit: session._emit,
+	};
+}
+
+function createSeamHarness(options: { running?: boolean } = {}) {
+	const submitted: SubmissionDraft[] = [];
+	const submission = {
+		id: "sub-1",
+		status: vi.fn(async () => ({})),
+		wait: vi.fn(async () => ({})),
+		abort: vi.fn(async () => "aborted" as const),
+	};
+	const submit = vi.fn(async (draft: SubmissionDraft, _context: Context): Promise<Submission> => {
+		submitted.push(draft);
+		return submission as unknown as Submission;
+	});
+	const emitToolCall = vi.fn(async () => undefined);
+	const emitToolResult = vi.fn(async () => undefined);
+	const runState: DurableFacadeRunState = {
+		running: options.running ?? false,
+		compacting: false,
+		abortRequested: false,
+		runStarts: 0,
+	};
+	const visible = vi.fn((_message: VisibleCustomMessage) => undefined);
+	const deps: DurableRuntimeSeamDeps = {
+		root: { submit } as unknown as DurableRuntimeSeamDeps["root"],
+		context: BACKGROUND_CONTEXT,
+		extensionRunner: { emitToolCall, emitToolResult } as unknown as DurableRuntimeSeamDeps["extensionRunner"],
+		prompt: vi.fn(async () => undefined),
+		runState,
+		steeringMessages: [],
+		followUpMessages: [],
+		emitQueueUpdate: vi.fn(),
+		recordTitle: vi.fn(),
+		pendingQueuedInputs: [],
+		recordVisibleCustomMessage: visible,
+		reportError: vi.fn(),
+	};
+	const seam = createRuntimeSeam(deps);
+	return { seam, submit, submitted, submission, runState, visible };
+}
+
+beforeEach(() => {
+	vi.clearAllMocks();
+});
+
+afterEach(async () => {
+	while (createdSessions.length > 0) {
+		const created = createdSessions.pop();
+		if (created !== undefined) await created.close();
+	}
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe("durable-tui facade prompt: images and expansion", () => {
+	test("passes prompt images into input handlers, durable input content, and before_agent_start", async () => {
+		const { session, root, runner, beforeStart } = await setupFacade();
+		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+
+		await session.prompt("look at this", { images: [image] });
+
+		expect(runner.emitInput).toHaveBeenCalledWith("look at this", [image], "interactive", undefined);
+		expect(root.submit).toHaveBeenCalledWith(
+			{
+				type: "input",
+				content: [{ type: "text", text: "look at this" }, image],
+				whenBusy: "steer",
+			},
+			BACKGROUND_CONTEXT,
+		);
+		expect(beforeStart.triggers[0]).toEqual({
+			messageType: "user",
+			prompt: "look at this",
+			images: [image],
+		});
+	});
+
+	test("expands skill commands before prompt templates and preserves the expanded result", async () => {
+		const { session, submitted, skills, templates } = await setupFacade();
+		const dir = makeTempDir();
+		const skill = makeSkill(dir, "review", "Check the diff.");
+		skills.push(skill);
+		templates.push(makeTemplate("skill:review", "TEMPLATE $ARGUMENTS"));
+
+		await session.prompt("/skill:review src/app.ts");
+
+		expect(
+			normalizeUserContent((submitted[0] as { content?: string | (TextContent | ImageContent)[] }).content),
+		).toBe(
+			`<skill name="review" location="${skill.filePath}">\nReferences are relative to ${dir}.\n\nCheck the diff.\n</skill>\n\nsrc/app.ts`,
+		);
+	});
+
+	test("expands prompt templates for interactive prompts but not for sendUserMessage", async () => {
+		const { session, submitted, templates, runner } = await setupFacade();
+		templates.push(makeTemplate("deploy", "Deploy $1 then $ARGUMENTS"));
+
+		await session.prompt("/deploy alpha beta");
+		expect(submitted[0]).toEqual({
+			type: "input",
+			content: "Deploy alpha then alpha beta",
+			whenBusy: "steer",
+		});
+
+		const before = submitted.length;
+		runner.runtime.sendUserMessage("/deploy alpha beta");
+		await vi.waitFor(() => expect(submitted.length).toBe(before + 1));
+		expect(submitted[before]).toEqual({
+			type: "input",
+			content: "/deploy alpha beta",
+			whenBusy: "steer",
+		});
+		expect(runner.emitError).not.toHaveBeenCalled();
+	});
+
+	test("keeps the original text and reports skill read failures through emitError", async () => {
+		const { session, submitted, skills, emitError } = await setupFacade();
+		const dir = makeTempDir();
+		const broken = makeSkill(dir, "broken");
+		skills.push(broken);
+
+		await session.prompt("/skill:broken arg");
+
+		expect(submitted[0]).toEqual({
+			type: "input",
+			content: "/skill:broken arg",
+			whenBusy: "steer",
+		});
+		expect(emitError).toHaveBeenCalledWith({
+			extensionPath: broken.filePath,
+			event: "skill_expansion",
+			error: expect.any(String),
+		});
+	});
+});
+
+describe("durable-tui facade prompt: before_agent_start", () => {
+	test.each([
+		["display false", false],
+		["display true", true],
+	] as const)("submits a replacement message as a tui.custom-message (%s)", async (_name, display) => {
+		const { session, root, beforeStart } = await setupFacade();
+		beforeStart.messages = [
+			{
+				customType: "ctx.inject",
+				content: "injected context",
+				display,
+			},
+		];
+
+		await session.prompt("ordinary prompt");
+
+		expect(root.submit).toHaveBeenCalledWith(
+			{
+				type: "input",
+				content: "injected context",
+				whenBusy: "steer",
+				entry: {
+					kind: "tui.custom-message",
+					data: { customType: "ctx.inject", display },
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+	});
+
+	test("submits ordinary user input when no before_agent_start message is returned", async () => {
+		const { session, root } = await setupFacade();
+
+		await session.prompt("ordinary prompt");
+
+		expect(root.submit).toHaveBeenCalledWith(
+			{
+				type: "input",
+				content: "ordinary prompt",
+				whenBusy: "steer",
+			},
+			BACKGROUND_CONTEXT,
+		);
+	});
+
+	test("emits before_agent_start for idle steer and followUp triggers too", async () => {
+		const { session, beforeStart, submitted } = await setupFacade();
+
+		expect(await session.steer("steer me")).toBe("queued");
+		expect(await session.followUp("follow me")).toBe("queued");
+
+		expect(beforeStart.triggers).toHaveLength(2);
+		expect(beforeStart.triggers[0]).toEqual({ messageType: "user", prompt: "steer me" });
+		expect(beforeStart.triggers[1]).toEqual({ messageType: "user", prompt: "follow me" });
+		expect(submitted.map((draft) => (draft as { content?: unknown }).content)).toEqual(["steer me", "follow me"]);
+	});
+
+	test("notifies once when a handler systemPrompt override is ignored", async () => {
+		const { session, beforeStart, notify } = await setupFacade();
+		beforeStart.systemPrompt = "handler prompt";
+
+		await session.prompt("one");
+		await session.prompt("two");
+
+		expect(notify).toHaveBeenCalledTimes(1);
+		expect(notify).toHaveBeenCalledWith("before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效", "warning");
+	});
+});
+
+describe("durable-tui facade seam: sendMessage context-only paths", () => {
+	test("idle without triggerTurn writes a model-bearing custom message without starting a run", async () => {
+		const harness = createSeamHarness();
+
+		await harness.seam.sendMessage({ customType: "ctx", content: "remember", display: false });
+
+		expect(harness.submit).toHaveBeenCalledTimes(1);
+		const draft = harness.submitted[0] as {
+			type: string;
+			entry: {
+				kind: string;
+				data: { customType: string; display?: boolean };
+				model?: [{ role: string; content: unknown; timestamp: unknown }];
+			};
+		};
+		expect(draft.type).toBe("write");
+		expect(draft.entry.kind).toBe("tui.custom-message");
+		expect(draft.entry.data).toEqual({ customType: "ctx", display: false });
+		expect(draft.entry.model).toEqual([{ role: "user", content: "remember", timestamp: expect.any(Number) }]);
+		expect(harness.runState.running).toBe(false);
+		expect(harness.submission.wait).not.toHaveBeenCalled();
+		expect(harness.visible).not.toHaveBeenCalled();
+	});
+
+	test("idle display true surfaces the custom message after the durable write", async () => {
+		const harness = createSeamHarness();
+
+		await harness.seam.sendMessage({
+			customType: "ctx",
+			content: "shown",
+			display: true,
+			details: { source: "test" },
+		});
+
+		const draft = harness.submitted[0] as unknown as {
+			entry: { model: [{ timestamp: number }] };
+		};
+		expect(harness.visible).toHaveBeenCalledWith({
+			customType: "ctx",
+			content: "shown",
+			display: true,
+			details: { source: "test" },
+			timestamp: draft.entry.model[0].timestamp,
+		});
+	});
+
+	test("idle nextTurn writes context without starting a run", async () => {
+		const harness = createSeamHarness();
+
+		await harness.seam.sendMessage({ customType: "ctx", content: "next turn" }, { deliverAs: "nextTurn" });
+
+		expect((harness.submitted[0] as { type: string }).type).toBe("write");
+		expect(harness.submitted[0]).toMatchObject({
+			type: "write",
+			entry: {
+				kind: "tui.custom-message",
+				data: { customType: "ctx" },
+				model: [{ role: "user", content: "next turn", timestamp: expect.any(Number) }],
+			},
+		});
+		expect(harness.runState.running).toBe(false);
+	});
+
+	test("busy triggerTurn false writes a queued context message instead of steering", async () => {
+		const harness = createSeamHarness({ running: true });
+
+		await harness.seam.sendMessage({ customType: "ctx", content: "delayed", display: true }, { triggerTurn: false });
+
+		expect(harness.submit).toHaveBeenCalledTimes(1);
+		expect(harness.submitted[0]).toEqual({
+			type: "write",
+			entry: {
+				kind: "tui.custom-message",
+				data: { customType: "ctx", display: true },
+				model: [{ role: "user", content: "delayed", timestamp: expect.any(Number) }],
+			},
+		});
+		expect(harness.runState.running).toBe(true);
+		expect(harness.submission.wait).not.toHaveBeenCalled();
+		expect(harness.visible).not.toHaveBeenCalled();
+	});
+	test("idle display true sendMessage appends the in-memory session entry and emits message events", async () => {
+		const { runner, sessionManager, emit } = await setupFacade();
+
+		runner.runtime.sendMessage({ customType: "ctx", content: "shown", display: true });
+
+		await vi.waitFor(() => expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1));
+		expect(sessionManager.appendCustomMessageEntry).toHaveBeenCalledWith("ctx", "shown", true, undefined);
+		const eventMessage = {
+			role: "custom",
+			customType: "ctx",
+			content: "shown",
+			display: true,
+			timestamp: expect.any(Number),
+		};
+		expect(emit).toHaveBeenNthCalledWith(1, { type: "message_start", message: eventMessage });
+		expect(emit).toHaveBeenNthCalledWith(2, { type: "message_end", message: eventMessage });
+	});
+});
+
+describe("durable-tui facade tool bridge wiring", () => {
+	test("passes seam tool hooks to createStableToolBridge", async () => {
+		const { runner } = await setupFacade();
+		const bridgeCalls = vi.mocked(createStableToolBridge).mock.calls;
+		const options = bridgeCalls.at(-1)?.[0];
+		if (options?.hooks === undefined) throw new Error("tool bridge hooks missing");
+		expect(options.hooks.emitToolCall).toBeTypeOf("function");
+		expect(options.hooks.emitToolResult).toBeTypeOf("function");
+
+		await options.hooks.emitToolCall({
+			toolCallId: "call-1",
+			toolName: "echo",
+			input: { text: "hi" },
+		});
+		expect(runner.emitToolCall).toHaveBeenCalledWith({
+			type: "tool_call",
+			toolName: "echo",
+			toolCallId: "call-1",
+			input: { text: "hi" },
+		});
+
+		const result: ToolExecutionResult = { output: [{ type: "text", text: "ok" }], isError: false };
+		await options.hooks.emitToolResult({ toolCallId: "call-1", toolName: "echo", input: {} }, result);
+		expect(runner.emitToolResult).toHaveBeenCalledWith({
+			type: "tool_result",
+			toolName: "echo",
+			toolCallId: "call-1",
+			input: {},
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			usage: undefined,
+		});
+	});
+});

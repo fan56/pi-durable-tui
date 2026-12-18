@@ -49,7 +49,9 @@ import type { AgentSessionServices } from "../../core/agent-session-services.ts"
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../core/agent-session-services.ts";
 import type { CompactionResult } from "../../core/compaction/compaction.ts";
 import { prepareCompaction } from "../../core/compaction/compaction.ts";
+import type { ExtensionRunner } from "../../core/extensions/runner.ts";
 import type {
+	InputSource,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolDefinition,
@@ -57,6 +59,7 @@ import type {
 	ToolResultEvent,
 	ToolResultEventResult,
 } from "../../core/extensions/types.ts";
+import type { CustomMessage } from "../../core/messages.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
@@ -69,6 +72,13 @@ import {
 	findInitialAgentModel,
 } from "./harness-setup.ts";
 import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-session.ts";
+import {
+	type BeforeAgentStartMessage,
+	expandPromptTemplate,
+	expandSkillCommand,
+	type PromptTrigger,
+	runBeforeAgentStart,
+} from "./prompt-parity.ts";
 import { selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
@@ -228,15 +238,74 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			runStarts: 0,
 		};
 		const pendingQueuedInputs: QueuedInput[] = [];
-		let seam!: DurableRuntimeSeam;
-		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
-			if (promptOptions?.images !== undefined && promptOptions.images.length > 0) {
-				throw new Error("durable-tui: images are not supported yet (upstream tools/read limitation)");
+		let seam!: DurableFacadeSeam;
+		let systemPromptIgnoredNotified = false;
+		const notifySystemPromptIgnored = (): void => {
+			if (systemPromptIgnoredNotified) return;
+			systemPromptIgnoredNotified = true;
+			const message = "before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效";
+			const runner = session.extensionRunner;
+			if (typeof runner.hasUI === "function" && runner.hasUI()) {
+				runner.getUIContext().notify(message, "warning");
+			} else {
+				console.error(`[durable-tui] ${message}`);
 			}
+		};
+		const expandInputText = (text: string, expand: boolean): string => {
+			if (!expand) return text;
+			const skills =
+				typeof services.resourceLoader.getSkills === "function" ? services.resourceLoader.getSkills().skills : [];
+			let expanded = expandSkillCommand(skills, text, (extensionPath, error) => {
+				session.extensionRunner.emitError({ extensionPath, event: "skill_expansion", error });
+			});
+			expanded = expandPromptTemplate(session.promptTemplates ?? [], expanded);
+			return expanded;
+		};
+		const runBeforeStart = async (
+			trigger: PromptTrigger,
+			prompt: string,
+			images: ImageContent[] | undefined,
+		): Promise<{ message: BeforeAgentStartMessage | undefined } | undefined> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.emitBeforeAgentStart !== "function") return undefined;
+			const systemPromptOptions =
+				typeof runner.createCommandContext === "function"
+					? session.extensionRunner.createCommandContext().getSystemPromptOptions()
+					: { cwd: location.cwd };
+			const outcome = await runBeforeAgentStart(session.extensionRunner, {
+				trigger,
+				prompt,
+				...(images === undefined ? {} : { images }),
+				systemPromptOptions,
+			});
+			if (outcome.systemPromptIgnored) notifySystemPromptIgnored();
+			return { message: outcome.message };
+		};
+		const customMessageEntry = (message: BeforeAgentStartMessage): InputEntry => ({
+			kind: "tui.custom-message",
+			data: { customType: message.customType, display: message.display === true },
+		});
+		const runInputHandlers = async (
+			text: string,
+			images: ImageContent[] | undefined,
+			source: InputSource,
+			streamingBehavior?: "steer" | "followUp",
+		): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> => {
+			const runner = session.extensionRunner as Partial<ExtensionRunner>;
+			if (typeof runner.hasHandlers !== "function" || typeof runner.emitInput !== "function") {
+				return internals.runInputHandlers(text, source, streamingBehavior);
+			}
+			if (!runner.hasHandlers("input")) return { text, images };
+			const result = await runner.emitInput(text, images, source, streamingBehavior);
+			if (result.action === "handled") return undefined;
+			if (result.action === "transform") return { text: result.text, images: result.images ?? images };
+			return { text, images };
+		};
+		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
+			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
 			// Extension commands ("/name args") execute immediately, exactly
 			// like the base prompt path (e.g. /mcp from the MCP manager).
-			// `expandPromptTemplates: false` disables the dispatch, as in base.
-			if (text.startsWith("/") && promptOptions?.expandPromptTemplates !== false) {
+			if (text.startsWith("/") && expandPromptTemplates) {
 				const handled = await internals.tryExecuteExtensionCommand(text);
 				if (handled) return;
 			}
@@ -247,13 +316,34 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 			// Host-synthesized input events (ticket 009 resolution 5): run
 			// extension input handlers exactly like the base prompt path.
-			const handled = await internals.runInputHandlers(
+			const handled = await runInputHandlers(
 				text,
+				promptOptions?.images,
 				promptOptions?.source ?? "interactive",
-				promptOptions?.streamingBehavior,
+				runState.running ? promptOptions?.streamingBehavior : undefined,
 			);
 			if (handled === undefined) return;
-			await seam.submitInput({ text: handled.text, whenBusy: promptOptions?.streamingBehavior });
+			const expandedText = expandInputText(handled.text, expandPromptTemplates);
+			const images = handled.images ?? promptOptions?.images;
+			if (!runState.running) {
+				const outcome = await runBeforeStart("prompt", expandedText, images);
+				if (outcome?.message !== undefined) {
+					await seam.submitInputWithEntry({
+						content: outcome.message.content ?? [],
+						text: expandedText,
+						...(promptOptions?.streamingBehavior === undefined
+							? {}
+							: { whenBusy: promptOptions.streamingBehavior }),
+						entry: customMessageEntry(outcome.message),
+					});
+					return;
+				}
+			}
+			await seam.submitInput({
+				text: expandedText,
+				...(images === undefined ? {} : { images }),
+				whenBusy: promptOptions?.streamingBehavior,
+			});
 		};
 		seam = createRuntimeSeam({
 			root,
@@ -266,6 +356,24 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			emitQueueUpdate: () => internals.emitQueueUpdate(),
 			recordTitle,
 			pendingQueuedInputs,
+			recordVisibleCustomMessage: (message) => {
+				sessionManager.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+				);
+				const eventMessage: CustomMessage = {
+					role: "custom",
+					customType: message.customType,
+					content: message.content,
+					display: message.display,
+					...(message.details === undefined ? {} : { details: message.details }),
+					timestamp: message.timestamp,
+				};
+				internals.emitSessionEvent({ type: "message_start", message: eventMessage });
+				internals.emitSessionEvent({ type: "message_end", message: eventMessage });
+			},
 			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
 		});
 		if (!internals.bindRuntimeSeam(seam)) {
@@ -275,7 +383,15 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// v0.2 tool bridge: mirror every ACTIVE bridged stable tool (the
 		// built-in MCP extension's tools are the target case) into the durable
 		// registry, and forward durable tool calls as stable tool_call events.
-		const toolBridge = createStableToolBridge({ session, registry, cwd: location.cwd });
+		const toolBridge = createStableToolBridge({
+			session,
+			registry,
+			cwd: location.cwd,
+			hooks: {
+				emitToolCall: seam.emitToolCall.bind(seam),
+				emitToolResult: seam.emitToolResult.bind(seam),
+			},
+		});
 		internals.onToolRegistryRefresh(() => toolBridge.sync());
 		/** Re-sync the mirror; the active-set key gates redundant reinstalls. */
 		let lastSyncedActiveKey = "";
@@ -455,16 +571,60 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			prompt: promptOverride,
 			steer: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
-				const handled = await internals.runInputHandlers(text, "interactive", "steer");
+				const handled = await runInputHandlers(
+					text,
+					undefined,
+					"interactive",
+					runState.running ? "steer" : undefined,
+				);
 				if (handled === undefined) return "handled";
-				await seam.submitInput({ text: handled.text, whenBusy: "steer" });
+				const expandedText = expandInputText(handled.text, true);
+				if (!runState.running) {
+					const outcome = await runBeforeStart("steer", expandedText, handled.images);
+					if (outcome?.message !== undefined) {
+						await seam.submitInputWithEntry({
+							content: outcome.message.content ?? [],
+							text: expandedText,
+							whenBusy: "steer",
+							entry: customMessageEntry(outcome.message),
+						});
+						return "queued";
+					}
+				}
+				await seam.submitInput({
+					text: expandedText,
+					...(handled.images === undefined ? {} : { images: handled.images }),
+					whenBusy: "steer",
+				});
 				return "queued";
 			},
 			followUp: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
-				const handled = await internals.runInputHandlers(text, "interactive", "followUp");
+				const handled = await runInputHandlers(
+					text,
+					undefined,
+					"interactive",
+					runState.running ? "followUp" : undefined,
+				);
 				if (handled === undefined) return "handled";
-				await seam.submitInput({ text: handled.text, whenBusy: "followUp" });
+				const expandedText = expandInputText(handled.text, true);
+				if (!runState.running) {
+					const outcome = await runBeforeStart("followUp", expandedText, handled.images);
+					if (outcome?.message !== undefined) {
+						await seam.submitInputWithEntry({
+							content: outcome.message.content ?? [],
+							text: expandedText,
+							whenBusy: "followUp",
+							entry: customMessageEntry(outcome.message),
+						});
+						return "queued";
+					}
+				}
+				await seam.submitInput({
+					text: expandedText,
+					...(handled.images === undefined ? {} : { images: handled.images }),
+					whenBusy: "followUp",
+				});
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
@@ -717,18 +877,38 @@ export interface DurableRuntimeSeamDeps {
 	emitQueueUpdate: () => void;
 	recordTitle: (text: string) => void;
 	pendingQueuedInputs: { text: string; submission: Submission | undefined }[];
+	/** Show a display:true custom message in the live session (in-memory append + message events). */
+	recordVisibleCustomMessage?: (message: VisibleCustomMessage) => void;
 	reportError: (message: string, error: unknown) => void;
 }
 
+export type VisibleCustomMessage = {
+	customType: string;
+	content: UserInput;
+	display: boolean;
+	details?: unknown;
+	timestamp: number;
+};
+
 const CUSTOM_MESSAGE_NOT_IMPLEMENTED =
 	"durable-tui: pi.sendMessage without a new run (idle without triggerTurn, or triggerTurn:false) is not implemented yet in durable-tui. Return the message from a before_agent_start handler instead, or pass { triggerTurn: true } to start a run.";
+
+export interface DurableFacadeSeam extends DurableRuntimeSeam {
+	/** Submit an input recorded under `entry` instead of `pi.user` (before_agent_start replacement). */
+	submitInputWithEntry(input: {
+		content: UserInput;
+		text: string;
+		whenBusy?: "steer" | "followUp";
+		entry: InputEntry;
+	}): Promise<void>;
+}
 
 /**
  * Map the seven stable extension-facing entry points onto the durable root
  * conversation (ticket 014 section 4). The compacting/queueing rules mirror
  * the facade prompt override; the tool events map the durable tool hooks.
  */
-export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableRuntimeSeam {
+export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSeam {
 	const { root, context, runState } = deps;
 
 	const queueInput = async (
@@ -793,19 +973,46 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableRuntimeS
 		return whenBusy ?? "steer";
 	};
 
+	const submitPreparedInput = async (
+		content: UserInput,
+		text: string,
+		whenBusy: "steer" | "followUp" | undefined,
+		entry: InputEntry | undefined,
+	): Promise<void> => {
+		if (runState.compacting) {
+			throw new Error(
+				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+			);
+		}
+		if (runState.running) {
+			await queueInput(content, text, resolveWhenBusy(whenBusy), entry, true);
+			return;
+		}
+		await submitIdle(content, text, entry, true);
+	};
+
+	const writeContextMessage = async (data: JsonObject, content: UserInput): Promise<number> => {
+		const timestamp = Date.now();
+		await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data,
+					model: [{ role: "user", content, timestamp }],
+				},
+			},
+			context,
+		);
+		return timestamp;
+	};
+
 	return {
 		async submitInput(input) {
-			const content = buildInputContent(input.text, input.images);
-			if (runState.compacting) {
-				throw new Error(
-					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-				);
-			}
-			if (runState.running) {
-				await queueInput(content, input.text, resolveWhenBusy(input.whenBusy), undefined, true);
-				return;
-			}
-			await submitIdle(content, input.text, undefined, true);
+			await submitPreparedInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined);
+		},
+		async submitInputWithEntry(input) {
+			await submitPreparedInput(input.content, input.text, input.whenBusy, input.entry);
 		},
 		async submitWrite(entry) {
 			if (entry.kind.startsWith("pi.")) {
@@ -897,21 +1104,44 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableRuntimeS
 		async sendMessage(message, options) {
 			const { text, images } = splitContent(message.content);
 			const content = buildInputContent(text, images);
-			const entry: InputEntry = {
-				kind: "tui.custom-message",
-				data: {
-					customType: message.customType,
-					...(message.display === undefined ? {} : { display: message.display }),
-				},
+			const data: JsonObject = {
+				customType: message.customType,
+				...(message.display === undefined ? {} : { display: message.display }),
+			};
+			const entry: InputEntry = { kind: "tui.custom-message", data };
+			const requireCustomMessageChannel = (): void => {
+				// Context-only messages surface through the facade session bridge.
+				if (deps.recordVisibleCustomMessage === undefined) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
 			};
 			if (runState.running) {
-				if (options?.triggerTurn === false) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
+				if (options?.triggerTurn === false) {
+					requireCustomMessageChannel();
+					// Busy context-only message: durable queues the write in the
+					// inbox and places it at the next boundary, so the same run's
+					// later generations see it. A display:true record surfaces
+					// through the event adapter once that entry lands.
+					await writeContextMessage(data, content);
+					return;
+				}
 				const behavior =
 					options?.deliverAs === "followUp" || options?.deliverAs === "nextTurn" ? "followUp" : "steer";
 				await queueInput(content, text, behavior, entry, false);
 				return;
 			}
-			if (options?.triggerTurn !== true) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
+			if (options?.triggerTurn !== true || options?.deliverAs === "nextTurn") {
+				requireCustomMessageChannel();
+				const timestamp = await writeContextMessage(data, content);
+				if (message.display === true) {
+					deps.recordVisibleCustomMessage?.({
+						customType: message.customType,
+						content,
+						display: true,
+						...(message.details === undefined ? {} : { details: message.details }),
+						timestamp,
+					});
+				}
+				return;
+			}
 			await submitIdle(content, text, entry, false);
 		},
 	};
