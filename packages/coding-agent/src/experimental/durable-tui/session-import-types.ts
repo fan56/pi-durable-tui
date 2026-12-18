@@ -225,6 +225,8 @@ export interface DurableTuiCurrentSession {
 	close(): Promise<void>;
 	/** Live facade active entries in `root.context(context).entries` order (WP7a). */
 	activeEntries(): Promise<EntryRecord[]>;
+	/** Resolve an in-memory session entry id back to its durable entry id (fork selector). */
+	durableEntryIdFor?(sessionEntryId: string): EntryId | undefined;
 	/** Live facade current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
 }
@@ -272,6 +274,8 @@ export interface DurableTuiSessionFacadeAdditions {
 	conversationId: number;
 	/** Current active entries in `root.context(context).entries` order (WP7a). */
 	activeEntries(): Promise<EntryRecord[]>;
+	/** Resolve an in-memory session entry id back to its durable entry id (fork selector). */
+	durableEntryIdFor?(sessionEntryId: string): EntryId | undefined;
 	/** Current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
 }

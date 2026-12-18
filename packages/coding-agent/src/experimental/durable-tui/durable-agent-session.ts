@@ -28,6 +28,7 @@ import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	Conversation,
 	ConversationView,
+	EntryId,
 	EntryRecord,
 	InputEntry,
 	JsonObject,
@@ -259,6 +260,13 @@ export async function createDurableTuiSession(
 		// first watch frame lands after the caller's first prompt.
 		const snapshotEntries = (await root.context(context)).entries;
 		const durableIdToSessionId = new Map<string, string>();
+		const sessionIdToDurableId = new Map<string, EntryId>();
+		// Durable entry ids are numeric; keep both directions so the TUI fork
+		// selector's in-memory session entry ids resolve back to durable ids.
+		const registerEntryIdPair = (durableId: string, sessionId: string): void => {
+			durableIdToSessionId.set(durableId, sessionId);
+			sessionIdToDurableId.set(sessionId, Number(durableId) as EntryId);
+		};
 		// A new directory with an import plan rebuilds too: the rebuild is what
 		// puts the imported entries into the in-memory transcript.
 		const rebuilt =
@@ -285,7 +293,7 @@ export async function createDurableTuiSession(
 				: SessionManager.inMemory(location.cwd, {}, withRebuiltSessionId(rebuilt.fileEntries, location.id));
 		attachSessionFileIdentity(sessionManager, join(location.directory, SESSION_CARRIER_NAME));
 		if (rebuilt !== undefined) {
-			for (const [durableId, sessionId] of rebuilt.idMap) durableIdToSessionId.set(durableId, sessionId);
+			for (const [durableId, sessionId] of rebuilt.idMap) registerEntryIdPair(durableId, sessionId);
 		}
 
 		const created = await createAgentSessionFromServices({
@@ -764,7 +772,7 @@ export async function createDurableTuiSession(
 					: wrapped.trim();
 			const firstKept = entry.head === undefined ? null : (durableIdToSessionId.get(String(entry.head)) ?? null);
 			const sessionEntryId = sessionManager.appendCompaction(summary, firstKept, tokensBefore);
-			durableIdToSessionId.set(String(entry.id), sessionEntryId);
+			registerEntryIdPair(String(entry.id), sessionEntryId);
 			return {
 				result: { summary, firstKeptEntryId: firstKept ?? "", tokensBefore },
 				sessionEntryId,
@@ -1224,7 +1232,7 @@ export async function createDurableTuiSession(
 						if (durable !== undefined) {
 							const sessionId = internals.sessionEntryIdOf(event.message);
 							if (sessionId !== undefined) {
-								durableIdToSessionId.set(String(durable.id), sessionId);
+								registerEntryIdPair(String(durable.id), sessionId);
 							}
 						}
 						refreshSessionContext();
@@ -1708,6 +1716,7 @@ export async function createDurableTuiSession(
 			cwd: location.cwd,
 			conversationId: Number(root.id),
 			activeEntries: async (): Promise<EntryRecord[]> => [...(await root.context(context)).entries],
+			durableEntryIdFor: (sessionEntryId: string): EntryId | undefined => sessionIdToDurableId.get(sessionEntryId),
 			agentConfig: async (): Promise<SeedAgentConfig> => {
 				const agent = await root.agent(context);
 				const thinkingLevel = agent.thinkingLevel as string | undefined;

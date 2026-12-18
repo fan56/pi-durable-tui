@@ -67,6 +67,7 @@ const h = vi.hoisted(() => ({
 		| undefined,
 	events: [] as string[],
 	afterWrite: undefined as (() => void) | undefined,
+	watchCallback: undefined as ((call: unknown) => void) | undefined,
 	registry: {
 		install: vi.fn(),
 		subscribe: vi.fn(),
@@ -169,7 +170,16 @@ class FakeAgentSession {
 	sessionManager: SessionManager;
 	_emit = vi.fn();
 	_emitQueueUpdate = vi.fn();
-	_handleAgentEvent = vi.fn(async (_event: unknown) => undefined);
+	_entryCount = 0;
+	_handleAgentEvent = vi.fn(async (event: unknown) => {
+		if (typeof event === "object" && event !== null && (event as { type?: unknown }).type === "message_end") {
+			const message = (event as { message?: unknown }).message;
+			if (typeof message === "object" && message !== null) {
+				this._entryCount++;
+				this._entryIdsByMessage.set(message, `live-session-${this._entryCount}`);
+			}
+		}
+	});
 	_tryExecuteExtensionCommand = vi.fn(async (_text: string) => false);
 	_runInputHandlers = vi.fn(async (text: string) => ({ text, images: undefined }));
 	extensionRunner: {
@@ -343,7 +353,9 @@ function setupSession(options: { location: TuiSessionLocation; rootId?: number; 
 			},
 		),
 		watch: vi.fn(async () => ({
-			start: vi.fn(),
+			start: vi.fn((callback: (call: unknown) => void) => {
+				h.watchCallback = callback;
+			}),
 			stop: vi.fn(async () => undefined),
 		})),
 		submit: vi.fn(async (_draft: SubmissionDraft, _context: Context) => ({}) as unknown as Submission),
@@ -479,6 +491,7 @@ beforeEach(() => {
 	h.events = [];
 	h.sessionOptions = undefined;
 	h.afterWrite = undefined;
+	h.watchCallback = undefined;
 });
 
 afterEach(async () => {
@@ -541,6 +554,29 @@ describe("durable-tui facade session identity", () => {
 		expect(a.session.sessionManager.getSessionId()).not.toBe(b.session.sessionManager.getSessionId());
 		expect(a.session.sessionManager.getSessionFile()).toBe(join(base, SESSION_ID_A, "carrier.jsonl"));
 		expect(b.session.sessionManager.getSessionFile()).toBe(join(base, SESSION_ID_B, "carrier.jsonl"));
+	});
+
+	test("durableEntryIdFor resolves rebuilt transcript entries and rejects unknown ids", async () => {
+		const base = makeTempDir();
+		const location = makeLocation(base, SESSION_ID_A, false);
+		const created = await openFacade(location, [userEntry()]);
+
+		expect(created.session.sessionManager.getBranch().map((entry) => entry.id)).toEqual(["1"]);
+		expect(created.durableEntryIdFor("1")).toBe(1);
+		expect(created.durableEntryIdFor("missing")).toBeUndefined();
+	});
+
+	test("durableEntryIdFor translates live session entry ids back to durable ids", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const created = await openFacade(location);
+		const callback = h.watchCallback;
+		if (callback === undefined) throw new Error("watch callback not captured");
+
+		h.rootEntries.push(userEntry());
+		callback({ kind: "value", value: { ...fakeContextView(h.rootEntries), docs: {} } });
+
+		await vi.waitFor(() => expect(created.durableEntryIdFor("live-session-1")).toBe(1));
+		expect(created.durableEntryIdFor("missing")).toBeUndefined();
 	});
 
 	test("pi-topic-memory's subagent gate passes on a durable facade session", async () => {
