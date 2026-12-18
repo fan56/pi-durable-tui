@@ -9,12 +9,20 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import type { CompactionReason, Conversation, EntryRecord, ModelRef, ToolDiagnostic } from "@earendil-works/pi-durable";
+import type {
+	CompactionReason,
+	Conversation,
+	EntryId,
+	EntryRecord,
+	ModelRef,
+	ToolDiagnostic,
+} from "@earendil-works/pi-durable";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
 import type { SessionStartEvent } from "../../core/extensions/types.ts";
-import type { SessionManager } from "../../core/session-manager.ts";
+import type { SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import type { DurableTuiSession, DurableTuiSessionOptions } from "./durable-agent-session.ts";
+import type { MapEntryContext } from "./session-import-plan.ts";
 import type { TuiSessionSummary } from "./session-meta.ts";
 
 /** Import input: a JSONL path for pre-flight, or the opened factory manager. */
@@ -275,8 +283,30 @@ export type CreateDurableTuiSessionFn = (options: DurableTuiSessionFacadeOptions
 /** `planImport(source)` — pure, read-only (WP2b). */
 export type PlanImportFn = (source: ImportSource) => ImportPlan;
 
+/** Planner collaborators injected into `planImport` (WP2a). */
+export interface PlanImportDeps {
+	mapEntry(entry: SessionEntry, context: MapEntryContext): ImportEntry | SkipReason | undefined;
+	extractName(path: readonly SessionEntry[]): string | undefined;
+	extractTitle(path: readonly SessionEntry[]): string | undefined;
+	extractSeedAgent(path: readonly SessionEntry[]): SeedAgentConfig | undefined;
+}
+
+/** New ids assigned by one import write, in plan order (WP3). */
+export interface ImportWriteResult {
+	/** One new durable entry id per `plan.entries` index. */
+	readonly entryIds: readonly EntryId[];
+	/** New id of the trailing compaction marker, when the plan has one. */
+	readonly compactionId?: EntryId;
+	/** Resolved head target of the compaction marker. */
+	readonly compactionHead?: EntryId | "self";
+}
+
 /** Single commit; all-or-nothing (WP3). */
-export type WriteImportPlanFn = (conversation: Conversation, plan: ImportPlan, context: Context) => Promise<void>;
+export type WriteImportPlanFn = (
+	conversation: Conversation,
+	plan: ImportPlan,
+	context: Context,
+) => Promise<ImportWriteResult>;
 
 /** Throws on mismatch; the facade failure path cleans up (WP3). */
 export type VerifyImportFn = (conversation: Conversation, plan: ImportPlan, context: Context) => Promise<void>;
@@ -287,8 +317,41 @@ export type PlanForkFn = (viewEntries: readonly EntryRecord[], cutEntryId: strin
 /** Scan the per-cwd root sidecars for an importedFrom.contentHash match (WP5). */
 export type FindImportedByHashFn = (root: string, contentHash: string) => Promise<TuiSessionSummary | undefined>;
 
+export type RemoveImportCopyReason =
+	| "empty-path"
+	| "destination-existed"
+	| "unregistered-path"
+	| "source-file"
+	| "remove-failed";
+
+/** Outcome of one /import copy cleanup attempt (§4.1.6, WP6a). */
+export interface RemoveImportCopyResult {
+	removed: boolean;
+	reason?: RemoveImportCopyReason;
+	path?: string;
+	error?: string;
+}
+
+export interface RemoveImportCopyOptions {
+	/** Registered copy path; cleanup is skipped when it differs from `targetPath`. */
+	registeredPath?: string;
+	/** User source file; cleanup is skipped when it resolves to `targetPath`. */
+	sourcePath?: string;
+}
+
 /** Delete an /import copy under the three guards (§4.1.6, WP6a). */
-export type RemoveImportCopyFn = (targetPath: string, destinationExistedBefore: boolean) => Promise<void>;
+export type RemoveImportCopyFn = (
+	targetPath: string | undefined,
+	destinationExistedBefore: boolean,
+	options?: RemoveImportCopyOptions,
+) => Promise<RemoveImportCopyResult>;
+
+/** Fork planner inputs and structured result (WP3b). */
+export type { ForkPlanDeps, ForkPlanResult } from "./session-fork-plan.ts";
+/** Per-entry mapping outcome (WP2a): draft, counted skip, or ignored state record. */
+export type { MapEntryResult } from "./session-import-mapping.ts";
+/** Planner context type of `PlanImportDeps` (WP2b). */
+export type { MapEntryContext } from "./session-import-plan.ts";
 
 /**
  * Switch-host factory dependencies (WP6b). derived: not spelled out in ticket 016;

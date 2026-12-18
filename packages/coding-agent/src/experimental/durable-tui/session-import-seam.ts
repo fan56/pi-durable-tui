@@ -4,7 +4,19 @@
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { SessionStartEvent } from "../../core/extensions/types.ts";
-import type { DurableTuiSeam, PendingSwitch, PendingSwitchStore } from "./session-import-types.ts";
+import type {
+	DurableTuiSeam,
+	PendingSwitch,
+	PendingSwitchStore,
+	RemoveImportCopyOptions,
+	RemoveImportCopyResult,
+} from "./session-import-types.ts";
+
+export type {
+	RemoveImportCopyOptions,
+	RemoveImportCopyReason,
+	RemoveImportCopyResult,
+} from "./session-import-types.ts";
 
 interface SeamHost {
 	__durableTui?: Partial<DurableTuiSeam>;
@@ -77,30 +89,6 @@ export function matchesPendingSwitch(
 	if (reason !== "resume") return false;
 	if (sessionFile === undefined || sessionFile === "") return false;
 	return resolve(token.targetPath) === resolve(sessionFile);
-}
-
-export type RemoveImportCopyReason =
-	| "empty-path"
-	| "destination-existed"
-	| "unregistered-path"
-	| "source-file"
-	| "remove-failed";
-
-export interface RemoveImportCopyResult {
-	removed: boolean;
-	reason?: RemoveImportCopyReason;
-	path?: string;
-	error?: string;
-}
-
-export interface RemoveImportCopyOptions {
-	/**
-	 * Registered copy path (from the import token). Cleanup is skipped when it
-	 * differs from `targetPath`; defaults to `targetPath` for the contract call.
-	 */
-	registeredPath?: string;
-	/** User source file; cleanup is skipped when it resolves to `targetPath`. */
-	sourcePath?: string;
 }
 
 /**

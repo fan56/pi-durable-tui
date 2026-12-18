@@ -25,10 +25,12 @@ import type {
 	ImportPlan,
 	ImportSource,
 	ImportSourceMeta,
+	PlanImportDeps,
 	PlanImportFn,
 	SeedAgentConfig,
 	SkipReason,
 } from "./session-import-types.ts";
+export type { PlanImportDeps };
 
 /** Per-entry mapping context for the injected WP2a mapper. */
 export interface MapEntryContext {
@@ -38,19 +40,6 @@ export interface MapEntryContext {
 	readonly index: number;
 	/** True when the entry lies in the retained segment. */
 	readonly inKeptSegment: boolean;
-}
-
-/**
- * Injected collaborators (WP2a owns the per-entry mapping rules and
- * name/title/seedAgent extraction). `mapEntry` returns a draft to append, a
- * skip reason to count, or undefined for an entry that is neither written nor
- * counted (model/thinking/session_info records, applied context edits).
- */
-export interface PlanImportDeps {
-	mapEntry(entry: SessionEntry, context: MapEntryContext): ImportEntry | SkipReason | undefined;
-	extractName(path: readonly SessionEntry[]): string | undefined;
-	extractTitle(path: readonly SessionEntry[]): string | undefined;
-	extractSeedAgent(path: readonly SessionEntry[]): SeedAgentConfig | undefined;
 }
 
 interface LoadedSource {

@@ -14,17 +14,14 @@ import type {
 	EntryRecord,
 } from "@earendil-works/pi-durable";
 import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX } from "../../core/messages.ts";
-import type { ImportCompactionPlan, ImportEntry, ImportEntryEdit, ImportPlan } from "./session-import-types.ts";
-
-/** New ids assigned by one write, in plan order. */
-export interface ImportWriteResult {
-	/** One new durable entry id per `plan.entries` index. */
-	readonly entryIds: readonly EntryId[];
-	/** New id of the trailing compaction marker, when the plan has one. */
-	readonly compactionId?: EntryId;
-	/** Resolved head target of the compaction marker. */
-	readonly compactionHead?: EntryId | "self";
-}
+import type {
+	ImportCompactionPlan,
+	ImportEntry,
+	ImportEntryEdit,
+	ImportPlan,
+	ImportWriteResult,
+} from "./session-import-types.ts";
+export type { ImportWriteResult };
 
 /** One structured mismatch found by `verifyImport`. */
 export type ImportVerifyIssue =
