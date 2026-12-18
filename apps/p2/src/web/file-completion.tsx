@@ -4,8 +4,8 @@
 // apply, arrows move and Escape closes, ahead of send and stop. Keys during IME composition are ignored and the popover
 // never opens mid-composition. `@pi` (chat mode's agent mention) is never completed as a file; in chat mode a
 // synthetic "@pi — mention Pi" item comes first.
-import { BACKGROUND_CONTEXT } from "@p2/app/v1";
-import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import {
 	applyFileCompletion,
 	atItems,
@@ -22,8 +22,11 @@ import {
 } from "../runtime/completion.ts";
 import { FileIndex } from "../runtime/file-index.ts";
 import { useObject, useStatus } from "../runtime/web.tsx";
+import type { DraftInput } from "./composer-state.tsx";
 
 const DEBOUNCE_MS = 80;
+/** While the search still walks, the open popover asks again this often (it finds more each time). */
+const WALKING_MS = 250;
 /** The FileIndex reference (it leases the workspace watch) outlives a blur this long. */
 const RELEASE_MS = 30_000;
 
@@ -31,7 +34,7 @@ type Popover = { items: CompletionItem[]; prefix: string; selected: number; hint
 export type FileCompletion = {
 	popover: Popover | undefined;
 	/** Handles the key when completion owns it (call first); true means "consumed". */
-	onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean;
+	onKeyDown(event: KeyboardEvent<HTMLElement>): boolean;
 	/** After every edit or caret move. */
 	update(): void;
 	onFocus(): void;
@@ -42,7 +45,7 @@ export type FileCompletion = {
 };
 
 export function useFileCompletion(
-	textarea: RefObject<HTMLTextAreaElement | null>,
+	textarea: RefObject<DraftInput | null>,
 	setDraft: (text: string) => void,
 	scope: { session: string; conversation: number } | undefined,
 	/** `mention`: the agent's name while chat mode is on, offered first as `@name`. */
@@ -65,7 +68,7 @@ export function useFileCompletion(
 	const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
 	// Re-renders when the index becomes live (or goes), so the arrival below can ask again.
 	const status = useStatus(index);
-	const live = status === "live" && index?.variant === "reader" ? index : undefined;
+	const live = status === "live" ? index : undefined;
 
 	const close = () => {
 		request.current++;
@@ -77,7 +80,7 @@ export function useFileCompletion(
 	const query = (force: boolean): boolean => {
 		const element = textarea.current;
 		if (!element || composing.current) return false;
-		const before = element.value.slice(0, element.selectionStart ?? element.value.length);
+		const before = element.value.slice(0, element.selectionStart);
 		const at = extractAtPrefix(before);
 		const id = ++request.current;
 		clearTimeout(timer.current);
@@ -102,16 +105,26 @@ export function useFileCompletion(
 					.then((result) => {
 						if (id !== request.current) return;
 						const items = [...mention, ...atItems(result.items, { isQuotedPrefix })];
-						setPopover(
-							items.length || result.truncated
+						const hint = !result.complete
+							? "Searching…"
+							: result.truncated
+								? "Partial search: the directory is very large"
+								: undefined;
+						// Asked again for the same token (the walk went on): the selection stays where it was.
+						setPopover((previous) =>
+							items.length || hint
 								? {
 										items,
 										prefix: at,
-										selected: 0,
-										...(result.truncated ? { hint: "Partial index: the directory is very large" } : {}),
+										selected:
+											previous?.prefix === at
+												? Math.max(0, Math.min(previous.selected, items.length - 1))
+												: 0,
+										...(hint ? { hint } : {}),
 									}
 								: undefined,
 						);
+						if (!result.complete) timer.current = setTimeout(() => query(false), WALKING_MS);
 					})
 					.catch(() => id === request.current && setPopover(undefined));
 			}, DEBOUNCE_MS);
@@ -146,7 +159,7 @@ export function useFileCompletion(
 	const apply = (item: CompletionItem, prefix: string): void => {
 		const element = textarea.current;
 		if (!element) return;
-		const cursor = element.selectionStart ?? element.value.length;
+		const cursor = element.selectionStart;
 		const lineStart = element.value.lastIndexOf("\n", cursor - 1) + 1;
 		const lineEnd = element.value.indexOf("\n", cursor);
 		const end = lineEnd === -1 ? element.value.length : lineEnd;
@@ -162,7 +175,7 @@ export function useFileCompletion(
 		});
 	};
 
-	const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
+	const onKeyDown = (event: KeyboardEvent<HTMLElement>): boolean => {
 		if (event.nativeEvent.isComposing || composing.current) return false;
 		if (popover) {
 			const count = popover.items.length;
@@ -227,7 +240,24 @@ export function useFileCompletion(
 	};
 }
 
-/** The popover above the textarea; pointer selection works too (mousedown keeps the textarea focused). */
+/** `text` with the characters at `marks` (UTF-16 offsets, ascending) in `mark` elements, a run of neighbours in one. */
+function Marked({ text, marks }: { text: string; marks: readonly number[] | undefined }) {
+	if (!marks?.length) return text;
+	const parts: ReactNode[] = [];
+	let at = 0;
+	for (let index = 0; index < marks.length; ) {
+		const start = marks[index]!;
+		let end = start + 1;
+		while (marks[++index] === end) end++;
+		if (start > at) parts.push(text.slice(at, start));
+		parts.push(<mark key={start}>{text.slice(start, end)}</mark>);
+		at = end;
+	}
+	if (at < text.length) parts.push(text.slice(at));
+	return parts;
+}
+
+/** The popover above the input; pointer selection works too (mousedown keeps the input focused). */
 export function FileCompletionPopover({ completion }: { completion: FileCompletion }) {
 	const popover = completion.popover;
 	if (!popover) return null;
@@ -245,8 +275,14 @@ export function FileCompletionPopover({ completion }: { completion: FileCompleti
 						completion.choose(index);
 					}}
 				>
-					<span className="file-completion-label">{item.label}</span>
-					{item.description && <span className="file-completion-path">{item.description}</span>}
+					<span className="file-completion-label">
+						<Marked text={item.label} marks={item.labelMarks} />
+					</span>
+					{item.description && (
+						<span className="file-completion-path">
+							<Marked text={item.description} marks={item.descriptionMarks} />
+						</span>
+					)}
 				</div>
 			))}
 			{popover.hint && <div className="file-completion-hint">{popover.hint}</div>}

@@ -14,8 +14,8 @@ import type { Browser } from "./browser.ts";
 /** The fixture's web entry. */
 const MAIN = fileURLToPath(new URL("../fixtures/web/main.ts", import.meta.url));
 
-/** A web plugin contributing the panel `title` and the themes `accent` colours. */
-export function panelPlugin(title: string, accent: string): Record<string, string> {
+/** A web plugin contributing the panel `title` and the dark theme `id` (`test` by default) of `accent` colours. */
+export function panelPlugin(title: string, accent: string, id = "test"): Record<string, string> {
 	const colors = `{ accent: ${JSON.stringify(accent)}, bg: "#000000", fg: "#ffffff", muted: "#888888", error: "#ff0000", warning: "#ffff00", success: "#00ff00" }`;
 	return {
 		"web.ts": [
@@ -23,16 +23,16 @@ export function panelPlugin(title: string, accent: string): Record<string, strin
 			'import { Panels } from "@test/app/v1/web";',
 			"export default defineFacet((_host, self) => {",
 			`\tself.contribute(Panels, ${JSON.stringify(title)});`,
-			`\tself.contribute(Themes, { id: "test", name: "Test", mode: "dark", colors: ${colors} });`,
+			`\tself.contribute(Themes, { id: ${JSON.stringify(id)}, name: ${JSON.stringify(id)}, mode: "dark", colors: ${colors} });`,
 			"});",
 		].join("\n"),
 	};
 }
 
-/** A web entry in a new directory importing the fixture's with `version`: its path. */
-export async function versionedEntry(version: string, dir?: string): Promise<string> {
+/** A web entry in a new directory importing the fixture's with `version` (`start(options)`, a literal): its path. */
+export async function versionedEntry(version: string, dir?: string, options = ""): Promise<string> {
 	const at = dir ?? (await tempDir());
-	const text = `import { start } from ${JSON.stringify(MAIN)};\n(globalThis as Record<string, unknown>).version = ${JSON.stringify(version)};\nstart();\n`;
+	const text = `import { start } from ${JSON.stringify(MAIN)};\n(globalThis as Record<string, unknown>).version = ${JSON.stringify(version)};\nstart(${options});\n`;
 	await writeFile(join(at, "main.ts"), text);
 	return join(at, "main.ts");
 }

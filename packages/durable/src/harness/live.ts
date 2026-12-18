@@ -21,7 +21,8 @@ import type { CompactionReason, CompactionResult, ToolDiagnostic } from "./types
 type SlotProgress = {
 	callId: string;
 	name: string;
-	status: "pending" | "running" | "done";
+	/** `sleeping` or `waiting` while the call is parked (spec suspendable §4.2); a parked slot holds no output. */
+	status: "pending" | "running" | "sleeping" | "waiting" | "done";
 	/** Retained running output and what the bounds dropped. */
 	output?: string;
 	droppedBytes?: number;
@@ -76,8 +77,8 @@ export type CompactionStatus = {
 	/** Whether a generation waits for it: a compaction the generation owns. */
 	blocking: boolean;
 	attempt: number;
-	/** Durable backoff before the next summarization attempt. */
-	retry?: { at: number; error: string };
+	/** Durable backoff before the next summarization attempt: scheduled `from`, due `at`, as `generation.retry`. */
+	retry?: { from: number; at: number; error: string };
 };
 
 /** The newest compaction that failed since a compaction last produced a summary (spec §8.7). */
@@ -154,6 +155,12 @@ export type LiveRun = {
 	 * created: queued items stay queued until they are terminal, and the run then ends without a failure.
 	 */
 	afterRun?: { tasks?: TaskId[] };
+	/**
+	 * Present while tasks an `onYield` hook asked for decide whether the answer stands (spec suspendable §6): the
+	 * answer's entry, which the tasks read, and the tasks. The inputs stay open; every exit but a continuation settles
+	 * them `done` with this answer.
+	 */
+	yield?: { answer: EntryId; tasks: TaskId[] };
 };
 
 /** Built-in live conversation state: run control and presentation of the current generation and tool round. */
@@ -165,8 +172,11 @@ export type LiveState = {
 		attempt: number;
 		/** Committed throttled partial of the in-flight response. */
 		message?: JsonRepresentation<AssistantMessage>;
-		/** Durable backoff before the next attempt. */
-		retry?: { at: number; error: string };
+		/**
+		 * Durable backoff before the next attempt: scheduled `from` (the scheduling commit's `now`), due `at`, so a client
+		 * that joins during it can show how much of it has passed.
+		 */
+		retry?: { from: number; at: number; error: string };
 		/** Provider-side deferred response being polled. */
 		deferred?: { pollAt: number };
 	};
@@ -194,21 +204,30 @@ export type LiveState = {
 
 export const LiveDoc = defineDoc<LiveState>({
 	kind: "pi.live",
-	version: 3,
+	version: 4,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
 	initial: () => ({}),
 	// Version 1 named a compaction's trigger `reason`, in `compactions` and `compactionFailure`. Versions 1 and 2 (as
 	// builds before `run.turns` stored it) may lack `run.turns`: a run in flight across the upgrade counts its turns
-	// from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone.
+	// from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone. Versions 1 to 3 stored a
+	// retry backoff without its start `from`: a pending one gets `from = at`, a backoff of unknown length shown as due.
 	migrate: (value) => {
-		const live = value as { run?: JsonObject; compactions?: JsonObject[]; compactionFailure?: JsonObject };
-		const { run, compactions, compactionFailure } = live;
+		const live = value as {
+			run?: JsonObject;
+			generation?: JsonObject;
+			compactions?: JsonObject[];
+			compactionFailure?: JsonObject;
+		};
+		const { run, generation, compactions, compactionFailure } = live;
 		return {
 			...value,
 			...(run === undefined ? {} : { run: { ...run, turns: typeof run.turns === "number" ? run.turns : 0 } }),
-			...(compactions === undefined ? {} : { compactions: compactions.map(renameReason) }),
+			...(generation === undefined ? {} : { generation: startRetry(generation) }),
+			...(compactions === undefined
+				? {}
+				: { compactions: compactions.map((status) => startRetry(renameReason(status))) }),
 			...(compactionFailure === undefined ? {} : { compactionFailure: renameReason(compactionFailure) }),
 		} as LiveState;
 	},
@@ -226,6 +245,13 @@ export const LiveDoc = defineDoc<LiveState>({
 /** A copy of a version 1 compaction status or failure with `reason` renamed `trigger`, its keys in their order. */
 function renameReason(value: JsonObject): JsonObject {
 	return Object.fromEntries(Object.entries(value).map(([key, field]) => [key === "reason" ? "trigger" : key, field]));
+}
+
+/** A generation or compaction status whose pending retry, stored before version 4, gets `from = at`. */
+function startRetry(value: JsonObject): JsonObject {
+	const retry = value.retry as JsonObject | undefined;
+	if (retry === undefined) return value;
+	return { ...value, retry: { from: retry.at, ...retry } };
 }
 
 /**
@@ -351,9 +377,26 @@ export function failCompactionStatus(live: Draft<LiveState>, taskId: TaskId, err
  * the commit that creates its task, task IDs ascend in commit order, and removal keeps the order.
  */
 export function toolSlot(live: Draft<LiveState>, taskId: TaskId): Draft<ToolSlot | NestedToolSlot> | undefined {
+	return live.tools?.find((each) => each.taskId === taskId) ?? nestedSlot(live, taskId);
+}
+
+/** A tool task's slot in `pi.live`, told apart by whose call it is: a model-issued call's, or a nested call's. */
+export type FoundSlot =
+	| { readonly kind: "model"; readonly slot: Draft<ToolSlot> }
+	| { readonly kind: "nested"; readonly slot: Draft<NestedToolSlot> };
+
+/** The slot of tool task `taskId` with whose call it is, if `pi.live` still lists it (see `toolSlot`). */
+export function findSlot(live: Draft<LiveState>, taskId: TaskId): FoundSlot | undefined {
 	const slot = live.tools?.find((each) => each.taskId === taskId);
-	if (slot !== undefined || live.nestedTools === undefined) return slot;
+	if (slot !== undefined) return { kind: "model", slot };
+	const nested = nestedSlot(live, taskId);
+	return nested === undefined ? undefined : { kind: "nested", slot: nested };
+}
+
+/** The nested slot of tool task `taskId`, by binary search over the ascending task IDs. */
+function nestedSlot(live: Draft<LiveState>, taskId: TaskId): Draft<NestedToolSlot> | undefined {
 	const nested = live.nestedTools;
+	if (nested === undefined) return undefined;
 	let low = 0;
 	let high = nested.length - 1;
 	while (low <= high) {
@@ -389,11 +432,16 @@ export function removeNestedSlots(live: Draft<LiveState>, taskId: TaskId): void 
 
 /** Remove what a tool published while running; its result entry or a rerun replaces it. */
 export function clearProgress(slot: Draft<SlotProgress>): void {
+	clearOutput(slot);
+	delete slot.details;
+	delete slot.diagnostics;
+}
+
+/** Remove a slot's running output only: a parked call, and its next run, keep its details and diagnostics. */
+export function clearOutput(slot: Draft<SlotProgress>): void {
 	delete slot.output;
 	delete slot.droppedBytes;
 	delete slot.droppedLines;
-	delete slot.details;
-	delete slot.diagnostics;
 }
 
 /**
@@ -424,7 +472,7 @@ export async function settleSchedulerOutcome(
 	// and keeps that meaning. Its run ends `aborted`, with the limit as detail, and an aborted compaction is no failure.
 	const detail = outcome.status === "faulted" ? outcome.error.detail : undefined;
 	const cutOff =
-		typeof detail === "object" && detail !== null && "reason" in detail && detail.reason === "restart_limit";
+		typeof detail === "object" && detail !== null && !Array.isArray(detail) && detail.reason === "restart_limit";
 	if (record.kind === COMPACTION_TASK_KIND) {
 		const live = await tx.doc(LiveDoc, record.conversationId);
 		if (cutOff) removeCompactionStatus(live, record.id);
@@ -434,6 +482,9 @@ export async function settleSchedulerOutcome(
 	if (!RUN_TASK_KINDS.has(record.kind)) return;
 	const live = await tx.doc(LiveDoc, record.conversationId);
 	if (live.run?.taskId !== record.id) return;
+	// The run answered and waited for its `onYield` tasks: it ends with its answer, without a failure.
+	const answered = live.run.yield?.answer;
+	if (answered !== undefined) return endRun(tx, live, record.id, { status: "done", answer: answered });
 	// Cut off, the abort handler may have died converting the partial: the run ends without it.
 	if (!cutOff) await convertPartial(tx, live, record.conversationId);
 	endRun(

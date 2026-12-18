@@ -8,12 +8,12 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@p2/app/v1";
 import { WebSocketServer } from "ws";
 import { VirtualTerminal } from "../../../../packages/tui/test/virtual-terminal.ts";
-import { Sessions } from "../../plugins/sessions/contract.ts";
+import { SESSIONS_OWNER, Sessions } from "../../plugins/sessions/contract.ts";
 import { editorArgv, launcherActions, originPath, safeFileName } from "../../src/hosts/tui-actions.ts";
 import { startTuiClient } from "../../src/hosts/tui-client.ts";
 import { Grants, type LauncherAction, type LauncherActionContext } from "../../src/hosts/tui-grants.ts";
 import { TrustedUi } from "../../src/hosts/tui-trusted-ui.ts";
-import { holdIn, poll, startFixture } from "./helpers.ts";
+import { holdWith, poll, startFixture } from "./helpers.ts";
 
 const supported = Number(process.versions.node.split(".")[0]) >= 26;
 const SESSION = "11111111-2222-4333-8444-555555555555";
@@ -105,10 +105,11 @@ test("openUrl: https externals and allowlisted origin paths only, never with cre
 	for (const url of ["http://provider.test", "https://user:pass@provider.test", "javascript:alert(1)", "file:///etc"])
 		assert(!ok({ kind: "external", url }), url);
 	assert(ok({ kind: "origin", path: `/s/${OTHER}` }));
-	assert(ok({ kind: "origin", path: `/artifact?session=${SESSION}&name=chart&version=2` }));
+	assert(ok({ kind: "origin", path: `/artifact-frame?session=${SESSION}&id=chart&version=2` }));
 	assert(ok({ kind: "origin", path: `/download?session=${SESSION}&id=${FILE}` }));
 	for (const path of [
-		`/artifact?session=${OTHER}&name=chart&version=2`,
+		`/artifact-frame?session=${OTHER}&id=chart&version=2`,
+		`/artifact-frame?session=${SESSION}&id=../x&version=2`,
 		`/download?session=${SESSION}&id=${FILE}&cookie=1`,
 		"/owner",
 		"/__p2_dev",
@@ -188,9 +189,9 @@ test("download: fixed route, the launcher's cookie, bounded, sanitized, never ov
 	mode = "redirect";
 	await assert.rejects(download.run(payload, context()));
 	assert.equal(readdirSync(folder).length, 2, "failed downloads leave nothing behind");
+	// Only sent files download: artifacts are pages, opened in the browser.
 	const artifact = { kind: "artifact", session: SESSION, name: "chart", version: 3 };
-	assert(download.consent(artifact, { origin: url, target }));
-	assert.equal(download.consent({ ...artifact, name: "../x" }, { origin: url, target }), undefined);
+	assert.equal(download.consent(artifact, { origin: url, target }), undefined);
 	assert.equal(safeFileName("..\\..\\secret"), "secret");
 	assert.equal(safeFileName(""), "download");
 });
@@ -313,7 +314,7 @@ const FAKE_WORKER = `const seen=[];export default ({send,onMessage})=>onMessage(
 
 test(
 	"launcher: the clipboard is written only after the copy key or a confirmation; the editor result is dropped after navigation; suspend resets modes",
-	{ skip: !supported, timeout: 30000 },
+	{ skip: !supported },
 	async (t) => {
 		const version = createHash("sha256").update(FAKE_WORKER).digest("hex");
 		const server = createServer((request, response) => {
@@ -376,7 +377,7 @@ test(
 		terminal.sendInput("\x18");
 		await poll(() => copies.length === 1);
 		assert.equal(copies[0], "the answer");
-		await poll(async () => (await seen()).at(-1)?.kind === "redraw", 5000, "redraw after the summary");
+		await poll(async () => (await seen()).at(-1)?.kind === "redraw", "redraw after the summary");
 		terminal.sendInput("r");
 		await poll(() => writes.join("").includes("requested text"));
 		assert.equal(copies.length, 1);
@@ -417,11 +418,11 @@ test(
 
 test(
 	"real worker: Ctrl+X copies the last answer, /copy asks first, Ctrl+G edits the draft in the external editor",
-	{ skip: !supported, timeout: 60000 },
+	{ skip: !supported },
 	async (t) => {
 		const fixture = await startFixture();
 		t.after(() => fixture.close());
-		await (await holdIn(fixture.browser(), Sessions, {}, "owner")).create(
+		await (await holdWith(fixture.browser(), Sessions, {}, ...SESSIONS_OWNER)).create(
 			{ cwd: fixture.workspace },
 			BACKGROUND_CONTEXT,
 		);
@@ -455,13 +456,13 @@ test(
 			const { session, drafts } = (await client.snapshot()) as Snapshot;
 			return drafts.find(([id]) => id === `${session}#1`)?.[1];
 		};
-		await poll(async () => (await screen()).includes("New session"), 15000);
+		await poll(async () => (await screen()).includes("New session"));
 		terminal.sendInput("\x1b[B");
 		terminal.sendInput("\r");
 		await poll(async () => !(await screen()).includes("Connecting conversation") && (await screen()).includes("•"));
 		for (const char of "hello") terminal.sendInput(char);
 		terminal.sendInput("\r");
-		await poll(async () => (await screen()).includes("Echo: hello"), 20000);
+		await poll(async () => (await screen()).includes("Echo: hello"));
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		terminal.sendInput("\x18");
 		await poll(() => copies.length === 1);
