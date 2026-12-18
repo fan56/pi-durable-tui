@@ -1,4 +1,4 @@
-Experimental pre-release of the durable coding agent (pi-durable-tui 0.13.0).
+Experimental pre-release of the durable coding agent (pi-durable-tui 0.13.0, 2026-12-19).
 
 The official durable coding agent is in development; this is a preview that runs
 the stable pi TUI on the durable runtime. See the README for what works and what

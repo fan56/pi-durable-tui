@@ -52,11 +52,16 @@ jobs:
           node scripts/build-coding-agent-bundle.mjs
 
       - name: Test (durable-tui + durable)
-        # Scoped to the fork's surface: the two adapter tests plus the durable
-        # package. The full coding-agent suite is upstream's and already runs in
-        # upstream's ci.yml; no need to pay for it twice.
+        # Scoped to the fork's surface: the durable-tui adapter tests plus the
+        # durable package. The full coding-agent suite is upstream's and already
+        # runs in upstream's ci.yml; no need to pay for it twice.
+        #
+        # Run from the package directory so vitest loads
+        # packages/coding-agent/vitest.config.ts (PI_OFFLINE, workspace source
+        # aliases, 30s timeout). A root `npx vitest --run` does not load that
+        # config.
         run: |
-          npx vitest --run packages/coding-agent/test/durable-tui-*.test.ts
+          (cd packages/coding-agent && npm test -- test/durable-tui-*.test.ts)
           npm test --workspace @earendil-works/pi-durable
 
       - name: Pack the release archive

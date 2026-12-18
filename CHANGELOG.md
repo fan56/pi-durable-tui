@@ -6,7 +6,7 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
-## [0.13.0] — 2026-12-18
+## [0.13.0] — 2026-12-19
 
 ### Upstream sync
 

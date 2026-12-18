@@ -138,6 +138,9 @@ Verified against a real model:
 - `agent_before_settle` 的上下文预览字段为空数组 / `false`。
 - 禁用某个扩展包不会屏蔽它提供的主题。
 - 运行中 `triggerTurn: false` 的 `sendMessage` 不在当前轮立即生效，而是在下一个上下文边界落地。
+- idle 状态下 `deliverAs: "nextTurn"` 的 `sendMessage` 写入上下文但不触发 run。
+- `context_with_system` 里系统消息的 `content` 为空，内容在 `sections` 字段（与原版形态不同）。
+- `--no-extensions` 与 `--with-extensions` 同时出现时以 `--no-extensions` 为准。
 
 ## Relationship to upstream
 
@@ -159,8 +162,17 @@ More detail:
 
 ```bash
 npm ci --ignore-scripts
-./scripts/build-durable-tui-release.sh          # → release/pi-durable-tui-<version>-<platform>.tar.gz
+./scripts/build-durable-tui-release.sh          # → release/pi-durable-tui-<version>-<platform>.tar.gz 与 release/aiwayds-pi-durable-tui-<version>.tgz
 ```
+
+脚本默认执行完整构建门禁：`npm run build`（workspace 包）→
+`npx tsc -p packages/coding-agent/tsconfig.build.durable.json`（编译
+`src/experimental`；`npm run build` 不含它）→
+`node scripts/build-coding-agent-bundle.mjs`。打包前会断言
+`packages/coding-agent/dist/bundle/durable-tui.js` 与入口启动时加载的四个 sibling
+扩展（`activity-panel.js`、`extensions-manager.js`、`session-guard.js`、
+`sessions-extension.js`）都已生成，缺一即报错退出。`--skip-build` 复用已有的
+workspace 构建产物，仍重编 durable-tui 并重建 bundle。
 
 For development against the source tree (no bundle, no packaging):
 

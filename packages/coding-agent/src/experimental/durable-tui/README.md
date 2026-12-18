@@ -1,4 +1,4 @@
-# durable-tui (v0.5)
+# durable-tui (v0.13.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -35,7 +35,9 @@ override path: `PI_DURABLE_EXT_CONFIG`）：勾掉的包下次启动不加载，
 Credentials are shared with stable pi (`~/.pi/agent/auth.json`, stored wins
 over env). Sessions live under
 `~/.pi/agent/experimental/durable-tui-sessions/<cwd-hash>/`, one directory per
-session (`session.sqlite` + `session.json` sidecar), `proper-lockfile` locked.
+session (`session.sqlite` + `session.json` sidecar), locked by an atomic
+`<session-dir>.lock` directory with an orphan-healing refresher (`lock.ts`,
+self-contained mkdir lock — `proper-lockfile` is no longer used).
 `~/.pi/agent` otherwise stays untouched.
 
 ## Layout

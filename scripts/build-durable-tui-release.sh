@@ -14,7 +14,8 @@
 #   ./scripts/build-durable-tui-release.sh [--skip-build] [--out <dir>] [--platform <name>]
 #
 # Options:
-#   --skip-build       Reuse the existing dist/ (rebuild only the bundle)
+#   --skip-build       Reuse the existing upstream package dist/ (still
+#                      recompile the durable-tui tree and rebuild the bundle)
 #   --out <dir>        Output directory (default: release/)
 #   --platform <name>  darwin-arm64 | darwin-x64 | linux-x64 | linux-arm64
 #                      (default: the host platform)
@@ -74,29 +75,48 @@ if [[ "$OUTPUT_DIR" != /* ]]; then
     OUTPUT_DIR="$(pwd)/$OUTPUT_DIR"
 fi
 
-# FOOTGUN (hit on the v0.12.1 local run, 2026-11-11): the default
-# SKIP_BUILD=false path runs `npm run build`, whose tsconfig.build.json
-# excludes src/experimental — so dist/experimental is never recompiled and
-# stays stale (tsc does not clean dist). build-coding-agent-bundle.mjs then
-# bundles whatever durable-tui output is already sitting in dist/experimental
-# into the archive. Reliable sequence: run the build gate first, then package
-# with --skip-build — that branch recompiles src/experimental and rebuilds the
-# bundle from fresh output.
+# Build gate. `npm run build` alone is not enough: its tsconfig.build.json
+# excludes src/experimental, so dist/experimental is never recompiled (tsc
+# does not clean dist) and build-coding-agent-bundle.mjs either bundles stale
+# durable-tui output or, on a clean checkout, silently skips the durable-tui
+# entry and its sibling extensions altogether. Both branches therefore run the
+# same gate as the release workflow: workspace build, durable tsc, bundle.
 if [[ "$SKIP_BUILD" == "false" ]]; then
     echo "==> Building all workspace packages..."
     npm run build
 else
     echo "==> Skipping workspace build (--skip-build)"
-    echo "==> Recompiling the experimental durable-tui tree..."
-    npx tsc -p packages/coding-agent/tsconfig.build.durable.json
-    echo "==> Rebuilding the coding-agent bundle..."
-    node scripts/build-coding-agent-bundle.mjs
+fi
+echo "==> Recompiling the experimental durable-tui tree..."
+npx tsc -p packages/coding-agent/tsconfig.build.durable.json
+echo "==> Rebuilding the coding-agent bundle..."
+node scripts/build-coding-agent-bundle.mjs
+
+# Packaging gate: fail loudly instead of shipping a launcher whose import
+# fails (or an archive missing the extensions main.ts loads at startup) when
+# the bundle step skipped the durable-tui entry.
+REQUIRED_BUNDLE_FILES=(
+    packages/coding-agent/dist/bundle/durable-tui.js
+    packages/coding-agent/dist/bundle/activity-panel.js
+    packages/coding-agent/dist/bundle/extensions-manager.js
+    packages/coding-agent/dist/bundle/session-guard.js
+    packages/coding-agent/dist/bundle/sessions-extension.js
+)
+missing_bundle_files=""
+for file in "${REQUIRED_BUNDLE_FILES[@]}"; do
+    if [[ ! -f "$file" ]]; then
+        missing_bundle_files="${missing_bundle_files:+$missing_bundle_files, }$file"
+    fi
+done
+if [[ -n "$missing_bundle_files" ]]; then
+    echo "error: durable-tui bundle is incomplete; missing: $missing_bundle_files" >&2
+    echo "Run the build gate (npm run build && npx tsc -p packages/coding-agent/tsconfig.build.durable.json && node scripts/build-coding-agent-bundle.mjs) and retry." >&2
+    exit 1
 fi
 
-# The fork's own version line, deliberately independent of upstream pi's 1.x:
-# the feature set this archive packages is the one the durable-tui README calls
-# "v0.6". Keeping it in VERSION (not packages/coding-agent/package.json) means
-# an upstream version bump never collides with this fork's releases.
+# The fork's own version line, deliberately independent of upstream pi's 1.x.
+# Keeping it in VERSION (not packages/coding-agent/package.json) means an
+# upstream version bump never collides with this fork's releases.
 VERSION="$(tr -d '[:space:]' < VERSION)"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
