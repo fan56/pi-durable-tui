@@ -22,7 +22,7 @@
 // upstream load everything.
 
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
@@ -43,11 +43,19 @@ import {
 	resolveSiblingExtensionPath,
 	runDurablePrintMode,
 } from "./print-mode-entry.ts";
+import { type ForkPlanErrorCode, planFork } from "./session-fork-plan.ts";
 import { removeImportCopy } from "./session-import-seam.ts";
-import type { CreateDurableTuiSessionFn, DurableTuiSeam } from "./session-import-types.ts";
-import { planStockImport } from "./session-import-wiring.ts";
+import type {
+	CreateDurableTuiSessionFn,
+	DurableTuiForkHost,
+	DurableTuiSeam,
+	ForkPlan,
+	ForkPosition,
+	ImportSourceMeta,
+} from "./session-import-types.ts";
+import { createForkPlanDeps, planStockImport } from "./session-import-wiring.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
-import { findImportedByHash, listSessions } from "./session-meta.ts";
+import { findImportedByHash, listSessions, readMeta } from "./session-meta.ts";
 import { createGlobalSwitchHostSeam, createRuntimeFactory, type SwitchHostBaseOptions } from "./session-switch-host.ts";
 import { checkForDurableTuiUpdate } from "./update-check.ts";
 
@@ -96,6 +104,34 @@ export function createMainRuntimeFactory(input: MainRuntimeFactoryInput): Create
 			await facade.discardCreated?.();
 		},
 	});
+}
+
+/** Build the fork host mounted on `__durableTui.forkHost` (ticket 016 §4.0.2, WP7b). */
+export function createDurableForkHost(getCurrentLocationId: () => string): DurableTuiForkHost {
+	return {
+		get currentLocationId(): string {
+			return getCurrentLocationId();
+		},
+		async planFork(entryId: string, position: ForkPosition): Promise<ForkPlan> {
+			const current = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui?.current;
+			if (current === undefined) throw forkHostError("currentUnavailable", "no live durable session is open");
+			const locationId = getCurrentLocationId();
+			const entries = await current.activeEntries();
+			const meta = await readMeta(join(tuiSessionsRoot(current.cwd), locationId));
+			const source: ImportSourceMeta = {
+				id: locationId,
+				cwd: current.cwd,
+				createdAt: meta?.createdAt ?? "",
+			};
+			const result = planFork(entries, entryId, position, createForkPlanDeps(source, meta?.title));
+			if (!result.ok) throw forkHostError(result.error.code, result.error.message);
+			return result.plan;
+		},
+	};
+}
+
+function forkHostError(code: ForkPlanErrorCode | "currentUnavailable", message: string): Error {
+	return Object.assign(new Error(message), { code });
 }
 
 interface TuiArgs {
@@ -308,7 +344,8 @@ async function main(): Promise<void> {
 	// The /extensions command (jiti module) reaches back for append-only
 	// extension loading through this seam — objects cannot travel via
 	// process.env. The switch host keeps `current` and `session` fresh after
-	// every switch or rollback.
+	// every switch or rollback; forkHost reads that live state through getters.
+	let currentLocationId = tui.locationId;
 	const seam: Partial<DurableTuiSeam> = {
 		session: tui.session as unknown as DurableTuiSeam["session"],
 		appliedExtensionPaths: new Set(appliedExtensionSources),
@@ -317,7 +354,10 @@ async function main(): Promise<void> {
 			cwd: tui.cwd,
 			session: tui.session,
 			close: () => tui.close(),
+			activeEntries: () => tui.activeEntries(),
+			agentConfig: () => tui.agentConfig(),
 		},
+		forkHost: createDurableForkHost(() => currentLocationId),
 	};
 	(globalThis as { __durableTui?: unknown }).__durableTui = seam;
 	setThemeJsonValidator(validateThemeJson);
@@ -331,9 +371,6 @@ async function main(): Promise<void> {
 	// and /import through the switch host (ticket 016). Factory diagnostics are
 	// collected by AgentSessionRuntime and shown on rebind through
 	// takeUnreportedDiagnostics(); rollback warnings arrive the same way.
-	// currentLocationId tracks the LIVE session across switches so the exit hint
-	// resumes what the user was last in, not the boot-time session.
-	let currentLocationId = tui.locationId;
 	// InteractiveMode's quit path ends in process.exit(0), so a finally block
 	// would never run. Node runs synchronous "exit" listeners on process.exit —
 	// that's our only reliable hook for the resume hint. Print mode keeps stdout

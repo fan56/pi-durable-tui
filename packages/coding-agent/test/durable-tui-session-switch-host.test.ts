@@ -203,6 +203,8 @@ function makePrevious(spec: { locationId?: string; cwd?: string; session?: FakeS
 		cwd: spec.cwd ?? PREVIOUS_CWD,
 		session: asSession(session),
 		close: vi.fn(async () => {}),
+		activeEntries: async () => [],
+		agentConfig: async () => ({}),
 	};
 	return { previous, session };
 }
@@ -537,6 +539,75 @@ describe("durable-tui session switch host", () => {
 		expect(seamInfo.current()?.locationId).toBe(ID_B);
 	});
 
+	test("fork token seedAgent takes precedence over the previous session model", async () => {
+		const parentSession = makeSession({
+			model: { provider: "prov", id: "model-z" },
+			thinkingLevel: "high",
+		});
+		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD, session: parentSession });
+		const seamInfo = makeSeam({ current: previous });
+		const forkPlan = makeForkPlan();
+		const nextFacade = makeFacade({ locationId: ID_B, cwd: PREVIOUS_CWD });
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+		seamInfo.setPending({
+			kind: "fork",
+			plan: forkPlan,
+			seedAgent: { model: { provider: "other", modelId: "model-x" }, thinkingLevel: "low" },
+		});
+
+		await factory(makeRuntimeOptions({ cwd: PREVIOUS_CWD, reason: "fork" }));
+
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(create.mock.calls[0]![0].seedAgent).toEqual({
+			model: { provider: "other", modelId: "model-x" },
+			thinkingLevel: "low",
+		});
+	});
+
+	test("fork factory failure rolls back to the previous session and restores the location id", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const seamInfo = makeSeam({ current: previous });
+		const forkPlan = makeForkPlan();
+		const reopened = makeFacade({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const create = vi
+			.fn<SessionSwitchHostDeps["createDurableTuiSession"]>()
+			.mockRejectedValueOnce(new Error("fork write failed"))
+			.mockResolvedValueOnce(reopened);
+		const closeCurrent = vi.fn(async (_current: DurableTuiCurrentSession) => {});
+		const onLocationChange = vi.fn();
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create, closeCurrent, onLocationChange });
+		const factory = createRuntimeFactory(deps);
+		seamInfo.setPending({ kind: "fork", plan: forkPlan });
+		const previousFile = carrierPath(PREVIOUS_CWD, ID_A);
+
+		const result = await factory(
+			makeRuntimeOptions({ cwd: PREVIOUS_CWD, reason: "fork", previousSessionFile: previousFile }),
+		);
+
+		expect(create).toHaveBeenCalledTimes(2);
+		expect(create.mock.calls[0]![0].importPlan).toBe(forkPlan);
+		expect(create.mock.calls[0]![0].sidecar).toMatchObject({ parent: forkPlan.parent });
+		const fallbackOptions = create.mock.calls[1]![0];
+		expect(fallbackOptions.cwd).toBe(PREVIOUS_CWD);
+		expect(fallbackOptions.sessionId).toBe(ID_A);
+		expect("importPlan" in fallbackOptions).toBe(false);
+		expect(fallbackOptions.sessionStartEvent).toEqual({
+			type: "session_start",
+			reason: "resume",
+			previousSessionFile: previousFile,
+		});
+		expect(closeCurrent).toHaveBeenCalledWith(previous);
+		expect(result.session).toBe(reopened.session);
+		const warning = result.diagnostics.find((diagnostic) => diagnostic.type === "warning");
+		expect(warning?.message).toContain("fork failed");
+		expect(warning?.message).toContain("fork write failed");
+		expect(seamInfo.current()?.locationId).toBe(ID_A);
+		expect(seamInfo.current()?.cwd).toBe(PREVIOUS_CWD);
+		expect(onLocationChange).toHaveBeenLastCalledWith(ID_A);
+	});
+
 	test("reuses a registered directory from a reuse token without planning an import", async () => {
 		const { previous } = makePrevious({ locationId: ID_A, cwd: EFFECTIVE_CWD });
 		const seamInfo = makeSeam({ current: previous });
@@ -586,6 +657,9 @@ describe("durable-tui session switch host", () => {
 		expect(current?.locationId).toBe(ID_B);
 		expect(current?.cwd).toBe(STARTUP_CWD);
 		expect(current?.session).toBe(nextFacade.session);
+		expect(current?.session).toBe(nextFacade.session);
+		expect(await current?.activeEntries()).toEqual([]);
+		expect(await current?.agentConfig()).toEqual({});
 		await current?.close();
 		expect(nextFacade.close).toHaveBeenCalledTimes(1);
 		expect(onLocationChange).toHaveBeenCalledWith(ID_B);

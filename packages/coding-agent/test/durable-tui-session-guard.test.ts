@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { EntryRecord } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.ts";
@@ -14,9 +15,11 @@ import type {
 	SessionStartEvent,
 } from "../src/core/extensions/types.ts";
 import type { SessionManager } from "../src/core/session-manager.ts";
-import { createMainRuntimeFactory } from "../src/experimental/durable-tui/main.ts";
+import { createDurableForkHost, createMainRuntimeFactory } from "../src/experimental/durable-tui/main.ts";
 import sessionGuardExtension, {
-	FORK_UNSUPPORTED_NOTICE,
+	FORK_BEFORE_NOT_USER_NOTICE,
+	FORK_ENTRY_NOT_FOUND_NOTICE,
+	FORK_UNAVAILABLE_NOTICE,
 	RESUME_IMPORT_CANCELLED_NOTICE,
 	RESUME_IMPORT_CONFIRM_MESSAGE,
 	RESUME_IMPORT_CONFIRM_TITLE,
@@ -28,6 +31,7 @@ import type {
 	DurableTuiSeam,
 	DurableTuiSessionFacade,
 	DurableTuiSessionFacadeOptions,
+	SeedAgentConfig,
 } from "../src/experimental/durable-tui/session-import-types.ts";
 import { planStockImport } from "../src/experimental/durable-tui/session-import-wiring.ts";
 import { tuiSessionsRoot } from "../src/experimental/durable-tui/session-location.ts";
@@ -111,6 +115,75 @@ function writeImportedSession(dir: string, hash: string, id: string): void {
 	writeFileSync(join(sessionDir, "session.sqlite"), "", "utf8");
 }
 
+const FORK_SEED_AGENT: SeedAgentConfig = {
+	model: { provider: "prov", modelId: "model-a" },
+	thinkingLevel: "off",
+};
+
+function forkEntry(fields: object): EntryRecord {
+	return { conversationId: 1, ...fields } as unknown as EntryRecord;
+}
+
+function userMessage(text: string, timestamp = 1000) {
+	return { role: "user", content: [{ type: "text", text }], timestamp };
+}
+
+function assistantMessage(text: string, timestamp = 1001) {
+	return { role: "assistant", content: [{ type: "text", text }], timestamp };
+}
+
+function wrappedSummary(text: string): string {
+	return `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${text}\n</summary>`;
+}
+
+function compactedView(): EntryRecord[] {
+	return [
+		forkEntry({
+			id: 10,
+			kind: "pi.compaction",
+			head: 5,
+			model: [userMessage(wrappedSummary("Key points."), 5000)],
+			data: { reason: "manual" },
+		}),
+		forkEntry({ id: 5, kind: "pi.user", model: [userMessage("old question", 100)] }),
+		forkEntry({ id: 6, kind: "pi.assistant", model: [assistantMessage("old answer", 101)] }),
+		forkEntry({ id: 8, kind: "pi.user", model: [userMessage("retained question", 102)] }),
+		forkEntry({ id: 11, kind: "pi.user", model: [userMessage("after compaction", 200)] }),
+		forkEntry({ id: 12, kind: "pi.assistant", model: [assistantMessage("after answer", 201)] }),
+	];
+}
+
+function writeForkSidecar(locationId: string, meta: { title?: string; createdAt?: string } = {}): void {
+	const directory = join(tuiSessionsRoot(CWD), locationId);
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(
+		join(directory, "session.json"),
+		JSON.stringify({
+			id: locationId,
+			cwd: CWD,
+			createdAt: meta.createdAt ?? TS,
+			updatedAt: meta.createdAt ?? TS,
+			...(meta.title === undefined ? {} : { title: meta.title }),
+		}),
+		"utf8",
+	);
+}
+
+function setupForkSeam(entries: EntryRecord[], config: SeedAgentConfig = FORK_SEED_AGENT) {
+	const current: DurableTuiCurrentSession = {
+		locationId: SESSION_ID,
+		cwd: CWD,
+		session: {} as AgentSession,
+		close: vi.fn(async () => {}),
+		activeEntries: vi.fn(async () => entries),
+		agentConfig: vi.fn(async () => config),
+	};
+	const currentLocationId = SESSION_ID;
+	const forkHost = createDurableForkHost(() => currentLocationId);
+	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
+	return { current, forkHost };
+}
+
 beforeEach(() => {
 	agentDir = tempDir("durable-tui-guard-agent-");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -118,6 +191,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	takePendingSwitch();
+	delete (globalThis as { __durableTui?: unknown }).__durableTui;
 	vi.restoreAllMocks();
 	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
@@ -125,18 +199,128 @@ afterEach(() => {
 });
 
 describe("durable-tui session guard", () => {
-	test("refuses a fork before the runtime tears the live session down", () => {
+	test("registers a fork token for a user message after compaction", async () => {
+		const handlers = register();
+		const { ctx, notify, confirm } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		writeForkSidecar(SESSION_ID, { title: "Parent title" });
+		const { current } = setupForkSeam(compactedView());
+
+		expect(await handler({ type: "session_before_fork", entryId: "11", position: "before" }, ctx)).toBeUndefined();
+		expect(notify).not.toHaveBeenCalled();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(current.activeEntries).toHaveBeenCalledTimes(1);
+		const token = takePendingSwitch();
+		if (token?.kind !== "fork") throw new Error("expected a fork token");
+		expect(token.plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "before" });
+		expect(token.plan.source).toEqual({ id: SESSION_ID, cwd: CWD, createdAt: TS });
+		expect(token.plan.title).toBe("Parent title");
+		expect(token.plan.compaction).toEqual({ summary: "Key points.", timestamp: 5000, firstKeptIndex: 0 });
+		expect(token.plan.keptCount).toBe(3);
+		expect(token.plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+		expect(token.plan.empty).toBe(false);
+		expect(token.seedAgent).toEqual(FORK_SEED_AGENT);
+	});
+
+	test("registers a fork token for a user message inside the retained segment", async () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		writeForkSidecar(SESSION_ID);
+		setupForkSeam(compactedView());
+
+		expect(await handler({ type: "session_before_fork", entryId: "8", position: "before" }, ctx)).toBeUndefined();
+		expect(notify).not.toHaveBeenCalled();
+		const token = takePendingSwitch();
+		if (token?.kind !== "fork") throw new Error("expected a fork token");
+		expect(token.plan.parent).toEqual({ id: SESSION_ID, entryId: "8", position: "before" });
+		expect(token.plan.compaction).toEqual({ summary: "Key points.", timestamp: 5000, firstKeptIndex: 0 });
+		expect(token.plan.keptCount).toBe(2);
+		expect(token.plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+	});
+
+	test("registers a fork token at a leaf for /clone", async () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		writeForkSidecar(SESSION_ID);
+		setupForkSeam([
+			forkEntry({ id: 1, kind: "pi.user", model: [userMessage("hello", 1)] }),
+			forkEntry({ id: 2, kind: "pi.assistant", model: [assistantMessage("hi there", 2)] }),
+		]);
+
+		expect(await handler({ type: "session_before_fork", entryId: "2", position: "at" }, ctx)).toBeUndefined();
+		expect(notify).not.toHaveBeenCalled();
+		const token = takePendingSwitch();
+		if (token?.kind !== "fork") throw new Error("expected a fork token");
+		expect(token.plan.parent).toEqual({ id: SESSION_ID, entryId: "2", position: "at" });
+		expect(token.plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+		expect(token.plan.keptCount).toBe(2);
+		expect(token.plan.compaction).toBeUndefined();
+		expect(token.plan.empty).toBe(false);
+	});
+
+	test("cancels a fork for a missing entry and clears the stale token", async () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		setupForkSeam([forkEntry({ id: 1, kind: "pi.user", model: [userMessage("hello", 1)] })]);
+		setPendingSwitch({ kind: "resume", targetPath: "/tmp/stale.jsonl" });
+
+		expect(await handler({ type: "session_before_fork", entryId: "missing", position: "before" }, ctx)).toEqual({
+			cancel: true,
+		});
+		expect(notify).toHaveBeenCalledWith(FORK_ENTRY_NOT_FOUND_NOTICE, "warning");
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("cancels a fork before a non-user message and clears the stale token", async () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		setupForkSeam(compactedView());
+		setPendingSwitch({ kind: "resume", targetPath: "/tmp/stale.jsonl" });
+
+		expect(await handler({ type: "session_before_fork", entryId: "6", position: "before" }, ctx)).toEqual({
+			cancel: true,
+		});
+		expect(notify).toHaveBeenCalledWith(FORK_BEFORE_NOT_USER_NOTICE, "warning");
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("passes an empty fork before the first user message through with an empty plan", async () => {
+		const handlers = register();
+		const { ctx, notify } = context(CWD);
+		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		writeForkSidecar(SESSION_ID);
+		setupForkSeam([
+			forkEntry({ id: 1, kind: "pi.user", model: [userMessage("hello", 1)] }),
+			forkEntry({ id: 2, kind: "pi.assistant", model: [assistantMessage("hi there", 2)] }),
+		]);
+
+		expect(await handler({ type: "session_before_fork", entryId: "1", position: "before" }, ctx)).toBeUndefined();
+		expect(notify).not.toHaveBeenCalled();
+		const token = takePendingSwitch();
+		if (token?.kind !== "fork") throw new Error("expected a fork token");
+		expect(token.plan.parent).toEqual({ id: SESSION_ID, entryId: "1", position: "before" });
+		expect(token.plan.entries).toEqual([]);
+		expect(token.plan.keptCount).toBe(0);
+		expect(token.plan.empty).toBe(true);
+	});
+
+	test("cancels a fork when no fork host is mounted", async () => {
 		const handlers = register();
 		const { ctx, notify } = context(CWD);
 		const handler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
 
-		expect(handler({ type: "session_before_fork", entryId: "e1", position: "before" }, ctx)).toEqual({
+		expect(await handler({ type: "session_before_fork", entryId: "1", position: "before" }, ctx)).toEqual({
 			cancel: true,
 		});
-		expect(notify).toHaveBeenCalledWith(FORK_UNSUPPORTED_NOTICE, "warning");
+		expect(notify).toHaveBeenCalledWith(FORK_UNAVAILABLE_NOTICE, "warning");
+		expect(takePendingSwitch()).toBeUndefined();
 	});
 
-	test("refuses tree navigation and stays in the current session", () => {
+	test("refuses tree navigation with a notice pointing to /fork", () => {
 		const handlers = register();
 		const { ctx, notify } = context(CWD);
 		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
@@ -158,6 +342,9 @@ describe("durable-tui session guard", () => {
 			),
 		).toEqual({ cancel: true });
 		expect(notify).toHaveBeenCalledWith(TREE_UNSUPPORTED_NOTICE, "warning");
+		expect(TREE_UNSUPPORTED_NOTICE).toBe(
+			"durable-tui: tree navigation is not supported — use /fork to branch from a message, or /new for a fresh session (staying in the current session)",
+		);
 	});
 
 	test("allows a switch through a durable carrier path without confirming", async () => {
@@ -449,6 +636,8 @@ function setupSeam(currentCwd = STARTUP_CWD) {
 		cwd: currentCwd,
 		session: previousSession as unknown as AgentSession,
 		close: vi.fn(async () => {}),
+		activeEntries: async () => [],
+		agentConfig: async () => ({}),
 	};
 	const seam: Partial<DurableTuiSeam> = {
 		session: { addExtensionPaths: () => undefined },
@@ -593,5 +782,32 @@ describe("durable-tui main runtime factory wiring", () => {
 		expect(options.importPlan?.empty).toBe(false);
 		expect(options.sidecar?.importedFrom?.sourceId).toBe("source-1");
 		expect(existsSync(copyPath)).toBe(false);
+	});
+
+	test("fork host tracks onLocationChange and reads the updated live session", async () => {
+		setupSeam();
+		const { facade } = makeFacade(NEXT_ID, STARTUP_CWD);
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => facade);
+		let locationId = PREVIOUS_ID;
+		const forkHost = createDurableForkHost(() => locationId);
+		const seam = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui;
+		if (seam === undefined) throw new Error("expected seam");
+		seam.forkHost = forkHost;
+		const factory = createMainRuntimeFactory({
+			createDurableTuiSession: create,
+			baseOptions,
+			onLocationChange: (next) => {
+				locationId = next;
+			},
+		});
+		expect(forkHost.currentLocationId).toBe(PREVIOUS_ID);
+
+		await factory(emptyManagerOptions({}));
+
+		expect(forkHost.currentLocationId).toBe(NEXT_ID);
+		expect(seam.current?.locationId).toBe(NEXT_ID);
+		expect(seam.current?.activeEntries).toBeTypeOf("function");
+		expect(seam.current?.agentConfig).toBeTypeOf("function");
+		await expect(forkHost.planFork("missing", "before")).rejects.toThrow("not in the active view");
 	});
 });

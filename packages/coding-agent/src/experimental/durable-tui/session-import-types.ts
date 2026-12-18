@@ -198,7 +198,7 @@ export type PendingSwitch =
 	| { kind: "resume"; targetPath: string; sourcePath?: string }
 	| { kind: "reuse"; targetPath: string; locationId: string; sourcePath?: string }
 	| { kind: "import"; targetPath: string; destinationExistedBefore: boolean; sourcePath?: string }
-	| { kind: "fork"; plan: ForkPlan };
+	| { kind: "fork"; plan: ForkPlan; seedAgent?: SeedAgentConfig };
 
 /** Fork host mounted on the seam (§4.0.2). */
 export interface DurableTuiForkHost {
@@ -223,6 +223,10 @@ export interface DurableTuiCurrentSession {
 	cwd: string;
 	session: AgentSession;
 	close(): Promise<void>;
+	/** Live facade active entries in `root.context(context).entries` order (WP7a). */
+	activeEntries(): Promise<EntryRecord[]>;
+	/** Live facade current agent config for fork seedAgent (WP7a). */
+	agentConfig(): Promise<SeedAgentConfig>;
 }
 
 /** The existing `globalThis.__durableTui` seam, extended (main.ts / extensions-manager.ts). */

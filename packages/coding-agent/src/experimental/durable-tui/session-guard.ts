@@ -1,5 +1,5 @@
 // durable-tui: gate session switches and forks BEFORE AgentSessionRuntime
-// tears the live session down (ticket 016 §4.1.6, §4.1.7, WP6c).
+// tears the live session down (ticket 016 §4.1.6, §4.1.7, §4.2.4, §4.3).
 //
 // AgentSessionRuntime.switchSession()/fork() call teardownCurrent() first and
 // the runtime factory last, so a factory refusal fires after the live session
@@ -8,21 +8,27 @@
 //   - a stock JSONL path is pre-flighted and confirmed, then a one-shot
 //     switch token tells the factory whether to reuse or import it;
 //   - a missing target path is an /import copy (upstream creates it after the
-//     event), registered as an import token.
-// /fork and /tree stay refused until WP7b wires the fork host.
+//     event), registered as an import token;
+//   - /fork and /clone build a plan through the mounted fork host, then
+//     register a fork token.
 
 import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { clearPendingSwitch, setPendingSwitch } from "./session-import-seam.ts";
+import type { DurableTuiCurrentSession, DurableTuiSeam, ForkPlan, SeedAgentConfig } from "./session-import-types.ts";
 import { planStockImport } from "./session-import-wiring.ts";
 import { tuiSessionsRoot } from "./session-location.ts";
 import { findImportedByHash } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
 
-export const FORK_UNSUPPORTED_NOTICE =
-	"durable-tui: fork is not supported yet (planned) — staying in the current session";
+export const FORK_UNAVAILABLE_NOTICE =
+	"durable-tui: fork is not available — no durable session is open (staying in the current session)";
+export const FORK_ENTRY_NOT_FOUND_NOTICE =
+	"durable-tui: cannot fork — that message is not in the current session; open /fork again and pick a listed message (staying in the current session)";
+export const FORK_BEFORE_NOT_USER_NOTICE =
+	"durable-tui: cannot fork before that entry — /fork only branches before user messages; pick a user message, or use /clone to branch at the current leaf (staying in the current session)";
 export const TREE_UNSUPPORTED_NOTICE =
-	"durable-tui: tree navigation is not supported — branch with /sessions or /new instead (staying in the current session)";
+	"durable-tui: tree navigation is not supported — use /fork to branch from a message, or /new for a fresh session (staying in the current session)";
 export const RESUME_IMPORT_CONFIRM_TITLE = "Import stock session";
 export const RESUME_IMPORT_CONFIRM_MESSAGE =
 	"This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.";
@@ -39,9 +45,35 @@ export const RESUME_CONFIRM_UNAVAILABLE_NOTICE =
 let awaitingMissingCwdRetry: string | undefined;
 
 export default function sessionGuardExtension(pi: ExtensionAPI): void {
-	pi.on("session_before_fork", (_event, ctx) => {
-		notify(ctx, FORK_UNSUPPORTED_NOTICE);
-		return { cancel: true };
+	pi.on("session_before_fork", async (event, ctx) => {
+		clearPendingSwitch();
+		const host = durableSeam()?.forkHost;
+		if (host === undefined) {
+			notify(ctx, FORK_UNAVAILABLE_NOTICE);
+			return { cancel: true };
+		}
+		let plan: ForkPlan;
+		try {
+			plan = await host.planFork(event.entryId, event.position);
+		} catch (error) {
+			clearPendingSwitch();
+			notify(ctx, forkFailureNotice(error));
+			return { cancel: true };
+		}
+		let seedAgent: SeedAgentConfig | undefined;
+		try {
+			seedAgent = await currentSeedAgent(durableSeam()?.current);
+		} catch (error) {
+			clearPendingSwitch();
+			const detail = error instanceof Error ? error.message : String(error);
+			notify(
+				ctx,
+				`durable-tui: could not read the current session settings (${detail}) — staying in the current session`,
+			);
+			return { cancel: true };
+		}
+		setPendingSwitch({ kind: "fork", plan, ...(seedAgent === undefined ? {} : { seedAgent }) });
+		return undefined;
 	});
 	pi.on("session_before_tree", (_event, ctx) => {
 		notify(ctx, TREE_UNSUPPORTED_NOTICE);
@@ -155,4 +187,27 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {
 	if (ctx.hasUI) ctx.ui.notify(message, type);
 	else console.error(message);
+}
+
+function durableSeam(): Partial<DurableTuiSeam> | undefined {
+	return (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui;
+}
+
+async function currentSeedAgent(current: DurableTuiCurrentSession | undefined): Promise<SeedAgentConfig | undefined> {
+	if (current === undefined) return undefined;
+	const config = await current.agentConfig();
+	return config.model === undefined && config.thinkingLevel === undefined ? undefined : config;
+}
+
+function forkFailureNotice(error: unknown): string {
+	const code = errorCode(error);
+	if (code === "entryNotFound") return FORK_ENTRY_NOT_FOUND_NOTICE;
+	if (code === "beforeNotUserMessage") return FORK_BEFORE_NOT_USER_NOTICE;
+	const detail = error instanceof Error ? error.message : String(error);
+	return `durable-tui: could not fork (${detail}) — staying in the current session`;
+}
+
+function errorCode(error: unknown): unknown {
+	if (!(error instanceof Error) || !("code" in error)) return undefined;
+	return (error as Error & { readonly code?: unknown }).code;
 }
