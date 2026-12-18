@@ -236,7 +236,9 @@ class DurableTuiInteractiveMode extends InteractiveMode {
 	}
 }
 
-async function main(): Promise<void> {
+// The released bundle's launcher imports this module and calls main();
+// source runs reach it through the direct-execution guard below.
+export async function main(): Promise<void> {
 	const rawArgv = process.argv.slice(2);
 	// Version takes precedence over every other mode and must not touch sessions,
 	// extensions, or the network.
@@ -430,7 +432,12 @@ function quoteArg(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** True when this module is the process entry, not imported (e.g. by tests). */
+/**
+ * True only when this module is the process entry, not imported (e.g. by
+ * tests). Release bundles run main.ts as `durable-tui-runtime.js` behind the
+ * `durable-tui.js` launcher, so argv[1] never matches there; that launcher
+ * calls the exported main() explicitly instead.
+ */
 function isDirectExecution(): boolean {
 	const argvEntry = process.argv[1];
 	if (argvEntry === undefined) return false;
