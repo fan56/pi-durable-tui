@@ -117,13 +117,27 @@ export function createDurableForkHost(getCurrentLocationId: () => string): Durab
 			if (current === undefined) throw forkHostError("currentUnavailable", "no live durable session is open");
 			const locationId = getCurrentLocationId();
 			const entries = await current.activeEntries();
+			// The stock fork selector passes in-memory session entry ids (random
+			// strings); planFork matches durable entry ids (numbers). Rebuilt
+			// transcripts reuse the durable id as the session id, so a direct
+			// match remains valid there and for callers holding durable ids.
+			const durableEntryId = current.durableEntryIdFor?.(entryId);
+			const cutEntryId =
+				durableEntryId !== undefined
+					? String(durableEntryId)
+					: entries.some((entry) => String(entry.id) === entryId)
+						? entryId
+						: undefined;
+			if (cutEntryId === undefined) {
+				throw forkHostError("entryNotFound", `Entry ${entryId} is not in the active view`);
+			}
 			const meta = await readMeta(join(tuiSessionsRoot(current.cwd), locationId));
 			const source: ImportSourceMeta = {
 				id: locationId,
 				cwd: current.cwd,
 				createdAt: meta?.createdAt ?? "",
 			};
-			const result = planFork(entries, entryId, position, createForkPlanDeps(source, meta?.title));
+			const result = planFork(entries, cutEntryId, position, createForkPlanDeps(source, meta?.title));
 			if (!result.ok) throw forkHostError(result.error.code, result.error.message);
 			return result.plan;
 		},
@@ -357,6 +371,7 @@ export async function main(): Promise<void> {
 			session: tui.session,
 			close: () => tui.close(),
 			activeEntries: () => tui.activeEntries(),
+			durableEntryIdFor: (sessionEntryId) => tui.durableEntryIdFor?.(sessionEntryId),
 			agentConfig: () => tui.agentConfig(),
 		},
 		forkHost: createDurableForkHost(() => currentLocationId),

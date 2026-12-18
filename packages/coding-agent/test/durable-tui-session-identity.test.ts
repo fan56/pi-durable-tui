@@ -562,8 +562,8 @@ describe("durable-tui facade session identity", () => {
 		const created = await openFacade(location, [userEntry()]);
 
 		expect(created.session.sessionManager.getBranch().map((entry) => entry.id)).toEqual(["1"]);
-		expect(created.durableEntryIdFor("1")).toBe(1);
-		expect(created.durableEntryIdFor("missing")).toBeUndefined();
+		expect(created.durableEntryIdFor?.("1")).toBe(1);
+		expect(created.durableEntryIdFor?.("missing")).toBeUndefined();
 	});
 
 	test("durableEntryIdFor translates live session entry ids back to durable ids", async () => {
@@ -575,8 +575,8 @@ describe("durable-tui facade session identity", () => {
 		h.rootEntries.push(userEntry());
 		callback({ kind: "value", value: { ...fakeContextView(h.rootEntries), docs: {} } });
 
-		await vi.waitFor(() => expect(created.durableEntryIdFor("live-session-1")).toBe(1));
-		expect(created.durableEntryIdFor("missing")).toBeUndefined();
+		await vi.waitFor(() => expect(created.durableEntryIdFor?.("live-session-1")).toBe(1));
+		expect(created.durableEntryIdFor?.("missing")).toBeUndefined();
 	});
 
 	test("pi-topic-memory's subagent gate passes on a durable facade session", async () => {

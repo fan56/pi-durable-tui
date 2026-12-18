@@ -1,0 +1,115 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import { createDurableForkHost } from "../src/experimental/durable-tui/main.ts";
+import type {
+	DurableTuiCurrentSession,
+	DurableTuiSeam,
+	SeedAgentConfig,
+} from "../src/experimental/durable-tui/session-import-types.ts";
+
+const CWD = "/tmp/pi-durable-tui-fork-host-test/project";
+const SESSION_ID = "1794385047177-09d86d9f-d724-4a65-9307-b397f4446936";
+const FORK_SEED_AGENT: SeedAgentConfig = {
+	model: { provider: "faux", modelId: "faux-1" },
+	thinkingLevel: "off",
+};
+
+function userMessage(text: string, timestamp: number) {
+	return { role: "user", content: [{ type: "text", text }], timestamp };
+}
+
+function assistantMessage(text: string, timestamp: number) {
+	return { role: "assistant", content: [{ type: "text", text }], timestamp };
+}
+
+function forkEntry(fields: object): EntryRecord {
+	return { conversationId: 1, ...fields } as unknown as EntryRecord;
+}
+
+function view(): EntryRecord[] {
+	return [
+		forkEntry({ id: 5, kind: "pi.user", model: [userMessage("first question", 100)] }),
+		forkEntry({ id: 6, kind: "pi.assistant", model: [assistantMessage("first answer", 101)] }),
+		forkEntry({ id: 8, kind: "pi.user", model: [userMessage("second question", 102)] }),
+		forkEntry({ id: 11, kind: "pi.user", model: [userMessage("third question", 200)] }),
+		forkEntry({ id: 12, kind: "pi.assistant", model: [assistantMessage("third answer", 201)] }),
+	];
+}
+
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const tempDirs: string[] = [];
+
+beforeEach(() => {
+	const dir = mkdtempSync(join(tmpdir(), "durable-tui-fork-host-agent-"));
+	tempDirs.push(dir);
+	process.env.PI_CODING_AGENT_DIR = dir;
+});
+
+afterEach(() => {
+	delete (globalThis as { __durableTui?: unknown }).__durableTui;
+	vi.restoreAllMocks();
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function setupForkHost(entries: EntryRecord[], sessionIds: ReadonlyMap<string, EntryId>) {
+	const current: DurableTuiCurrentSession = {
+		locationId: SESSION_ID,
+		cwd: CWD,
+		session: {} as AgentSession,
+		close: vi.fn(async () => undefined),
+		activeEntries: vi.fn(async () => entries),
+		durableEntryIdFor: vi.fn((sessionEntryId: string) => sessionIds.get(sessionEntryId)),
+		agentConfig: vi.fn(async () => FORK_SEED_AGENT),
+	};
+	const forkHost = createDurableForkHost(() => SESSION_ID);
+	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
+	return { current, forkHost };
+}
+
+describe("durable-tui fork host entry id translation", () => {
+	test("translates session entry ids to durable ids before planning a fork", async () => {
+		const sessionIds = new Map<string, EntryId>([
+			["session-8", 8 as EntryId],
+			["session-11", 11 as EntryId],
+		]);
+		const { forkHost } = setupForkHost(view(), sessionIds);
+
+		const plan = await forkHost.planFork("session-11", "before");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "before" });
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+	});
+
+	test("translates the leaf session entry id for a clone at the current message", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-12", 12 as EntryId]]);
+		const { forkHost } = setupForkHost(view(), sessionIds);
+
+		const plan = await forkHost.planFork("session-12", "at");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "12", position: "at" });
+		expect(plan.entries).toHaveLength(5);
+	});
+
+	test("passes through durable entry ids for rebuilt transcripts", async () => {
+		const { forkHost } = setupForkHost(view(), new Map());
+
+		const plan = await forkHost.planFork("8", "before");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "8", position: "before" });
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+	});
+
+	test("returns a structured entryNotFound error when no durable entry matches", async () => {
+		const { forkHost } = setupForkHost(view(), new Map());
+
+		await expect(forkHost.planFork("session-unknown", "before")).rejects.toMatchObject({
+			code: "entryNotFound",
+		});
+	});
+});
