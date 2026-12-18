@@ -81,6 +81,12 @@ fi
 echo "==> Cleaning stale durable-tui build artifacts..."
 rm -rf packages/coding-agent/dist/bundle packages/coding-agent/dist/experimental
 
+# Remove any npm tarball (and its checksum) left in the output directory by an
+# earlier run, so this run always repacks from the staging tree just built.
+# Only the npm tarball and its checksum are removed; platform archives and
+# their checksums are kept.
+rm -f "$OUTPUT_DIR"/aiwayds-pi-durable-tui-*.tgz "$OUTPUT_DIR"/aiwayds-pi-durable-tui-*.tgz.sha256
+
 # Build gate. `npm run build` alone is not enough: its tsconfig.build.json
 # excludes src/experimental, so dist/experimental is never recompiled (tsc
 # does not clean dist) and build-coding-agent-bundle.mjs either bundles stale
@@ -228,18 +234,19 @@ write_sha256 "$ARCHIVE"
 
 # npm tarball from the same staging directory. npm names a scoped package
 # @scope/name as scope-name-<version>.tgz; the files whitelist in the manifest
-# keeps package-lock.json out. The tarball is platform-independent, so pack it
-# only once: subsequent platform runs in the same output directory reuse it
-# instead of overwriting it.
+# keeps package-lock.json out. The tarball is platform-independent and is
+# packed fresh on every run (any tarball from a previous run was removed at
+# startup), but at most once per run: the flag below guards the pack so it is
+# not repeated if this script ever iterates over several platforms.
 NPM_ARCHIVE="aiwayds-pi-durable-tui-${VERSION}.tgz"
-if [[ ! -f "$OUTPUT_DIR/$NPM_ARCHIVE" ]]; then
+NPM_PACKED=false
+if [[ "$NPM_PACKED" == "false" ]]; then
     ( cd "$BUNDLE_DIR" && npm pack --pack-destination "$OUTPUT_DIR" >/dev/null )
     if [[ ! -f "$OUTPUT_DIR/$NPM_ARCHIVE" ]]; then
         echo "Expected npm tarball not found: $OUTPUT_DIR/$NPM_ARCHIVE"
         exit 1
     fi
-else
-    echo "==> Reusing existing npm tarball: $OUTPUT_DIR/$NPM_ARCHIVE"
+    NPM_PACKED=true
 fi
 write_sha256 "$NPM_ARCHIVE"
 
