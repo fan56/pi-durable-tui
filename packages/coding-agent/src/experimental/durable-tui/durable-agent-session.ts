@@ -272,7 +272,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			trigger: PromptTrigger,
 			prompt: string,
 			images: ImageContent[] | undefined,
-		): Promise<{ message: BeforeAgentStartMessage | undefined } | undefined> => {
+		): Promise<{ messages: BeforeAgentStartMessage[] } | undefined> => {
 			const runner = session.extensionRunner as Partial<ExtensionRunner>;
 			if (typeof runner.emitBeforeAgentStart !== "function") return undefined;
 			const systemPromptOptions =
@@ -286,12 +286,31 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				systemPromptOptions,
 			});
 			if (outcome.systemPromptIgnored) notifySystemPromptIgnored();
-			return { message: outcome.message };
+			return { messages: outcome.messages };
 		};
-		const customMessageEntry = (message: BeforeAgentStartMessage): InputEntry => ({
-			kind: "tui.custom-message",
-			data: { customType: message.customType, display: message.display === true },
-		});
+		// Write before_agent_start messages ahead of the user input; a busy
+		// conversation queues the write, and inbox boundaries place writes
+		// before user items.
+		const writeBeforeStartMessages = async (messages: readonly BeforeAgentStartMessage[]): Promise<void> => {
+			for (const message of messages) {
+				const data: JsonObject = {
+					customType: message.customType,
+					display: message.display === true,
+					...(message.details === undefined ? {} : { details: toJsonValue(message.details) }),
+				};
+				await root.submit(
+					{
+						type: "write",
+						entry: {
+							kind: "tui.custom-message",
+							data,
+							model: [{ role: "user", content: message.content ?? [], timestamp: Date.now() }],
+						},
+					},
+					context,
+				);
+			}
+		};
 		const runInputHandlers = async (
 			text: string,
 			images: ImageContent[] | undefined,
@@ -332,24 +351,20 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			if (handled === undefined) return;
 			const expandedText = expandInputText(handled.text, expandPromptTemplates);
 			const images = handled.images ?? promptOptions?.images;
-			if (!runState.running) {
+			const wasIdle = !runState.running;
+			if (wasIdle) {
 				const outcome = await runBeforeStart("prompt", expandedText, images);
-				if (outcome?.message !== undefined) {
-					await seam.submitInputWithEntry({
-						content: outcome.message.content ?? [],
-						text: expandedText,
-						...(promptOptions?.streamingBehavior === undefined
-							? {}
-							: { whenBusy: promptOptions.streamingBehavior }),
-						entry: customMessageEntry(outcome.message),
-					});
-					return;
+				if (outcome !== undefined && outcome.messages.length > 0) {
+					await writeBeforeStartMessages(outcome.messages);
 				}
 			}
+			// A concurrent submission may start a run while before_agent_start is awaited:
+			// queue this input instead of throwing, without emitting before_agent_start again.
+			const raced = wasIdle && runState.running;
 			await seam.submitInput({
 				text: expandedText,
 				...(images === undefined ? {} : { images }),
-				whenBusy: promptOptions?.streamingBehavior,
+				whenBusy: raced ? (promptOptions?.streamingBehavior ?? "steer") : promptOptions?.streamingBehavior,
 			});
 		};
 		seam = createRuntimeSeam({
@@ -736,14 +751,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				const expandedText = expandInputText(handled.text, true);
 				if (!runState.running) {
 					const outcome = await runBeforeStart("steer", expandedText, handled.images);
-					if (outcome?.message !== undefined) {
-						await seam.submitInputWithEntry({
-							content: outcome.message.content ?? [],
-							text: expandedText,
-							whenBusy: "steer",
-							entry: customMessageEntry(outcome.message),
-						});
-						return "queued";
+					if (outcome !== undefined && outcome.messages.length > 0) {
+						await writeBeforeStartMessages(outcome.messages);
 					}
 				}
 				await seam.submitInput({
@@ -765,14 +774,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				const expandedText = expandInputText(handled.text, true);
 				if (!runState.running) {
 					const outcome = await runBeforeStart("followUp", expandedText, handled.images);
-					if (outcome?.message !== undefined) {
-						await seam.submitInputWithEntry({
-							content: outcome.message.content ?? [],
-							text: expandedText,
-							whenBusy: "followUp",
-							entry: customMessageEntry(outcome.message),
-						});
-						return "queued";
+					if (outcome !== undefined && outcome.messages.length > 0) {
+						await writeBeforeStartMessages(outcome.messages);
 					}
 				}
 				await seam.submitInput({
@@ -1127,15 +1130,7 @@ export type VisibleCustomMessage = {
 	timestamp: number;
 };
 
-export interface DurableFacadeSeam extends DurableRuntimeSeam {
-	/** Submit an input recorded under `entry` instead of `pi.user` (before_agent_start replacement). */
-	submitInputWithEntry(input: {
-		content: UserInput;
-		text: string;
-		whenBusy?: "steer" | "followUp";
-		entry: InputEntry;
-	}): Promise<void>;
-}
+export type DurableFacadeSeam = DurableRuntimeSeam;
 
 /**
  * Map the seven stable extension-facing entry points onto the durable root
@@ -1244,9 +1239,6 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 	return {
 		async submitInput(input) {
 			await submitPreparedInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined);
-		},
-		async submitInputWithEntry(input) {
-			await submitPreparedInput(input.content, input.text, input.whenBusy, input.entry);
 		},
 		async submitWrite(entry) {
 			if (entry.kind.startsWith("pi.")) {

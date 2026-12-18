@@ -6,8 +6,8 @@
 //   `expandSkillCommand(skills, text)` then `expandPromptTemplate(templates, text)` when
 //   `expandPromptTemplates` is not false; use the returned text as the input to submit.
 // - Before submitting an idle input that starts a durable run, call
-//   `runBeforeAgentStart(runner, { trigger, prompt, images, systemPromptOptions })`; when
-//   `message` is defined, submit it as the input's pre-context custom message. When
+//   `runBeforeAgentStart(runner, { trigger, prompt, images, systemPromptOptions })`; write
+//   each returned message as a pre-context custom message before the user input. When
 //   `systemPromptIgnored` is true, tell the user the handler's system prompt override is
 //   not applied for this run.
 
@@ -48,9 +48,9 @@ export interface BeforeAgentStartRequest {
 	systemPromptOptions: BuildSystemPromptOptions;
 }
 
-/** Outcome of `before_agent_start`: the injected message, and whether a system prompt override was dropped. */
+/** Outcome of `before_agent_start`: injected messages in handler order, and whether a system prompt override was dropped. */
 export interface BeforeAgentStartOutcome {
-	message: BeforeAgentStartMessage | undefined;
+	messages: BeforeAgentStartMessage[];
 	systemPromptIgnored: boolean;
 }
 
@@ -103,7 +103,7 @@ export async function runBeforeAgentStart(
 	const result = await runner.emitBeforeAgentStart(trigger, event.systemPromptOptions);
 	const handlerPrompt = result.systemPromptOptions.forceSystemPrompt;
 	return {
-		message: result.messages[0],
+		messages: [...result.messages],
 		systemPromptIgnored: handlerPrompt !== undefined && handlerPrompt !== event.systemPromptOptions.forceSystemPrompt,
 	};
 }

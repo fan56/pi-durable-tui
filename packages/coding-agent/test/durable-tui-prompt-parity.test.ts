@@ -160,13 +160,21 @@ describe("durable-tui prompt parity", () => {
 			},
 		);
 
-		test("returns the message a handler injected", async () => {
-			const message: BeforeAgentStartMessage = {
-				customType: "topic-memory",
-				content: "remember this",
-				display: false,
-			};
-			const { runner } = makeRunner([message]);
+		test("returns every message handlers injected, in order, with their fields intact", async () => {
+			const messages: BeforeAgentStartMessage[] = [
+				{
+					customType: "topic-memory",
+					content: "remember this",
+					display: false,
+					details: { source: "memory" },
+				},
+				{
+					customType: "ctx.extra",
+					content: [{ type: "text", text: "extra context" }],
+					display: true,
+				},
+			];
+			const { runner } = makeRunner(messages);
 
 			expect(
 				await runBeforeAgentStart(runner, {
@@ -174,10 +182,10 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ message, systemPromptIgnored: false });
+			).toEqual({ messages, systemPromptIgnored: false });
 		});
 
-		test("reports no message and no ignored prompt when handlers return nothing", async () => {
+		test("reports no messages and no ignored prompt when handlers return nothing", async () => {
 			const { runner } = makeRunner();
 
 			expect(
@@ -186,7 +194,7 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ message: undefined, systemPromptIgnored: false });
+			).toEqual({ messages: [], systemPromptIgnored: false });
 		});
 
 		test("flags a handler systemPrompt override as ignored", async () => {
@@ -198,7 +206,7 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ message: undefined, systemPromptIgnored: true });
+			).toEqual({ messages: [], systemPromptIgnored: true });
 		});
 
 		test("does not flag a base systemPrompt override that handlers left untouched", async () => {
@@ -210,7 +218,7 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp", forceSystemPrompt: "same base prompt" },
 				}),
-			).toEqual({ message: undefined, systemPromptIgnored: false });
+			).toEqual({ messages: [], systemPromptIgnored: false });
 		});
 	});
 });

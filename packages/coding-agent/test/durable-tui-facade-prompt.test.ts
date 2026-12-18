@@ -225,6 +225,7 @@ async function setupFacade(): Promise<{
 		appendCustomMessageEntry: ReturnType<typeof vi.fn>;
 	};
 	emit: ReturnType<typeof vi.fn>;
+	pushView: (value: unknown) => void;
 }> {
 	const templates: PromptTemplate[] = [];
 	const skills: Skill[] = [];
@@ -277,12 +278,18 @@ async function setupFacade(): Promise<{
 		wait: vi.fn(async () => ({})),
 		abort: vi.fn(async () => "aborted" as const),
 	};
+	let watchCallback: ((call: { kind: "value"; value: unknown }) => void) | undefined;
 	const root = {
 		id: "conv-1",
 		configure: vi.fn(async () => undefined),
 		agent: vi.fn(async () => ({ model: undefined, thinkingLevel: undefined, tools: [] })),
 		context: vi.fn(async () => ({ entries: [] })),
-		watch: vi.fn(async () => ({ start: vi.fn(), stop: vi.fn(async () => undefined) })),
+		watch: vi.fn(async () => ({
+			start: vi.fn((callback: (call: { kind: "value"; value: unknown }) => void) => {
+				watchCallback = callback;
+			}),
+			stop: vi.fn(async () => undefined),
+		})),
 		submit: vi.fn(async (draft: SubmissionDraft, _context: Context) => {
 			submitted.push(draft);
 			return submission as unknown as Submission;
@@ -329,6 +336,7 @@ async function setupFacade(): Promise<{
 		templates,
 		sessionManager,
 		emit: session._emit,
+		pushView: (value: unknown) => watchCallback?.({ kind: "value", value }),
 	};
 }
 
@@ -473,8 +481,8 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 	test.each([
 		["display false", false],
 		["display true", true],
-	] as const)("submits a replacement message as a tui.custom-message (%s)", async (_name, display) => {
-		const { session, root, beforeStart } = await setupFacade();
+	] as const)("writes a tui.custom-message before the user input (%s)", async (_name, display) => {
+		const { session, submitted, beforeStart } = await setupFacade();
 		beforeStart.messages = [
 			{
 				customType: "ctx.inject",
@@ -485,33 +493,94 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 
 		await session.prompt("ordinary prompt");
 
-		expect(root.submit).toHaveBeenCalledWith(
+		expect(submitted).toEqual([
 			{
-				type: "input",
-				content: "injected context",
-				whenBusy: "steer",
+				type: "write",
 				entry: {
 					kind: "tui.custom-message",
 					data: { customType: "ctx.inject", display },
+					model: [{ role: "user", content: "injected context", timestamp: expect.any(Number) }],
 				},
 			},
-			BACKGROUND_CONTEXT,
-		);
-	});
-
-	test("submits ordinary user input when no before_agent_start message is returned", async () => {
-		const { session, root } = await setupFacade();
-
-		await session.prompt("ordinary prompt");
-
-		expect(root.submit).toHaveBeenCalledWith(
 			{
 				type: "input",
 				content: "ordinary prompt",
 				whenBusy: "steer",
 			},
-			BACKGROUND_CONTEXT,
-		);
+		]);
+	});
+
+	test("writes every before_agent_start message in handler order", async () => {
+		const { session, submitted, beforeStart } = await setupFacade();
+		beforeStart.messages = [
+			{ customType: "ctx.first", content: "first", display: false },
+			{ customType: "ctx.second", content: "second", display: true, details: { source: "memory" } },
+		];
+
+		await session.prompt("ordinary prompt");
+
+		expect(submitted.map((draft) => draft.type)).toEqual(["write", "write", "input"]);
+		expect(submitted).toEqual([
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data: { customType: "ctx.first", display: false },
+					model: [{ role: "user", content: "first", timestamp: expect.any(Number) }],
+				},
+			},
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data: { customType: "ctx.second", display: true, details: { source: "memory" } },
+					model: [{ role: "user", content: "second", timestamp: expect.any(Number) }],
+				},
+			},
+			{
+				type: "input",
+				content: "ordinary prompt",
+				whenBusy: "steer",
+			},
+		]);
+	});
+
+	test("keeps prompt images on the user input and out of the injected message", async () => {
+		const { session, submitted, beforeStart } = await setupFacade();
+		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+		beforeStart.messages = [{ customType: "ctx.inject", content: "injected context", display: false }];
+
+		await session.prompt("look at this", { images: [image] });
+
+		expect(submitted).toEqual([
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data: { customType: "ctx.inject", display: false },
+					model: [{ role: "user", content: "injected context", timestamp: expect.any(Number) }],
+				},
+			},
+			{
+				type: "input",
+				content: [{ type: "text", text: "look at this" }, image],
+				whenBusy: "steer",
+			},
+		]);
+	});
+
+	test("submits ordinary user input when no before_agent_start message is returned", async () => {
+		const { session, submitted } = await setupFacade();
+
+		await session.prompt("ordinary prompt");
+
+		expect(submitted).toEqual([
+			{
+				type: "input",
+				content: "ordinary prompt",
+				whenBusy: "steer",
+			},
+		]);
 	});
 
 	test("emits before_agent_start for idle steer and followUp triggers too", async () => {
@@ -524,6 +593,73 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 		expect(beforeStart.triggers[0]).toEqual({ messageType: "user", prompt: "steer me" });
 		expect(beforeStart.triggers[1]).toEqual({ messageType: "user", prompt: "follow me" });
 		expect(submitted.map((draft) => (draft as { content?: unknown }).content)).toEqual(["steer me", "follow me"]);
+	});
+
+	test.each(["steer", "followUp"] as const)(
+		"writes before_agent_start messages before the idle %s input",
+		async (method) => {
+			const { session, beforeStart, submitted } = await setupFacade();
+			beforeStart.messages = [{ customType: "ctx.inject", content: "injected context", display: false }];
+
+			const disposition =
+				method === "steer" ? await session.steer("queued prompt") : await session.followUp("queued prompt");
+
+			expect(disposition).toBe("queued");
+			expect(submitted).toEqual([
+				{
+					type: "write",
+					entry: {
+						kind: "tui.custom-message",
+						data: { customType: "ctx.inject", display: false },
+						model: [{ role: "user", content: "injected context", timestamp: expect.any(Number) }],
+					},
+				},
+				{
+					type: "input",
+					content: "queued prompt",
+					whenBusy: "steer",
+				},
+			]);
+		},
+	);
+
+	test("queues the input without re-emitting before_agent_start when a run starts during the await", async () => {
+		const { session, runner, beforeStart, submitted, pushView } = await setupFacade();
+		beforeStart.messages = [{ customType: "ctx.inject", content: "injected context", display: false }];
+		runner.emitBeforeAgentStart.mockImplementation(async (trigger: unknown, options: unknown) => {
+			beforeStart.triggers.push(trigger);
+			pushView({
+				conversation: { id: "conv-1" },
+				entries: [],
+				docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+			});
+			await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+			return {
+				messages: beforeStart.messages,
+				systemPromptOptions: normalizeBuildSystemPromptOptions(
+					options as Parameters<typeof normalizeBuildSystemPromptOptions>[0],
+				),
+			};
+		});
+
+		await expect(session.prompt("raced prompt")).resolves.toBeUndefined();
+
+		expect(runner.emitBeforeAgentStart).toHaveBeenCalledTimes(1);
+		expect(submitted).toEqual([
+			{
+				type: "write",
+				entry: {
+					kind: "tui.custom-message",
+					data: { customType: "ctx.inject", display: false },
+					model: [{ role: "user", content: "injected context", timestamp: expect.any(Number) }],
+				},
+			},
+			{
+				type: "input",
+				content: "raced prompt",
+				whenBusy: "steer",
+			},
+		]);
 	});
 
 	test("notifies once when a handler systemPrompt override is ignored", async () => {
