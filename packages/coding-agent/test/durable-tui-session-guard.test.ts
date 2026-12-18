@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
@@ -14,7 +14,7 @@ import type {
 	SessionBeforeTreeEvent,
 	SessionStartEvent,
 } from "../src/core/extensions/types.ts";
-import type { SessionManager } from "../src/core/session-manager.ts";
+import { getDefaultSessionDir, type SessionManager } from "../src/core/session-manager.ts";
 import { createDurableForkHost, createMainRuntimeFactory } from "../src/experimental/durable-tui/main.ts";
 import sessionGuardExtension, {
 	FORK_BEFORE_NOT_USER_NOTICE,
@@ -596,6 +596,7 @@ describe("durable-tui session guard", () => {
 		expect(takePendingSwitch()).toEqual({
 			kind: "import",
 			targetPath: copyPath,
+			resolvedTargetPath: resolve(copyPath),
 			destinationExistedBefore: false,
 		});
 	});
@@ -617,8 +618,56 @@ describe("durable-tui session guard", () => {
 		expect(takePendingSwitch()).toEqual({
 			kind: "import",
 			targetPath: otherCarrier,
+			resolvedTargetPath: resolve(otherCarrier),
 			destinationExistedBefore: false,
 		});
+	});
+
+	test("clears the missing-cwd retry marker after a declined import confirmation", async () => {
+		const handlers = register();
+		const { ctx, notify, confirm } = context(CWD, false);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const missingCwd = join(tempDir(), "gone-project");
+		const stockPath = writeStockSession({ cwd: missingCwd });
+
+		// First event defers to upstream's missing-cwd prompt.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+
+		// Continue retry reaches the import confirmation; declining clears the marker.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toEqual({ cancel: true });
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(notify).toHaveBeenCalledWith(RESUME_IMPORT_CANCELLED_NOTICE, "info");
+		confirm.mockClear();
+		notify.mockClear();
+
+		// The next /resume for the same path must defer to the missing-cwd prompt again.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	test("clears the missing-cwd retry marker on a non-resume switch event", async () => {
+		const handlers = register();
+		const { ctx, confirm } = context(CWD, true);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const missingCwd = join(tempDir(), "gone-project");
+		const stockPath = writeStockSession({ cwd: missingCwd });
+
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(await handler({ type: "session_before_switch", reason: "new" }, ctx)).toBeUndefined();
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
 	});
 });
 
@@ -870,10 +919,15 @@ describe("durable-tui main runtime factory wiring", () => {
 		const { facade } = makeFacade(NEXT_ID, STARTUP_CWD);
 		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => facade);
 		const factory = createMainRuntimeFactory({ createDurableTuiSession: create, baseOptions });
-		const dir = tempDir();
-		const copyPath = join(dir, "imported-copy.jsonl");
-		writeStockSession({ dir, name: "imported-copy.jsonl" });
-		setPendingSwitch({ kind: "import", targetPath: copyPath, destinationExistedBefore: false });
+		const sessionDir = getDefaultSessionDir(STARTUP_CWD);
+		const copyPath = join(sessionDir, "imported-copy.jsonl");
+		writeStockSession({ dir: sessionDir, name: "imported-copy.jsonl" });
+		setPendingSwitch({
+			kind: "import",
+			targetPath: copyPath,
+			resolvedTargetPath: copyPath,
+			destinationExistedBefore: false,
+		});
 
 		await factory(stockOptions({ cwd: STARTUP_CWD, sessionFile: copyPath, reason: "resume" }));
 

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { getDefaultSessionDir } from "../src/core/session-manager.ts";
 import {
 	clearPendingSwitch,
 	getPendingSwitchStore,
@@ -18,6 +19,7 @@ interface SeamHost {
 
 const host = globalThis as SeamHost;
 const tempRoots: string[] = [];
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 function makeTempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "durable-tui-import-seam-"));
@@ -51,6 +53,7 @@ function forkToken(): PendingSwitch {
 }
 
 beforeEach(() => {
+	process.env.PI_CODING_AGENT_DIR = makeTempDir();
 	host.__durableTui = {
 		session: { addExtensionPaths: () => undefined },
 		appliedExtensionPaths: new Set<string>(["existing"]),
@@ -60,6 +63,8 @@ beforeEach(() => {
 afterEach(() => {
 	clearPendingSwitch();
 	delete host.__durableTui;
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
 	for (const dir of tempRoots.splice(0)) {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -75,7 +80,12 @@ describe("pending switch store", () => {
 
 	test("set replaces a previous token and clear drops it", () => {
 		setPendingSwitch({ kind: "resume", targetPath: "/tmp/a.jsonl" });
-		const second: PendingSwitch = { kind: "import", targetPath: "/tmp/b.jsonl", destinationExistedBefore: false };
+		const second: PendingSwitch = {
+			kind: "import",
+			targetPath: "/tmp/b.jsonl",
+			resolvedTargetPath: "/tmp/b.jsonl",
+			destinationExistedBefore: false,
+		};
 		setPendingSwitch(second);
 		expect(takePendingSwitch()).toEqual(second);
 
@@ -121,6 +131,7 @@ describe("matchesPendingSwitch", () => {
 		const imported: PendingSwitch = {
 			kind: "import",
 			targetPath: "/tmp/copy.jsonl",
+			resolvedTargetPath: "/tmp/copy.jsonl",
 			destinationExistedBefore: false,
 		};
 		expect(matchesPendingSwitch(imported, "resume", "/tmp/copy.jsonl")).toBe(true);
@@ -152,19 +163,19 @@ describe("matchesPendingSwitch", () => {
 
 describe("removeImportCopy", () => {
 	test("removes a copy when destination did not exist before", async () => {
-		const dir = makeTempDir();
-		const copy = join(dir, "session-copy.jsonl");
+		const cwd = makeTempDir();
+		const copy = join(getDefaultSessionDir(cwd), "session-copy.jsonl");
 		writeFileSync(copy, "{}\n");
-		const result = await removeImportCopy(copy, false);
+		const result = await removeImportCopy(copy, false, { cwd });
 		expect(result.removed).toBe(true);
 		expect(existsSync(copy)).toBe(false);
 	});
 
 	test("guard 1: skips when destination existed before the event", async () => {
-		const dir = makeTempDir();
-		const copy = join(dir, "existing.jsonl");
+		const cwd = makeTempDir();
+		const copy = join(getDefaultSessionDir(cwd), "existing.jsonl");
 		writeFileSync(copy, "{}\n");
-		const result = await removeImportCopy(copy, true);
+		const result = await removeImportCopy(copy, true, { cwd });
 		expect(result).toEqual({ removed: false, reason: "destination-existed", path: copy });
 		expect(existsSync(copy)).toBe(true);
 	});
@@ -174,39 +185,55 @@ describe("removeImportCopy", () => {
 		expect(await removeImportCopy(undefined, false)).toEqual({ removed: false, reason: "empty-path" });
 	});
 
-	test("guard 2: skips when the path is not the registered path", async () => {
-		const dir = makeTempDir();
-		const copy = join(dir, "copy.jsonl");
-		const other = join(dir, "other.jsonl");
+	test("guard 2: refuses a path outside the cwd's stock session directory", async () => {
+		const cwd = makeTempDir();
+		const copy = join(cwd, "copy.jsonl");
 		writeFileSync(copy, "{}\n");
-		const result = await removeImportCopy(copy, false, { registeredPath: other });
-		expect(result.removed).toBe(false);
-		expect(result.reason).toBe("unregistered-path");
+		const result = await removeImportCopy(copy, false, { cwd });
+		expect(result).toEqual({ removed: false, reason: "outside-session-dir", path: copy });
 		expect(existsSync(copy)).toBe(true);
+
+		const otherCwd = makeTempDir();
+		const otherCopy = join(getDefaultSessionDir(otherCwd), "copy.jsonl");
+		writeFileSync(otherCopy, "{}\n");
+		const otherResult = await removeImportCopy(otherCopy, false, { cwd });
+		expect(otherResult).toEqual({ removed: false, reason: "outside-session-dir", path: otherCopy });
+		expect(existsSync(otherCopy)).toBe(true);
+
+		const nestedDir = join(getDefaultSessionDir(cwd), "nested");
+		mkdirSync(nestedDir, { recursive: true });
+		const nestedCopy = join(nestedDir, "copy.jsonl");
+		writeFileSync(nestedCopy, "{}\n");
+		const nestedResult = await removeImportCopy(nestedCopy, false, { cwd });
+		expect(nestedResult).toEqual({ removed: false, reason: "outside-session-dir", path: nestedCopy });
+		expect(existsSync(nestedCopy)).toBe(true);
+
+		const noCwd = await removeImportCopy(copy, false);
+		expect(noCwd).toEqual({ removed: false, reason: "outside-session-dir", path: copy });
 	});
 
 	test("guard 3: never deletes the user's source file", async () => {
-		const dir = makeTempDir();
-		const source = join(dir, "source.jsonl");
+		const cwd = makeTempDir();
+		const source = join(getDefaultSessionDir(cwd), "source.jsonl");
 		writeFileSync(source, "{}\n");
-		const result = await removeImportCopy(source, false, { registeredPath: source, sourcePath: source });
+		const result = await removeImportCopy(source, false, { cwd, sourcePath: source });
 		expect(result).toEqual({ removed: false, reason: "source-file", path: source });
 		expect(existsSync(source)).toBe(true);
 	});
 
 	test("reports removal failure without throwing", async () => {
-		const dir = makeTempDir();
-		const nonEmptyDir = join(dir, "not-a-file");
+		const cwd = makeTempDir();
+		const nonEmptyDir = join(getDefaultSessionDir(cwd), "not-a-file");
 		mkdirSync(nonEmptyDir);
 		writeFileSync(join(nonEmptyDir, "child.txt"), "keep");
-		const result = await removeImportCopy(nonEmptyDir, false);
+		const result = await removeImportCopy(nonEmptyDir, false, { cwd });
 		expect(result.removed).toBe(false);
 		expect(result.reason).toBe("remove-failed");
 		expect(result.error).toBeTruthy();
 		expect(existsSync(join(nonEmptyDir, "child.txt"))).toBe(true);
 
-		const missing = join(dir, "missing-parent", "copy.jsonl");
-		const missingResult = await removeImportCopy(missing, false);
+		const missing = join(getDefaultSessionDir(cwd), "missing.jsonl");
+		const missingResult = await removeImportCopy(missing, false, { cwd });
 		expect(missingResult.removed).toBe(false);
 		expect(missingResult.reason).toBe("remove-failed");
 	});

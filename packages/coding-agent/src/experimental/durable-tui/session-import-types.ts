@@ -206,7 +206,13 @@ export type PendingSwitch =
 			directory: string;
 			sourcePath?: string;
 	  }
-	| { kind: "import"; targetPath: string; destinationExistedBefore: boolean; sourcePath?: string }
+	| {
+			kind: "import";
+			targetPath: string;
+			/** Resolved target path frozen when the copy is registered. */
+			resolvedTargetPath: string;
+			destinationExistedBefore: boolean;
+	  }
 	| { kind: "fork"; plan: ForkPlan; seedAgent?: SeedAgentConfig };
 
 /** Fork host mounted on the seam (§4.0.2). */
@@ -340,7 +346,7 @@ export type FindImportedByHashFn = (root: string, contentHash: string) => Promis
 export type RemoveImportCopyReason =
 	| "empty-path"
 	| "destination-existed"
-	| "unregistered-path"
+	| "outside-session-dir"
 	| "source-file"
 	| "remove-failed";
 
@@ -353,8 +359,8 @@ export interface RemoveImportCopyResult {
 }
 
 export interface RemoveImportCopyOptions {
-	/** Registered copy path; cleanup is skipped when it differs from `targetPath`. */
-	registeredPath?: string;
+	/** Cwd whose stock default session directory must contain the copy. */
+	cwd?: string;
 	/** User source file; cleanup is skipped when it resolves to `targetPath`. */
 	sourcePath?: string;
 }

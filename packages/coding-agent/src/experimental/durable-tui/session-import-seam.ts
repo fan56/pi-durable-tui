@@ -2,8 +2,10 @@
 // copy cleanup (ticket 016 §4.0.1, §4.1.6, WP6a).
 
 import { rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
+import { getSessionsDir } from "../../config.ts";
 import type { SessionStartEvent } from "../../core/extensions/types.ts";
+import { getDefaultSessionDir } from "../../core/session-manager.ts";
 import type {
 	DurableTuiSeam,
 	PendingSwitch,
@@ -92,10 +94,10 @@ export function matchesPendingSwitch(
 }
 
 /**
- * Delete the copy made by /import under three guards (§4.1.6): the destination
- * did not exist before the event, the path matches the registered copy path,
- * and it is not the user's source file. Failures are reported, never thrown.
- * An empty or undefined `targetPath` is a no-op.
+ * Delete the copy made by /import under guards (§4.1.6): the destination did
+ * not exist before the event, it is not the user's source file, and it lives
+ * directly inside the cwd's stock default session directory. Failures are
+ * reported, never thrown. An empty or undefined `targetPath` is a no-op.
  */
 export async function removeImportCopy(
 	targetPath: string | undefined,
@@ -108,15 +110,21 @@ export async function removeImportCopy(
 	if (destinationExistedBefore !== false) {
 		return { removed: false, reason: "destination-existed", path: targetPath };
 	}
-	const registeredPath = options?.registeredPath ?? targetPath;
-	if (resolve(registeredPath) !== resolve(targetPath)) {
-		return { removed: false, reason: "unregistered-path", path: targetPath };
-	}
 	if (options?.sourcePath !== undefined && resolve(options.sourcePath) === resolve(targetPath)) {
 		return { removed: false, reason: "source-file", path: targetPath };
 	}
+	const resolvedTarget = resolve(targetPath);
+	const outside: RemoveImportCopyResult = {
+		removed: false,
+		reason: "outside-session-dir",
+		path: targetPath,
+	};
+	if (options?.cwd === undefined) return outside;
+	const sessionsRoot = resolve(getSessionsDir());
+	if (!resolvedTarget.startsWith(`${sessionsRoot}${sep}`)) return outside;
+	if (dirname(resolvedTarget) !== resolve(getDefaultSessionDir(options.cwd))) return outside;
 	try {
-		await rm(targetPath);
+		await rm(resolvedTarget);
 		return { removed: true, path: targetPath };
 	} catch (error) {
 		return {

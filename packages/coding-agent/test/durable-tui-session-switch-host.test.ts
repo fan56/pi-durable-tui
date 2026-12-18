@@ -302,7 +302,12 @@ describe("durable-tui session switch host", () => {
 			removeImportCopy,
 		});
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "import", targetPath: "/stable/copy.jsonl", destinationExistedBefore: false });
+		seamInfo.setPending({
+			kind: "import",
+			targetPath: "/stable/copy.jsonl",
+			resolvedTargetPath: "/stable/resolved-copy.jsonl",
+			destinationExistedBefore: false,
+		});
 
 		const result = await factory(
 			makeRuntimeOptions({
@@ -324,8 +329,8 @@ describe("durable-tui session switch host", () => {
 		expect("importPlan" in options).toBe(false);
 		expect("sidecar" in options).toBe(false);
 		expect(removeImportCopy).toHaveBeenCalledTimes(1);
-		expect(removeImportCopy).toHaveBeenCalledWith("/stable/copy.jsonl", false, {
-			registeredPath: "/stable/copy.jsonl",
+		expect(removeImportCopy).toHaveBeenCalledWith("/stable/resolved-copy.jsonl", false, {
+			cwd: EFFECTIVE_CWD,
 		});
 		expect(result.session).toBe(nextFacade.session);
 		expect(result.diagnostics.some((diagnostic) => diagnostic.type === "info")).toBe(false);
@@ -350,7 +355,12 @@ describe("durable-tui session switch host", () => {
 			removeImportCopy,
 		});
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "import", targetPath: "/stable/copy.jsonl", destinationExistedBefore: false });
+		seamInfo.setPending({
+			kind: "import",
+			targetPath: "/stable/copy.jsonl",
+			resolvedTargetPath: "/stable/copy.jsonl",
+			destinationExistedBefore: false,
+		});
 		const previousFile = carrierPath(EFFECTIVE_CWD, ID_A);
 
 		const result = await factory(
@@ -406,7 +416,12 @@ describe("durable-tui session switch host", () => {
 			removeImportCopy,
 		});
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "import", targetPath: "/stable/source.jsonl", destinationExistedBefore: true });
+		seamInfo.setPending({
+			kind: "import",
+			targetPath: "/stable/source.jsonl",
+			resolvedTargetPath: "/stable/source.jsonl",
+			destinationExistedBefore: true,
+		});
 
 		await factory(
 			makeRuntimeOptions({
@@ -439,7 +454,12 @@ describe("durable-tui session switch host", () => {
 			onLocationChange,
 		});
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "import", targetPath: "/stable/copy.jsonl", destinationExistedBefore: false });
+		seamInfo.setPending({
+			kind: "import",
+			targetPath: "/stable/copy.jsonl",
+			resolvedTargetPath: "/stable/copy.jsonl",
+			destinationExistedBefore: false,
+		});
 		const previousFile = carrierPath(PREVIOUS_CWD, ID_A);
 
 		const result = await factory(

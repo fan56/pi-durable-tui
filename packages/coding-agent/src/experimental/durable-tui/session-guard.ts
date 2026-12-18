@@ -84,15 +84,19 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 		// Every switch event starts clean: a token left by an earlier failed
 		// upstream step must never leak into this one (§4.0.1).
 		clearPendingSwitch();
+		// "new" (ctx.newSession, /new, /clear) has no target file to inspect.
+		if (event.reason !== "resume" || event.targetSessionFile === undefined) {
+			awaitingMissingCwdRetry = undefined;
+			return;
+		}
 		if (awaitingMissingCwdRetry !== undefined && awaitingMissingCwdRetry !== event.targetSessionFile) {
 			awaitingMissingCwdRetry = undefined;
 		}
-		// "new" (ctx.newSession, /new, /clear) has no target file to inspect.
-		if (event.reason !== "resume" || event.targetSessionFile === undefined) return;
 		try {
 			return await handleResumeTarget(event.targetSessionFile, ctx);
 		} catch (error) {
 			clearPendingSwitch();
+			awaitingMissingCwdRetry = undefined;
 			const detail = error instanceof Error ? error.message : String(error);
 			notify(ctx, `durable-tui: could not prepare the session switch (${detail}) — staying in the current session`);
 			return { cancel: true };
@@ -103,15 +107,20 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Promise<{ cancel: boolean } | undefined> {
 	// Only the carrier paths this fork's picker hands to the factory are
 	// durable; the factory resolves the durable id from them.
-	if (durableIdFromCarrierPath(targetPath, ctx.cwd) !== undefined) return undefined;
+	if (durableIdFromCarrierPath(targetPath, ctx.cwd) !== undefined) {
+		awaitingMissingCwdRetry = undefined;
+		return undefined;
+	}
 
 	// /import emits session_before_switch("resume", <copy>) before copying;
 	// the copy does not exist yet (except sourceAlreadyStored, which exists and
 	// follows the resume path safely: no copy cleanup is attempted).
 	if (!existsSync(targetPath)) {
+		awaitingMissingCwdRetry = undefined;
 		setPendingSwitch({
 			kind: "import",
 			targetPath,
+			resolvedTargetPath: resolve(targetPath),
 			destinationExistedBefore: false,
 		});
 		return undefined;
@@ -123,6 +132,7 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 		readFileSync(targetPath);
 	} catch {
 		clearPendingSwitch();
+		awaitingMissingCwdRetry = undefined;
 		notify(
 			ctx,
 			`durable-tui: cannot read ${targetPath} — check the path and its permissions, then try /resume again (staying in the current session)`,
@@ -132,6 +142,7 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 	const plan = planStockImport({ kind: "file", path: targetPath });
 	if (plan.empty) {
 		clearPendingSwitch();
+		awaitingMissingCwdRetry = undefined;
 		if (plan.source.id === "" && plan.source.cwd === "" && plan.source.createdAt === "") {
 			notify(
 				ctx,
@@ -164,6 +175,7 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 	const effectiveCwd = effectiveCwdOf(plan.source.cwd, ctx.cwd);
 	const existing = await findImportedByHash(tuiSessionsRoot(effectiveCwd), plan.contentHash);
 	if (existing !== undefined) {
+		awaitingMissingCwdRetry = undefined;
 		setPendingSwitch({
 			kind: "reuse",
 			targetPath,
@@ -177,15 +189,18 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 
 	if (!ctx.hasUI) {
 		clearPendingSwitch();
+		awaitingMissingCwdRetry = undefined;
 		notify(ctx, RESUME_CONFIRM_UNAVAILABLE_NOTICE);
 		return { cancel: true };
 	}
 	const confirmed = await ctx.ui.confirm(RESUME_IMPORT_CONFIRM_TITLE, RESUME_IMPORT_CONFIRM_MESSAGE);
 	if (!confirmed) {
 		clearPendingSwitch();
+		awaitingMissingCwdRetry = undefined;
 		notify(ctx, RESUME_IMPORT_CANCELLED_NOTICE, "info");
 		return { cancel: true };
 	}
+	awaitingMissingCwdRetry = undefined;
 	setPendingSwitch({ kind: "resume", targetPath, sourcePath: targetPath });
 	return undefined;
 }

@@ -165,13 +165,15 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 		deps.onLocationChange?.(facade.locationId);
 	};
 
-	const cleanupImportCopy = async (token: ImportToken): Promise<void> => {
+	const cleanupImportCopy = async (token: ImportToken, cwd: string): Promise<void> => {
 		if (token.destinationExistedBefore !== false) return;
-		const cleanupOptions: RemoveImportCopyOptions = { registeredPath: token.targetPath };
-		const sourcePath = optionalSourcePath(token);
-		if (sourcePath !== undefined) cleanupOptions.sourcePath = sourcePath;
+		const cleanupOptions: RemoveImportCopyOptions = { cwd };
 		try {
-			const result = await deps.removeImportCopy(token.targetPath, token.destinationExistedBefore, cleanupOptions);
+			const result = await deps.removeImportCopy(
+				token.resolvedTargetPath,
+				token.destinationExistedBefore,
+				cleanupOptions,
+			);
 			if (
 				result.removed === false &&
 				result.reason !== "destination-existed" &&
@@ -180,7 +182,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			) {
 				const detail = result.error === undefined ? "" : ` — ${result.error}`;
 				console.error(
-					`[durable-tui] import copy cleanup skipped (${result.reason ?? "unknown"}): ${result.path ?? token.targetPath}${detail}`,
+					`[durable-tui] import copy cleanup skipped (${result.reason ?? "unknown"}): ${result.path ?? token.resolvedTargetPath}${detail}`,
 				);
 			}
 		} catch (error) {
@@ -290,7 +292,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			activate(facade);
 			if (cleanupToken !== undefined) {
 				copyCleaned = true;
-				await cleanupImportCopy(cleanupToken);
+				await cleanupImportCopy(cleanupToken, previous?.cwd ?? options.cwd);
 			}
 			return toRuntimeResult(facade, diagnostics);
 		} catch (error) {
@@ -311,7 +313,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			}
 			if (cleanupToken !== undefined && !copyCleaned) {
 				copyCleaned = true;
-				await cleanupImportCopy(cleanupToken);
+				await cleanupImportCopy(cleanupToken, previous?.cwd ?? options.cwd);
 			}
 			if (previous === undefined) throw error;
 			try {
@@ -496,11 +498,6 @@ function seedAgentFromSession(session: AgentSession | undefined): SeedAgentConfi
 	const thinkingLevel: unknown = session.thinkingLevel;
 	if (typeof thinkingLevel === "string") result.thinkingLevel = thinkingLevel;
 	return result.model === undefined && result.thinkingLevel === undefined ? undefined : result;
-}
-
-function optionalSourcePath(token: ImportToken): string | undefined {
-	const record: Record<string, unknown> = token as unknown as Record<string, unknown>;
-	return typeof record.sourcePath === "string" ? record.sourcePath : undefined;
 }
 
 function toRuntimeResult(
