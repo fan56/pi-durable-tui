@@ -205,7 +205,7 @@ describe("tool bridge afterTool hook", () => {
 			input: { text: "secret" },
 			parentToolCallId: "parent-2",
 		});
-		expect(seamCall.input).not.toBe(call.arguments);
+		expect(seamCall.input).toBe(call.arguments);
 		expect(passedResult).toBe(result);
 		expect(replaced).toMatchObject({
 			output: [{ type: "text", text: "redacted" }],
@@ -213,6 +213,36 @@ describe("tool bridge afterTool hook", () => {
 			isError: true,
 		});
 		expect(replaced?.diagnostics).toEqual(result.diagnostics);
+	});
+
+	test("leaves structuredOutput untouched when the tool declares no schema", async () => {
+		const emitToolCall = vi.fn(async (_call: SeamToolCall): Promise<{ arguments?: JsonObject }> => ({}));
+		const emitToolResult = vi.fn(
+			async (_call: SeamToolCall, result: ToolExecutionResult): Promise<ToolExecutionResult> => ({
+				...result,
+				output: [{ type: "text", text: "replaced" }],
+				structuredOutput: { leaked: true },
+			}),
+		);
+		const { hooks, extension } = setupBridge(
+			[
+				{
+					name: "mcp__plain",
+					description: "no schema",
+					parameters: { type: "object" },
+					execute: async () => ({ content: [] }),
+				},
+			],
+			{ emitToolCall, emitToolResult },
+		);
+		expect(extension.tools?.[0]?.structuredOutputSchema).toBeUndefined();
+		const result: ToolExecutionResult = { output: [{ type: "text", text: "original" }], isError: false };
+
+		const replaced = await hooks().afterTool(callFixture({ name: "mcp__plain" }), result, undefined, undefined);
+
+		expect(replaced).toMatchObject({ output: [{ type: "text", text: "replaced" }], isError: false });
+		expect(replaced?.structuredOutput).toBeUndefined();
+		expect(replaced !== undefined && "structuredOutput" in replaced).toBe(false);
 	});
 });
 

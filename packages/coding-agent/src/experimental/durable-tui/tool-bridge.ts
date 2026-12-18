@@ -141,10 +141,29 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 			const seamCall: SeamToolCall = {
 				toolCallId: call.id,
 				toolName: call.name,
-				input: structuredClone(call.arguments),
+				// Known difference from stable: durable's afterTool receives the raw model arguments, not rewritten/validated.
+				input: call.arguments,
 				...(call.parent === undefined ? {} : { parentToolCallId: call.parent.callId }),
 			};
-			return await hooks.emitToolResult(seamCall, result);
+			const replaced = await hooks.emitToolResult(seamCall, result);
+			const entry = registry
+				.snapshot()
+				.tools()
+				.find((each) => each.extension.name === BRIDGE_EXTENSION_NAME && each.tool.name === call.name);
+			if (
+				entry?.tool.structuredOutputSchema !== undefined ||
+				replaced.structuredOutput === result.structuredOutput
+			) {
+				return replaced;
+			}
+			// Bridged tools declare no structuredOutputSchema; the harness drops
+			// structuredOutput and reports an extension error. Ignore any
+			// structuredContent write-back unless the tool declares the schema.
+			if (result.structuredOutput === undefined) {
+				const { structuredOutput: _dropped, ...rest } = replaced;
+				return rest;
+			}
+			return { ...replaced, structuredOutput: result.structuredOutput };
 		},
 	};
 
