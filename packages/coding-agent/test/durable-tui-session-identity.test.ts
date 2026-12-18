@@ -1,16 +1,28 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import type { EntryRecord, Submission, SubmissionDraft } from "@earendil-works/pi-durable";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-ai";
+import type { EntryDraft, EntryRecord, ModelRef, Submission, SubmissionDraft } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
-import type { SessionManager } from "../src/core/session-manager.ts";
-import {
-	createDurableTuiSession,
-	type DurableTuiSession,
-} from "../src/experimental/durable-tui/durable-agent-session.ts";
+import type { SessionStartEvent } from "../src/core/extensions/types.ts";
+import { buildContextEntries, type SessionManager } from "../src/core/session-manager.ts";
+import { createDurableTuiSession } from "../src/experimental/durable-tui/durable-agent-session.ts";
+import type {
+	DurableTuiSessionFacade,
+	DurableTuiSessionFacadeOptions,
+	DurableTuiSessionSidecarSeed,
+	ImportCompactionPlan,
+	ImportEntry,
+	ImportPlan,
+	SeedAgentConfig,
+	SkipReason,
+} from "../src/experimental/durable-tui/session-import-types.ts";
+import { ImportVerificationError } from "../src/experimental/durable-tui/session-import-write.ts";
 import type { TuiSessionLocation } from "../src/experimental/durable-tui/session-location.ts";
+import { writeInitialMeta } from "../src/experimental/durable-tui/session-meta.ts";
 
 vi.mock("../src/utils/sleep.ts", () => ({
 	sleep: async () => undefined,
@@ -27,6 +39,28 @@ const h = vi.hoisted(() => ({
 	sessionFactory: undefined as unknown,
 	location: undefined as unknown as TuiSessionLocation,
 	rootEntries: [] as EntryRecord[],
+	agentState: {
+		model: undefined as ModelRef | undefined,
+		thinkingLevel: undefined as string | undefined,
+		tools: [] as unknown[],
+	},
+	initialModel: {
+		model: undefined as ModelRef | undefined,
+		thinkingLevel: undefined as string | undefined,
+		fallbackMessage: undefined as string | undefined,
+	},
+	initialCalls: [] as unknown[][],
+	models: new Map<string, unknown>(),
+	sessionOptions: undefined as
+		| {
+				sessionManager?: SessionManager;
+				model?: { provider: string; id: string };
+				thinkingLevel?: string;
+				sessionStartEvent?: SessionStartEvent;
+		  }
+		| undefined,
+	events: [] as string[],
+	afterWrite: undefined as (() => void) | undefined,
 	registry: {
 		install: vi.fn(),
 		subscribe: vi.fn(),
@@ -44,6 +78,8 @@ vi.mock("@earendil-works/pi-durable/storage/sqlite/node", () => ({
 vi.mock("../src/core/agent-session-services.ts", () => ({
 	createAgentSessionServices: vi.fn(async () => h.services),
 	createAgentSessionFromServices: vi.fn(async (options: unknown) => {
+		h.sessionOptions = options as typeof h.sessionOptions;
+		h.events.push("session");
 		const factory = h.sessionFactory as (options: unknown) => Promise<AgentSession>;
 		const session = await factory(options);
 		h.session = session;
@@ -58,11 +94,10 @@ vi.mock("../src/experimental/durable-tui/harness-setup.ts", () => ({
 		env = {};
 		async cleanup(): Promise<void> {}
 	},
-	findInitialAgentModel: vi.fn(async () => ({
-		model: undefined,
-		thinkingLevel: undefined,
-		fallbackMessage: undefined,
-	})),
+	findInitialAgentModel: vi.fn(async (...args: unknown[]) => {
+		h.initialCalls.push(args);
+		return h.initialModel;
+	}),
 }));
 vi.mock("../src/experimental/durable-tui/session-location.ts", () => ({
 	selectTuiSession: vi.fn(async () => h.location),
@@ -177,7 +212,7 @@ class FakeAgentSession {
 }
 
 const tempDirs: string[] = [];
-const createdSessions: DurableTuiSession[] = [];
+const createdSessions: DurableTuiSessionFacade[] = [];
 
 function makeTempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-identity-"));
@@ -198,15 +233,88 @@ function makeLocation(base: string, id: string, created: boolean): TuiSessionLoc
 	};
 }
 
+/** Minimal durable ContextView: head marker first, then entries from its head id on. */
+function fakeContextView(records: readonly EntryRecord[]): {
+	head?: EntryRecord;
+	entries: EntryRecord[];
+	contributions: never[][];
+	messages: Message[];
+} {
+	let head: EntryRecord | undefined;
+	for (const record of records) if (record.head !== undefined) head = record;
+	const entries: EntryRecord[] = [];
+	if (head === undefined) {
+		entries.push(...records);
+	} else {
+		const start = Number(head.head);
+		entries.push(head);
+		for (const record of records) {
+			if (record.id === head.id || record.head !== undefined) continue;
+			if (Number(record.id) >= start) entries.push(record);
+		}
+	}
+	const messages: Message[] = [];
+	for (const entry of entries) {
+		for (const message of entry.model ?? []) {
+			if (
+				message.role === "assistant" &&
+				(message.stopReason === "aborted" || message.stopReason === "error" || message.stopReason === "deferred")
+			) {
+				continue;
+			}
+			messages.push(message);
+		}
+	}
+	return { ...(head === undefined ? {} : { head }), entries, contributions: entries.map(() => []), messages };
+}
+
 function setupSession(options: { location: TuiSessionLocation; rootId?: number; entries?: EntryRecord[] }): void {
 	const location = options.location;
 	h.location = location;
-	h.rootEntries = options.entries ?? [];
+	h.rootEntries = [...(options.entries ?? [])];
+	h.agentState = { model: undefined, thinkingLevel: undefined, tools: [] };
+	let nextId = h.rootEntries.reduce((max, item) => Math.max(max, Number(item.id)), 0) + 1;
 	h.root = {
 		id: options.rootId ?? 1,
-		configure: vi.fn(async () => undefined),
-		agent: vi.fn(async () => ({ model: undefined, thinkingLevel: undefined, tools: [] })),
-		context: vi.fn(async () => ({ entries: h.rootEntries })),
+		configure: vi.fn(async (change: { model?: ModelRef; thinkingLevel?: string }) => {
+			h.events.push("configure");
+			h.agentState = {
+				...h.agentState,
+				...(change.model === undefined ? {} : { model: change.model }),
+				...(change.thinkingLevel === undefined ? {} : { thinkingLevel: change.thinkingLevel }),
+			};
+		}),
+		agent: vi.fn(async () => h.agentState),
+		context: vi.fn(async () => fakeContextView(h.rootEntries)),
+		commit: vi.fn(
+			async (
+				callback: (tx: {
+					appendEntry: (conversationId: unknown, draft: EntryDraft) => Promise<EntryRecord>;
+				}) => Promise<unknown>,
+				_context: Context,
+			) => {
+				h.events.push("write");
+				const result = await callback({
+					appendEntry: async (_conversationId: unknown, draft: EntryDraft) => {
+						const id = nextId++;
+						const head = draft.head === "self" ? id : draft.head;
+						const record = {
+							id,
+							conversationId: 1,
+							kind: draft.kind,
+							...(draft.model === undefined ? {} : { model: draft.model }),
+							...(draft.data === undefined ? {} : { data: draft.data }),
+							...(head === undefined ? {} : { head }),
+							...(draft.edits === undefined ? {} : { edits: draft.edits }),
+						} as unknown as EntryRecord;
+						h.rootEntries.push(record);
+						return record;
+					},
+				});
+				h.afterWrite?.();
+				return result;
+			},
+		),
 		watch: vi.fn(async () => ({
 			start: vi.fn(),
 			stop: vi.fn(async () => undefined),
@@ -224,7 +332,10 @@ function setupSession(options: { location: TuiSessionLocation; rootId?: number; 
 	h.services = {
 		cwd: location.cwd,
 		agentDir: location.directory,
-		modelRuntime: { getModel: vi.fn(() => undefined), hasConfiguredAuth: vi.fn(() => true) },
+		modelRuntime: {
+			getModel: vi.fn((provider: string, modelId: string) => h.models.get(`${provider}/${modelId}`)),
+			hasConfiguredAuth: vi.fn(() => true),
+		},
 		settingsManager: {
 			getRetrySettings: vi.fn(() => ({ maxRetries: 1 })),
 			getCompactionSettings: vi.fn(() => ({})),
@@ -241,9 +352,13 @@ function setupSession(options: { location: TuiSessionLocation; rootId?: number; 
 	};
 }
 
-async function openFacade(location: TuiSessionLocation, entries?: EntryRecord[]): Promise<DurableTuiSession> {
+async function openFacade(
+	location: TuiSessionLocation,
+	entries?: EntryRecord[],
+	options: Partial<DurableTuiSessionFacadeOptions> = {},
+): Promise<DurableTuiSessionFacade> {
 	setupSession({ location, ...(entries === undefined ? {} : { entries }) });
-	const created = await createDurableTuiSession({ cwd: location.cwd, continueSession: !location.created });
+	const created = await createDurableTuiSession({ cwd: location.cwd, continueSession: !location.created, ...options });
 	createdSessions.push(created);
 	return created;
 }
@@ -256,8 +371,84 @@ function userEntry(): EntryRecord {
 	} as unknown as EntryRecord;
 }
 
+function importedUser(text: string): UserMessage {
+	return { role: "user", content: [{ type: "text", text }], timestamp: 1 };
+}
+
+function importedAssistant(text: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "faux",
+		provider: "faux",
+		model: "faux",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: 2,
+	};
+}
+
+function zeroSkipped(): Record<SkipReason, number> {
+	return {
+		offBranch: 0,
+		preCompaction: 0,
+		keptCompaction: 0,
+		keptSystem: 0,
+		compactionDetails: 0,
+		excludedBash: 0,
+		label: 0,
+		usage: 0,
+		orphanToolResult: 0,
+		contextEditOmitted: 0,
+		unknownKind: 0,
+	};
+}
+
+function makeImportPlan(
+	entries: ImportEntry[],
+	options: { keptCount?: number; compaction?: ImportCompactionPlan; seedAgent?: SeedAgentConfig } = {},
+): ImportPlan {
+	return {
+		contentHash: "content-hash",
+		source: { id: "source-session", cwd: "/tmp/source", createdAt: "2026-01-01T00:00:00.000Z" },
+		entries,
+		keptCount: options.keptCount ?? entries.length,
+		...(options.compaction === undefined ? {} : { compaction: options.compaction }),
+		...(options.seedAgent === undefined ? {} : { seedAgent: options.seedAgent }),
+		skipped: zeroSkipped(),
+		empty: entries.length === 0 && options.compaction === undefined,
+	};
+}
+
+function textOf(message: AgentMessage | undefined): string {
+	if (message === undefined || message.role === "system") return "";
+	const content = (message as { content?: unknown }).content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter(
+			(item): item is { type: string; text?: string } =>
+				typeof item === "object" && item !== null && (item as { type?: unknown }).type === "text",
+		)
+		.map((item) => item.text ?? "")
+		.join("");
+}
+
 beforeEach(() => {
 	vi.clearAllMocks();
+	h.initialModel = { model: undefined, thinkingLevel: undefined, fallbackMessage: undefined };
+	h.initialCalls = [];
+	h.models.clear();
+	h.events = [];
+	h.sessionOptions = undefined;
+	h.afterWrite = undefined;
 });
 
 afterEach(async () => {
@@ -330,5 +521,222 @@ describe("durable-tui facade session identity", () => {
 		expect(isSubagentSession(ctx)).toBe(false);
 		expect(tracks(ctx, false)).toBe(true);
 		expect(sidOf(ctx)).toBe(SESSION_ID_A);
+	});
+});
+
+describe("durable-tui facade import seeding", () => {
+	test("seeds a new session from an import plan and rebuilds the transcript from it", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const plan = makeImportPlan([
+			{ kind: "pi.user", model: [importedUser("imported question")] },
+			{ kind: "pi.assistant", model: [importedAssistant("imported answer")] },
+		]);
+		const created = await openFacade(location, undefined, { importPlan: plan });
+
+		expect(h.events).toEqual(["configure", "write", "session"]);
+		await expect(created.activeEntries().then((entries) => entries.map((entry) => entry.kind))).resolves.toEqual([
+			"pi.user",
+			"pi.assistant",
+		]);
+
+		const branch = created.session.sessionManager.getBranch();
+		expect(branch.map((entry) => entry.id)).toEqual(["1", "2"]);
+		expect(branch.map((entry) => (entry.type === "message" ? entry.message.role : ""))).toEqual([
+			"user",
+			"assistant",
+		]);
+		const messages = created.session.sessionManager.buildSessionContext().messages;
+		expect(messages.map(textOf)).toEqual(["imported question", "imported answer"]);
+		const entries = await created.activeEntries();
+		expect(entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+	});
+
+	test("writes a compaction plan with the resolved head and rebuilds the compacted transcript", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const plan = makeImportPlan(
+			[
+				{ kind: "pi.user", model: [importedUser("u1")] },
+				{ kind: "pi.assistant", model: [importedAssistant("a1")] },
+				{ kind: "pi.user", model: [importedUser("u2")] },
+				{ kind: "pi.assistant", model: [importedAssistant("a2")] },
+			],
+			{ keptCount: 3, compaction: { summary: "the summary", timestamp: 500, firstKeptIndex: 1 } },
+		);
+		const created = await openFacade(location, undefined, { importPlan: plan });
+
+		const active = await created.activeEntries();
+		expect(active.map((entry) => entry.kind)).toEqual(["pi.compaction", "pi.assistant", "pi.user", "pi.assistant"]);
+		expect(active.map((entry) => String(entry.id))).toEqual(["5", "2", "3", "4"]);
+		expect(String(active[0]!.head)).toBe("2");
+
+		const branch = created.session.sessionManager.getBranch();
+		expect(branch.map((entry) => entry.id)).toEqual(["5", "2", "3", "4"]);
+		const compaction = branch.find((entry) => entry.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("expected a compaction entry");
+		expect(compaction.summary).toBe("the summary");
+		expect(compaction.firstKeptEntryId).toBe("2");
+		expect(created.session.sessionManager.getEntry("2")?.type).toBe("message");
+		const context = buildContextEntries(created.session.sessionManager.getEntries());
+		expect(context.map((entry) => entry.id)).toEqual(["5", "2", "3", "4"]);
+	});
+
+	test("seedAgent overrides the CLI model and the settings default", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const seedModel = { provider: "faux", id: "faux-1", reasoning: true };
+		const cliModel = { provider: "cli", id: "cli-model", reasoning: false };
+		h.models.set("faux/faux-1", seedModel);
+		h.models.set("cli/cli-model", cliModel);
+		h.initialModel = {
+			model: { provider: "cli", modelId: "cli-model" },
+			thinkingLevel: "low",
+			fallbackMessage: undefined,
+		};
+		const created = await openFacade(location, undefined, {
+			model: { provider: "cli", model: "cli-model" },
+			seedAgent: { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "high" },
+		});
+
+		expect(h.initialCalls[0]?.[2]).toEqual({ provider: "cli", model: "cli-model" });
+		expect(h.sessionOptions?.model).toMatchObject({ provider: "faux", id: "faux-1" });
+		expect(h.sessionOptions?.thinkingLevel).toBe("high");
+		expect(await created.agentConfig()).toEqual({
+			model: { provider: "faux", modelId: "faux-1" },
+			thinkingLevel: "high",
+		});
+	});
+
+	test("seedAgent falls back to the default model with a warning when its model is unavailable", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const cliModel = { provider: "cli", id: "cli-model", reasoning: false };
+		h.models.set("cli/cli-model", cliModel);
+		h.initialModel = {
+			model: { provider: "cli", modelId: "cli-model" },
+			thinkingLevel: "low",
+			fallbackMessage: undefined,
+		};
+		const created = await openFacade(location, undefined, {
+			seedAgent: { model: { provider: "missing", modelId: "none" }, thinkingLevel: "off" },
+		});
+
+		expect(h.sessionOptions?.model).toMatchObject({ provider: "cli", id: "cli-model" });
+		expect(h.sessionOptions?.thinkingLevel).toBe("off");
+		expect(created.services.diagnostics).toEqual([
+			expect.objectContaining({
+				type: "warning",
+				message: expect.stringContaining("missing/none"),
+			}),
+		]);
+	});
+
+	test("passes sessionStartEvent through to createAgentSessionFromServices", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const event: SessionStartEvent = { type: "session_start", reason: "fork" };
+		await openFacade(location, undefined, { sessionStartEvent: event });
+
+		expect(h.sessionOptions?.sessionStartEvent).toEqual(event);
+	});
+
+	test("keeps the defaults for a new session without import options", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const cliModel = { provider: "cli", id: "cli-model", reasoning: false };
+		h.models.set("cli/cli-model", cliModel);
+		h.initialModel = {
+			model: { provider: "cli", modelId: "cli-model" },
+			thinkingLevel: "low",
+			fallbackMessage: undefined,
+		};
+		const created = await openFacade(location);
+
+		expect(h.events).toEqual(["configure", "session"]);
+		const root = h.root as { commit: ReturnType<typeof vi.fn> };
+		expect(root.commit).not.toHaveBeenCalled();
+		expect(h.sessionOptions?.model).toMatchObject({ provider: "cli", id: "cli-model" });
+		expect(h.sessionOptions?.thinkingLevel).toBe("low");
+		expect(h.sessionOptions?.sessionStartEvent).toBeUndefined();
+		expect(vi.mocked(writeInitialMeta)).toHaveBeenCalledWith(location, undefined);
+		expect(created.session.sessionManager.getBranch()).toEqual([]);
+	});
+
+	test("returns the effective cwd and the root conversation id", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const created = await openFacade(location);
+
+		expect(created.cwd).toBe(location.cwd);
+		expect(created.conversationId).toBe(1);
+		await expect(created.activeEntries().then((entries) => entries.length)).resolves.toBe(0);
+	});
+
+	test("writes the sidecar seed fields for a new session", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const actualMeta = await vi.importActual<typeof import("../src/experimental/durable-tui/session-meta.ts")>(
+			"../src/experimental/durable-tui/session-meta.ts",
+		);
+		vi.mocked(writeInitialMeta).mockImplementationOnce((target, seed) => actualMeta.writeInitialMeta(target, seed));
+		const sidecar: DurableTuiSessionSidecarSeed = {
+			title: "Imported session",
+			name: "imported-name",
+			importedFrom: {
+				sourceId: "source-session",
+				sourceCwd: "/tmp/source",
+				sourceCreatedAt: "2026-01-01T00:00:00.000Z",
+				contentHash: "content-hash",
+				skipped: zeroSkipped(),
+			},
+			parent: { id: "parent-session", entryId: "7", position: "at" },
+		};
+		await openFacade(location, undefined, { sidecar });
+
+		expect(vi.mocked(writeInitialMeta)).toHaveBeenCalledWith(location, sidecar);
+		const stored = JSON.parse(readFileSync(join(location.directory, "session.json"), "utf-8")) as Record<
+			string,
+			unknown
+		>;
+		expect(stored).toMatchObject({
+			id: SESSION_ID_A,
+			cwd: location.cwd,
+			title: "Imported session",
+			name: "imported-name",
+			importedFrom: sidecar.importedFrom,
+			parent: sidecar.parent,
+		});
+	});
+
+	test("throws a verification error and releases the location when the imported projection mismatches", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const plan = makeImportPlan([{ kind: "pi.user", model: [importedUser("imported question")] }]);
+		// Drop the written entry before verifyImport reads the projection.
+		h.afterWrite = () => {
+			h.rootEntries.pop();
+		};
+
+		await expect(openFacade(location, undefined, { importPlan: plan })).rejects.toBeInstanceOf(
+			ImportVerificationError,
+		);
+		const harness = h.harness as { close: ReturnType<typeof vi.fn> };
+		expect(harness.close).toHaveBeenCalled();
+		expect(location.release).toHaveBeenCalled();
+	});
+
+	test("propagates a write failure before any entry is stored", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const plan = makeImportPlan([{ kind: "pi.user", model: [importedUser("imported question")] }], {
+			keptCount: 5,
+		});
+
+		await expect(openFacade(location, undefined, { importPlan: plan })).rejects.toBeInstanceOf(RangeError);
+		expect(h.rootEntries).toEqual([]);
+		expect(h.events).not.toContain("write");
+		expect(h.events).not.toContain("session");
+		expect(location.release).toHaveBeenCalled();
+	});
+
+	test("treats an empty plan as a no-op transcript", async () => {
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		const created = await openFacade(location, undefined, { importPlan: makeImportPlan([]) });
+
+		expect(h.events).toEqual(["configure", "session"]);
+		expect(h.rootEntries).toEqual([]);
+		expect(created.session.sessionManager.getSessionId()).toBe(SESSION_ID_A);
+		expect(created.session.sessionManager.getBranch()).toEqual([]);
 	});
 });

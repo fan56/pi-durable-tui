@@ -2,6 +2,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { describe, expect, test } from "vitest";
 import {
 	buildContextEntries,
+	CURRENT_SESSION_VERSION,
 	type SessionEntry,
 	SessionManager,
 	sessionEntryToContextMessages,
@@ -431,6 +432,66 @@ describe("rebuildTranscript", () => {
 			details: { count: 2, tags: ["a"] },
 		});
 		expect(chain[1]!.details).toBeUndefined();
+	});
+
+	test("a rebuilt compacted transcript survives SessionManager.inMemory without reissuing ids", () => {
+		const entries = [
+			entry({
+				id: "c1",
+				kind: "pi.compaction",
+				head: "e2",
+				data: { reason: "threshold" },
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "<summary>\nThe summary.\n</summary>" }],
+						timestamp: "",
+					},
+				],
+			}),
+			entry({ id: "e2", kind: "pi.user", model: [userMessage("kept")] }),
+			entry({ id: "e3", kind: "pi.assistant", model: [assistantMessage("after")] }),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const header = rebuilt.fileEntries[0] as { version?: number };
+		expect(header.version).toBe(CURRENT_SESSION_VERSION);
+
+		const manager = SessionManager.inMemory("/tmp/lab", {}, rebuilt.fileEntries);
+		const branch = manager.getBranch();
+		expect(branch.map((item) => item.id)).toEqual(["c1", "e2", "e3"]);
+		const compaction = branch.find((item) => item.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("expected a compaction entry");
+		expect(compaction.firstKeptEntryId).toBe("e2");
+		// The retained segment start resolves on the loaded chain (not dangling).
+		expect(manager.getEntry(compaction.firstKeptEntryId)?.type).toBe("message");
+		expect(buildContextEntries(manager.getEntries()).map((item) => item.id)).toEqual(["c1", "e2", "e3"]);
+	});
+
+	test("rewrites a compaction head that names an entry skipped by mapping", () => {
+		const entries = [
+			entry({
+				id: "c1",
+				kind: "pi.compaction",
+				head: "r1",
+				data: { reason: "threshold" },
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "<summary>\nThe summary.\n</summary>" }],
+						timestamp: "",
+					},
+				],
+			}),
+			entry({ id: "r1", kind: "pi.reset" }),
+			entry({ id: "e2", kind: "pi.user", model: [userMessage("kept")] }),
+		];
+		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
+		const compaction = rebuilt.fileEntries.find((item) => (item as { type?: string }).type === "compaction") as {
+			firstKeptEntryId: string;
+		};
+		expect(compaction.firstKeptEntryId).toBe("e2");
+		const manager = SessionManager.inMemory("/tmp/lab", {}, rebuilt.fileEntries);
+		expect(manager.getEntry("e2")?.type).toBe("message");
 	});
 
 	test("rebuilt messages and metadata are mutable copies of frozen durable entries", () => {

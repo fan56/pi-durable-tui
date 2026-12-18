@@ -20,7 +20,13 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { CustomMessageEntry, FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
+import {
+	CURRENT_SESSION_VERSION,
+	type CustomMessageEntry,
+	type FileEntry,
+	type SessionEntry,
+	type SessionHeader,
+} from "../../core/session-manager.ts";
 import { cloneValue, normalizeUserMessage } from "./event-adapter.ts";
 
 const SUMMARY_OPEN = "<summary>";
@@ -164,8 +170,12 @@ export function rebuildTranscript(
 	entries: readonly EntryRecord[],
 ): RebuiltTranscript {
 	const timestamp = new Date().toISOString();
+	// Current version: an unversioned header makes SessionManager.inMemory run
+	// v1->v2 migration, which reissues every entry id and leaves compaction
+	// firstKeptEntryId dangling.
 	const header: SessionHeader = {
 		type: "session",
+		version: CURRENT_SESSION_VERSION,
 		id: conversationId,
 		timestamp,
 		cwd,
@@ -181,6 +191,19 @@ export function rebuildTranscript(
 		}
 		mapped.push(sessionEntry);
 		idMap.set(String(entry.id), sessionEntry.id);
+	}
+	// A compaction head naming an entry that did not survive mapping (a bare
+	// reset, say) falls back to the next mapped entry, keeping the retained
+	// segment start resolvable on the rebuilt chain.
+	const mappedIds = new Set(mapped.map((item) => item.id));
+	for (let i = 0; i < mapped.length; i++) {
+		const item = mapped[i]!;
+		if (item.type !== "compaction") continue;
+		if (item.firstKeptEntryId === "" || mappedIds.has(item.firstKeptEntryId)) continue;
+		const next = mapped.slice(i + 1).find((candidate) => candidate.type !== "compaction");
+		const firstKeptEntryId = next?.id ?? "";
+		mapped[i] = { ...item, firstKeptEntryId };
+		if (firstKeptEntryId !== "") mappedIds.add(firstKeptEntryId);
 	}
 	// Linearize: each entry's parent is the previous mapped entry (mirrors the
 	// durable active-transcript order; ids may be reused but parentage is what

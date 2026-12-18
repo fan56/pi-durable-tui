@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ImageContent, Message, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
+import type { Api, ImageContent, Message, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	Conversation,
@@ -88,6 +88,12 @@ import {
 	type PromptTrigger,
 	runBeforeAgentStart,
 } from "./prompt-parity.ts";
+import type {
+	DurableTuiSessionFacade,
+	DurableTuiSessionFacadeOptions,
+	SeedAgentConfig,
+} from "./session-import-types.ts";
+import { verifyImport, writeImportPlan } from "./session-import-write.ts";
 import { selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
@@ -123,7 +129,7 @@ export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
 	cwd: string;
 	/** Attach the newest existing session for cwd instead of creating one. */
-	continueSession: boolean;
+	continueSession?: boolean;
 	/** Attach one specific session by its directory id (overrides continueSession). */
 	sessionId?: string;
 	/** Explicit provider/model override (mirrors stable --provider/--model). */
@@ -155,11 +161,13 @@ export interface QueuedInput {
 	mirrored?: boolean;
 }
 
-export async function createDurableTuiSession(options: DurableTuiSessionOptions): Promise<DurableTuiSession> {
+export async function createDurableTuiSession(
+	options: DurableTuiSessionFacadeOptions,
+): Promise<DurableTuiSessionFacade> {
 	const context = BACKGROUND_CONTEXT;
 	const location =
 		options.sessionId === undefined
-			? await selectTuiSession(options.cwd, options.continueSession)
+			? await selectTuiSession(options.cwd, options.continueSession === true)
 			: await selectTuiSessionById(options.cwd, options.sessionId);
 	let closed = false;
 	let target: AgentSession | undefined;
@@ -209,21 +217,31 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		});
 
 		// Initial model: the conversation's own pi.agent doc wins on resume
-		// (model choices survive restarts), else settings/CLI defaults.
+		// (model choices survive restarts), else seedAgent (ticket 016 §4.1.5),
+		// else CLI --provider/--model, else settings defaults.
 		const initial =
 			options.model === undefined
 				? await findInitialAgentModel(services.settingsManager, services.modelRuntime)
 				: await findInitialAgentModel(services.settingsManager, services.modelRuntime, options.model);
+		const seedAgent = resolveSeedAgent(options.seedAgent, services);
 		if (location.created) {
 			// A fresh conversation needs its pi.agent model seeded; a resumed
 			// one keeps what it had (configure would clobber the user's pick).
+			const configureModel = seedAgent.model ?? initial.model;
+			const configureThinkingLevel = seedAgent.thinkingLevel ?? initial.thinkingLevel;
 			await root.configure(
 				{
-					...(initial.model === undefined ? {} : { model: initial.model }),
-					...(initial.thinkingLevel === undefined ? {} : { thinkingLevel: initial.thinkingLevel }),
+					...(configureModel === undefined ? {} : { model: configureModel }),
+					...(configureThinkingLevel === undefined ? {} : { thinkingLevel: configureThinkingLevel }),
 				},
 				context,
 			);
+		}
+		// Import plan order (ticket 016 §4.0): configure(seedAgent) -> write ->
+		// verify -> snapshot -> rebuild, all before harness.resume().
+		if (options.importPlan !== undefined) {
+			await writeImportPlan(root, options.importPlan, context);
+			await verifyImport(root, options.importPlan, context);
 		}
 		const resolvedAgent = await root.agent(context);
 		const modelRef: ModelRef | undefined = resolvedAgent.model ?? initial.model;
@@ -238,7 +256,12 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// first watch frame lands after the caller's first prompt.
 		const snapshotEntries = (await root.context(context)).entries;
 		const durableIdToSessionId = new Map<string, string>();
-		const rebuilt = location.created ? undefined : rebuildTranscript(String(root.id), location.cwd, snapshotEntries);
+		// A new directory with an import plan rebuilds too: the rebuild is what
+		// puts the imported entries into the in-memory transcript.
+		const rebuilt =
+			location.created && options.importPlan === undefined
+				? undefined
+				: rebuildTranscript(String(root.id), location.cwd, snapshotEntries);
 		let baselineThroughEntryId: string | undefined;
 		for (const entry of snapshotEntries) {
 			const id = String(entry.id);
@@ -253,9 +276,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// PI_DURABLE_SESSION_ID env extensions read), and the carrier path names
 		// the session file without ever writing JSONL (the manager stays
 		// in-memory; SQLite owns the transcript).
-		const sessionManager: SessionManager = location.created
-			? SessionManager.inMemory(location.cwd, { id: location.id })
-			: SessionManager.inMemory(location.cwd, {}, withRebuiltSessionId(rebuilt!.fileEntries, location.id));
+		const sessionManager: SessionManager =
+			rebuilt === undefined
+				? SessionManager.inMemory(location.cwd, { id: location.id })
+				: SessionManager.inMemory(location.cwd, {}, withRebuiltSessionId(rebuilt.fileEntries, location.id));
 		attachSessionFileIdentity(sessionManager, join(location.directory, SESSION_CARRIER_NAME));
 		if (rebuilt !== undefined) {
 			for (const [durableId, sessionId] of rebuilt.idMap) durableIdToSessionId.set(durableId, sessionId);
@@ -266,12 +290,13 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			sessionManager,
 			model,
 			thinkingLevel,
+			...(options.sessionStartEvent === undefined ? {} : { sessionStartEvent: options.sessionStartEvent }),
 		});
 		target = created.session;
 		const session = target;
 		const internals: HeadlessSessionContract = bindHeadlessInternals(target);
 		setCurrentTuiSessionId(location.id);
-		await writeInitialMeta(location);
+		await writeInitialMeta(location, location.created ? options.sidecar : undefined);
 		// The title latch must be durable, not per-facade-instance: switching
 		// back to an old session and prompting must not overwrite its title.
 		let titleRecorded = (await readMeta(location.directory))?.title !== undefined;
@@ -1671,6 +1696,17 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			extensionsResult: created.extensionsResult,
 			modelFallbackMessage: initial.fallbackMessage,
 			locationId: location.id,
+			cwd: location.cwd,
+			conversationId: Number(root.id),
+			activeEntries: async (): Promise<EntryRecord[]> => [...(await root.context(context)).entries],
+			agentConfig: async (): Promise<SeedAgentConfig> => {
+				const agent = await root.agent(context);
+				const thinkingLevel = agent.thinkingLevel as string | undefined;
+				return {
+					...(agent.model === undefined ? {} : { model: agent.model }),
+					...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+				};
+			},
 			throwingRuntimeFactory,
 			close: closeDurable,
 		};
@@ -2094,6 +2130,54 @@ type PendingVisibleEcho = {
 	token: string;
 	expiresAt: number;
 };
+
+const MODEL_THINKING_LEVELS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function isModelThinkingLevel(value: string): value is ModelThinkingLevel {
+	return MODEL_THINKING_LEVELS.has(value);
+}
+
+/**
+ * Resolve the facade `seedAgent` option (ticket 016 §4.1.5): a model missing
+ * from the runtime falls back with a warning; a valid thinking level is
+ * clamped to the seeded model's capabilities.
+ */
+function resolveSeedAgent(
+	seed: SeedAgentConfig | undefined,
+	services: Pick<AgentSessionServices, "modelRuntime" | "diagnostics">,
+): { readonly model?: ModelRef; readonly thinkingLevel?: ModelThinkingLevel } {
+	if (seed === undefined) return {};
+	let model: ModelRef | undefined;
+	let modelObject: Model<Api> | undefined;
+	if (seed.model !== undefined) {
+		const resolved = services.modelRuntime.getModel(seed.model.provider, seed.model.modelId);
+		if (resolved === undefined) {
+			services.diagnostics.push({
+				type: "warning",
+				message: `seedAgent model ${seed.model.provider}/${seed.model.modelId} is not available; using the default model`,
+			});
+		} else {
+			model = { provider: seed.model.provider, modelId: seed.model.modelId };
+			modelObject = resolved;
+		}
+	}
+	let thinkingLevel: ModelThinkingLevel | undefined;
+	if (seed.thinkingLevel !== undefined) {
+		if (isModelThinkingLevel(seed.thinkingLevel)) {
+			thinkingLevel =
+				modelObject === undefined ? seed.thinkingLevel : clampThinkingLevel(modelObject, seed.thinkingLevel);
+		} else {
+			services.diagnostics.push({
+				type: "warning",
+				message: `seedAgent thinking level ${seed.thinkingLevel} is not supported; using the default`,
+			});
+		}
+	}
+	return {
+		...(model === undefined ? {} : { model }),
+		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+	};
+}
 
 /**
  * Upstream SessionManager keeps `sessionFile` private and only populates it
