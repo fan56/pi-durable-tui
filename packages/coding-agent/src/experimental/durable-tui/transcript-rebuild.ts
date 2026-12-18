@@ -4,11 +4,10 @@
 // (wayfinder ticket 009, resolution 6, gap 1).
 //
 // Mapping (durable entries.ts → session-manager.ts entry types):
-//   pi.user / pi.assistant / pi.tool-result → { type: "message", message }
+//   pi.user / pi.assistant / pi.tool-result / pi.system → { type: "message", message }
+//     (pi.system keeps its system message so tool loadouts restore from the branch)
 //   pi.compaction → { type: "compaction", summary, firstKeptEntryId, tokensBefore }
 //   pi.reset with a handoff user message → { type: "message" }; without → skipped
-//   pi.system (positional prompt) → skipped: stable has no transcript
-//     counterpart, so rebuilt context estimates run slightly low.
 //   tui.custom-entry (display-only write with data { customType, data? })
 //     → { type: "custom", customType, data } (pi.appendEntry parity)
 //   tui.custom-message (extension custom message: data { customType, display },
@@ -60,8 +59,10 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			};
 		}
 		case "pi.assistant":
-		case "pi.tool-result": {
+		case "pi.tool-result":
+		case "pi.system": {
 			if (message === undefined) return undefined;
+			if (entry.kind === "pi.system" && message.role !== "system") return undefined;
 			return {
 				type: "message",
 				message: cloneValue(message) as AgentMessage,
@@ -122,7 +123,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			};
 		}
 		default:
-			// pi.system and unknown/future kinds: display-only here.
+			// Unknown/future kinds: display-only here.
 			return undefined;
 	}
 }
