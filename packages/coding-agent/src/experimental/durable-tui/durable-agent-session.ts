@@ -47,6 +47,7 @@ import type {
 } from "../../core/agent-session.ts";
 import type { AgentSessionServices } from "../../core/agent-session-services.ts";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../core/agent-session-services.ts";
+import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../../core/auth-guidance.ts";
 import type { CompactionResult } from "../../core/compaction/compaction.ts";
 import { prepareCompaction } from "../../core/compaction/compaction.ts";
 import type { ExtensionRunner } from "../../core/extensions/runner.ts";
@@ -356,6 +357,28 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			if (result.action === "transform") return { text: result.text, images: result.images ?? images };
 			return { text, images };
 		};
+		/** Mirror AgentSession's model/auth preflight so prompt() throws before a doomed durable run starts. */
+		const assertModelAndAuth = async (): Promise<void> => {
+			const model = session.model;
+			if (model === undefined) return;
+			const runtime = services.modelRuntime as {
+				hasConfiguredAuth?: (providerId: string) => boolean;
+				checkAuth?: (providerId: string) => Promise<unknown>;
+				isUsingOAuth?: (providerId: string) => boolean;
+			};
+			const hasConfiguredAuth =
+				runtime.hasConfiguredAuth?.(model.provider) === true ||
+				(runtime.checkAuth !== undefined && (await runtime.checkAuth(model.provider)) !== undefined);
+			if (hasConfiguredAuth) return;
+			if (runtime.isUsingOAuth?.(model.provider) === true) {
+				throw new Error(
+					`Authentication failed for "${model.provider}". ` +
+						`Credentials may have expired or network is unavailable. ` +
+						`Run '/login ${model.provider}' to re-authenticate.`,
+				);
+			}
+			throw new Error(formatNoApiKeyFoundMessage(model.provider));
+		};
 		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
 			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
 			// Extension commands ("/name args") execute immediately, exactly
@@ -382,6 +405,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			const images = handled.images ?? promptOptions?.images;
 			const wasIdle = !runState.running;
 			if (wasIdle) {
+				// A prompt sent while a run streams is queued without requiring a model and auth.
+				await assertModelAndAuth();
 				const outcome = await runBeforeStart("prompt", expandedText, images);
 				if (outcome !== undefined && outcome.messages.length > 0) {
 					await writeBeforeStartMessages(outcome.messages);
@@ -1430,7 +1455,10 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		}
 		if (recordTitle) deps.recordTitle(text);
 		try {
-			await submission.wait(context);
+			const settled = await submission.wait(context);
+			if (settled.status === "unanswered" && settled.reason === "no_model") {
+				throw new Error(formatNoModelSelectedMessage());
+			}
 		} catch (error) {
 			if (runState.runStarts === before) runState.running = wasRunning;
 			throw error;

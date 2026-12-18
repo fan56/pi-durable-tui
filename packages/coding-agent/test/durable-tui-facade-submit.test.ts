@@ -18,6 +18,7 @@ import {
 	type DurableFacadeRunState,
 	type DurableRuntimeSeamDeps,
 } from "../src/experimental/durable-tui/durable-agent-session.ts";
+import { findInitialAgentModel } from "../src/experimental/durable-tui/harness-setup.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
@@ -168,6 +169,44 @@ describe("durable-tui runtime seam: real durable queued input", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	test("surfaces a durable no_model failure as a prompt error", async () => {
+		const submission = {
+			id: "sub-no-model",
+			status: vi.fn(),
+			wait: vi.fn(async () => ({ status: "unanswered", reason: "no_model" })),
+			abort: vi.fn(async () => "settled" as const),
+		};
+		const root = { submit: vi.fn(async () => submission) };
+		const runState: DurableFacadeRunState = {
+			running: false,
+			compacting: false,
+			abortRequested: false,
+			runStarts: 0,
+		};
+		const seam = createRuntimeSeam({
+			root: root as unknown as DurableRuntimeSeamDeps["root"],
+			context: BACKGROUND_CONTEXT,
+			extensionRunner: {
+				emitToolCall: async () => undefined,
+				emitToolResult: async (_event: unknown, result: unknown) => result,
+				emitError: vi.fn(),
+			} as unknown as DurableRuntimeSeamDeps["extensionRunner"],
+			prompt: async () => undefined,
+			runState,
+			steeringMessages: [],
+			followUpMessages: [],
+			emitQueueUpdate: vi.fn(),
+			recordTitle: vi.fn(),
+			pendingQueuedInputs: [],
+			reportError: vi.fn(),
+		});
+
+		await expect(seam.submitInput({ text: "hello" })).rejects.toThrow(
+			/No model selected\.\n\nUse \/login to log into a provider/,
+		);
+		expect(runState.running).toBe(false);
+	});
 });
 
 describe("durable-tui facade prompt with a real durable harness", () => {
@@ -230,6 +269,65 @@ describe("durable-tui facade prompt with a real durable harness", () => {
 			expect(last?.role).toBe("assistant");
 			expect(last?.role === "assistant" ? JSON.stringify(last.content) : "").toContain("PRINT-OK");
 			expect(events.some((event) => event.type === "agent_end")).toBe(true);
+		} finally {
+			await created.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("prompt rejects with login guidance when no model is configured", async () => {
+		vi.mocked(findInitialAgentModel).mockResolvedValueOnce({
+			model: undefined,
+			thinkingLevel: undefined,
+			fallbackMessage: undefined,
+		});
+		const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-facade-no-model-"));
+		const sessionDir = join(dir, "session");
+		mkdirSync(sessionDir, { recursive: true });
+		const models = createModels();
+		const modelRuntime = getModelRuntime(await createInMemoryModelRegistry(AuthStorage.inMemory()));
+		h.location = { ...h.location, cwd: dir, directory: sessionDir, database: join(sessionDir, "session.sqlite") };
+		h.registry = createRegistry();
+		h.services = {
+			cwd: dir,
+			agentDir: sessionDir,
+			modelRuntime: models,
+			settingsManager: {
+				getRetrySettings: () => ({ maxRetries: 0 }),
+				getCompactionSettings: () => ({}),
+				getSteeringMode: () => "one-at-a-time",
+				getFollowUpMode: () => "one-at-a-time",
+			},
+			resourceLoader: {
+				getSkills: () => ({ skills: [], diagnostics: [] }),
+				getPrompts: () => ({ prompts: [], diagnostics: [] }),
+			},
+			diagnostics: [],
+		};
+		h.sessionFactory = async (options: unknown) => {
+			const { sessionManager } = options as { sessionManager: SessionManager };
+			return new AgentSession({
+				agent: new Agent({
+					getApiKey: () => undefined,
+					streamFn: streamSimple,
+					initialState: {
+						systemPrompt: "You are a helpful assistant.",
+						tools: [],
+						thinkingLevel: "off",
+					},
+				}),
+				sessionManager,
+				settingsManager: SettingsManager.inMemory(),
+				cwd: dir,
+				modelRuntime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		const created = await createDurableTuiSession({ cwd: dir, continueSession: false });
+		try {
+			await expect(created.session.prompt("Reply with exactly GATES-PRINT-OK")).rejects.toThrow(
+				"No API key found for the selected model.\n\nUse /login to log into a provider via OAuth or API key.",
+			);
 		} finally {
 			await created.close();
 			rmSync(dir, { recursive: true, force: true });

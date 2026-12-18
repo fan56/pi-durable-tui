@@ -347,6 +347,22 @@ describe("runDurablePrintMode", () => {
 		expect(errorSpy).toHaveBeenCalledWith("provider failure");
 	});
 
+	it("prints a rejected prompt error to stderr and returns exit code 1", async () => {
+		const runtimeHost = createRuntimeHost();
+		const message =
+			"No API key found for the selected model.\n\nUse /login to log into a provider via OAuth or API key.";
+		runtimeHost.session.prompt.mockRejectedValueOnce(new Error(message));
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const exitCode = await runDurablePrintMode(runtimeHost as unknown as AgentSessionRuntime, {
+			mode: "text",
+			initialMessage: "Reply with exactly GATES-PRINT-OK",
+		});
+
+		expect(exitCode).toBe(1);
+		expect(errorSpy).toHaveBeenCalledWith(message);
+	});
+
 	it("maps an unexpected rejection to exit code 1", async () => {
 		const runtimeHost = createRuntimeHost();
 		runtimeHost.dispose.mockRejectedValueOnce(new Error("dispose failed"));
