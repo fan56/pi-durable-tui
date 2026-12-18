@@ -78,6 +78,26 @@ each release archive as `UPSTREAM-CHANGELOG.md`.
   thinking phase to `pi-think-panel` when it is loaded (`/activity think
   auto|activity|off`, default `auto`), and still yields to the native expanded
   thinking block with `hideThinkingBlock: false`.
+- **Print mode no longer fails silently with empty output.** A missing model or
+  credentials now fails with an actionable error on stderr and a non-zero exit
+  code instead of a silent no-op run.
+- **Your own prompt now renders in the live transcript.** Live `pi.user` entries
+  emit a paired `message_start` / `message_end`, so user input appears as soon
+  as it is submitted and steering / follow-up queue entries dequeue as they are
+  placed.
+- **`/compact` no longer crashes** when assigning to a frozen durable record.
+  Emitted messages, streaming partials, and custom-message payloads are
+  deep-copied before they reach the TUI.
+- **Auto-compaction summaries are no longer shown as duplicated user
+  messages.** The event adapter maps only transcript message entries
+  (`pi.user`, `pi.assistant`, `pi.tool-result`, and user `pi.reset` handoffs);
+  `pi.compaction` and `pi.system` surface only through `appendedEntries`.
+- **Queued message mirrors clear correctly**, including while a busy
+  `pi.sendMessage` queues a custom message. Custom-message entries stay out of
+  the steering / follow-up text mirrors, and placed entries are removed by
+  submission identity.
+- **Aborted runs skip `agent_before_settle`** and settle directly, matching
+  upstream behavior.
 
 ### Known differences and not in this release
 

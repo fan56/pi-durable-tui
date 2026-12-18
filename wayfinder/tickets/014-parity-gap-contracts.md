@@ -1,6 +1,6 @@
 # 014 — 差距修复并行开工：DurableRuntimeSeam 契约与全量加载共存规则
 
-日期：2026-12-18。状态：已按 oldfox 评审修订，并与已落地提交及修复后的实际行为对齐（见 §7；本文只含契约与排期，不含实现代码）。
+日期：2026-12-18（第三轮修订：2026-12-19）。状态：已按 oldfox 三轮评审修订，并与已落地提交及修复后的实际行为对齐（见 §7；本文只含契约与排期，不含实现代码）。
 
 ## 1. 背景
 
@@ -128,7 +128,7 @@ interface DurableRuntimeSeam {
 | `emitToolResult` | 处理器抛错由 `runner.emitToolResult` 自行 `emitError`，不影响结果；返回入参。 |
 | `persistCustomEntry` | 内存追加失败 → 抛给调用方（与上游一致）。durable 持久化失败 → 不抛给调用方，**只走 `runner.emitError` 上报**（event `append_entry`）；条目在本次进程内仍可见。顺序写死：先同步 `sessionManager.appendCustomEntry` + 发 `entry_appended`，再异步写 durable（orchestrator 在 `pi.appendEntry` 之后同步读 `getBranch().at(-1)`，`@aiwayds/pi-orchestrator/src/tools/handoff.ts:185-186`）。记录形态：`{ kind: "tui.custom-entry", data: { customType, data? } }`。 |
 | `sendUserMessage` | 同 `prompt` 覆盖（含排队即返回 / 空闲等本轮结束的提交契约）：忙碌且无 `deliverAs` → 抛；输入被扩展 `input` 处理器消费 → 正常返回。沿用原版默认 `expandPromptTemplates: false`、`source: "extension"`（agent-session.ts:2620-2648），不继承交互默认的 `true` / `"interactive"`。 |
-| `sendMessage` | 四种情况见 4.4；已落地（a656a4555 + b9f00cfc5）。compaction 进行中抛错（同 `prompt`）；只有 idle 且 `triggerTurn: true`（非 `nextTurn`）走起 run 路径并等待本轮结束，其余写带 `model` 的 `tui.custom-message`（忙时排入 inbox，不进当前 turn）；运行中触发 turn 按 `deliverAs` 排队并随接纳返回。 |
+| `sendMessage` | 四种情况见 4.4；已落地（a656a4555 + b9f00cfc5）。compaction 进行中抛错（同 `prompt`）；只有 idle 且 `triggerTurn: true`（非 `nextTurn`）走起 run 路径并等待本轮结束，其余写带 `model` 的 `tui.custom-message`（忙时排入 inbox，不进当前 turn；`details` 写入 durable data；`display:true` 在写入成功后内存预写并立即显示一次）；运行中触发 turn 按 `deliverAs` 排队并随接纳返回（带 `tui.custom-message` entry 不进入队列文本镜像，见 4.4）。 |
 
 ### 4.4 `sendMessage` 的四种情况
 
@@ -136,11 +136,13 @@ interface DurableRuntimeSeam {
 | --- | --- |
 | 运行中，`triggerTurn !== false`，`deliverAs` 为 `steer` 或缺省 | `{ type: "input", content: 文本, entry: { kind: "tui.custom-message", data: { customType, display } }, whenBusy: "steer" }` |
 | 运行中，`triggerTurn !== false`，`deliverAs: "followUp"` 或 `"nextTurn"` | 同上，`whenBusy: "followUp"`（`nextTurn` 用 followUp 近似，见 4.6） |
-| 运行中，`triggerTurn: false` | 延迟追加（只进上下文）：写带 `model` 的 `tui.custom-message` 条目（忙时排入 `pi.inbox`，不进当前 turn）；`display:true` 时同时内存预写并立即显示（见 4.5） |
+| 运行中，`triggerTurn: false` | 延迟追加（只进上下文）：写带 `model` 的 `tui.custom-message` 条目（忙时排入 `pi.inbox`，不进当前 turn）；`display:true` 时在 durable 写入成功后做内存预写并立即显示一次（写失败不显示，见 4.5） |
 | idle，`triggerTurn: true` | `input` 提交，带 `tui.custom-message` entry，不设 `whenBusy`（起 run） |
 | idle，`triggerTurn` 非 true（含显式 `false`、未给 `triggerTurn`、`deliverAs: "nextTurn"`） | 写带 `model` 的 `tui.custom-message` 条目：追加条目、settle `done`、不起 run（submissions.ts:210-215） |
 
-`CustomMessageLike = { customType: string; content: string | readonly (TextContent | ImageContent)[]; display?: boolean; details?: unknown }`。`triggerTurn:false` 与 idle 仅上下文分支的 durable 原语是「带 `model` 的 write」——idle 下即追加条目、settle `done`、不起 run；忙时进入 `pi.inbox` 延后放置。两种情况已由 a656a4555 落地（不再抛「暂未实现」，也不再经 `runner.emitError` 报 `send_message`）；`sendMessage` 在 compaction 进行中抛错（8bee7cb47）。
+`CustomMessageLike = { customType: string; content: string | readonly (TextContent | ImageContent)[]; display?: boolean; details?: unknown }`。`triggerTurn:false` 与 idle 仅上下文分支的 durable 原语是「带 `model` 的 write」——idle 下即追加条目、settle `done`、不起 run；忙时进入 `pi.inbox` 延后放置。两种情况已由 a656a4555 落地（不再抛「暂未实现」，也不再经 `runner.emitError` 报 `send_message`）；`sendMessage` 在 compaction 进行中抛错（8bee7cb47）；`details` 写入 durable `data`（88cc02d39）。
+
+排队与镜像：运行中触发 turn 的 `sendMessage`（上表前两行）走 `input` 排队；带 `tui.custom-message` entry 的排队输入**不进入** steering / followUp 文本镜像（对齐原版 `sendCustomMessage`，ac7371e97），放置时按提交身份（`pi.live.run.inputs` 中的 submission id）兜底清理 pending 记录，文本镜像只移除被标记为镜像的条目。
 
 ### 4.5 事件 payload 字段映射表
 
@@ -151,7 +153,7 @@ interface DurableRuntimeSeam {
 | `toolName` | `call.name` | 解析后的工具名 |
 | `toolCallId` | `call.id` | |
 | `parentToolCallId` | `call.parent?.callId` | 无则省略 |
-| `input` | `call.arguments` | 模型原始参数（`afterTool` 收到的 `call.arguments`，不反映 `prepareArguments` / `beforeTool` 改写 / 校验；tool.ts:197-232、646-688）；语义差异已登记（见 4.6；消费方 sidebar 只读 `details`、powerline 不读字段，可接受） |
+| `input` | `structuredClone(call.arguments)` | 模型原始参数的深拷贝（durable 记录深冻结，扩展改入参不会污染记录；不反映 `prepareArguments` / `beforeTool` 改写 / 校验；tool.ts:197-232、646-688）；语义差异已登记（见 4.6；消费方 sidebar 只读 `details`、powerline 不读字段，可接受） |
 | `content` | `result.output ?? []` | |
 | `details` | `result.details` | `undefined` 则省略；sidebar-panel 的 `todo` 分支依赖它 |
 | `structuredContent` | `result.structuredOutput` | `undefined` 则省略；桥接工具没有声明 `structuredOutputSchema`，harness 会丢弃 `structuredOutput` 并报 extension error（tool.ts:1110-1148）——契约：**无 schema 时不回写 `structuredOutput`** |
@@ -175,13 +177,13 @@ interface DurableRuntimeSeam {
 | 扩展事件字段 | 来源 |
 | --- | --- |
 | `toolName` / `toolCallId` / `parentToolCallId` | `call.name` / `call.id` / `call.parent?.callId` |
-| `input` | `call.arguments` 的同一引用（处理器原地改写） |
+| `input` | `structuredClone(call.arguments)`（模型原始参数的深拷贝；durable 记录深冻结，处理器可原地改写） |
 
 | 处理器结果 | 钩子返回 |
 | --- | --- |
 | 无 | `undefined` |
 | `{ block: true, reason }` | `{ block: reason ?? "blocked by extension" }` |
-| `input` 被原地改写（与改写前的深拷贝比较） | `{ arguments: event.input }` |
+| `input` 被原地改写（与改写前序列化结果比较） | `{ arguments: event.input }` |
 | 两者都有 | `block` 优先（durable 首个 block 停链） |
 | `{ terminate: true }` | 丢弃（durable `beforeTool` 无对应，见 4.6） |
 
@@ -204,23 +206,33 @@ interface DurableRuntimeSeam {
 
 - 触发形状：`{ trigger: "prompt" | "steer" | "followUp", prompt: string, images?: ImageContent[] }`（prompt-parity.ts:29-49、94-123）；只在 idle 起点触发（并发提交在等待处理期间已起 run 时，本次输入转为排队，不重发 `before_agent_start`，b9f00cfc5）。
 - 三种 trigger 都映射为原版的 `{ messageType: "user", prompt, images? }`（topic-memory 首行检查 `event.messageType === "user"`，`~/repo/pi-topic-memory/index.ts:294`）。
-- 返回的 `messages` 收集所有处理器的结果、按处理器顺序落地；**顺序语义**：原版 `_prepareRun`（agent-session.ts 2075–2103）是用户消息先入列、处理器返回的 message 追加在后面；durable 侧对应实现是**追加不是替换**——先把每条处理器消息写成带 `model` 的 `tui.custom-message`（`data: { customType, display: message.display === true, details? }`），再提交用户输入（展开文本 + 图片）。因 durable 无原子原语，两者是先后独立提交（非原子，见 4.2 / 4.6 #7）；忙碌时写入按 inbox 边界排在用户输入之前（b9f00cfc5）。
+- 返回的 `messages` 收集所有处理器的结果、按处理器顺序落地；**顺序语义**：原版 `_prepareRun`（agent-session.ts 2075–2103）是用户消息先入列、处理器返回的 message 追加在后面；durable 侧对应实现是**追加不是替换**——先把每条处理器消息写成带 `model` 的 `tui.custom-message`（`data: { customType, display: message.display === true, details?, echoToken? }`；`display:true` 时先登记回声 token），再提交用户输入（展开文本 + 图片）。因 durable 无原子原语，两者是先后独立提交（非原子，见 4.2 / 4.6 #7）；忙碌时写入按 inbox 边界排在用户输入之前（b9f00cfc5）。`display:true` 的消息在 durable 写入成功后做内存预写并立即显示一次（88cc02d39，见 4.5 下方显示规则）；中途写失败时取消 token，若已有写入则经 `runner.emitError`（event `before_agent_start`）上报残留的注入上下文并抛出。
 - `systemPrompt` 覆盖本轮不支持：不应用，只标记 `systemPromptIgnored` 提示用户（prompt-parity.ts:98-109）。
+- 空闲准备与预检（facade）：空闲起 run 的 prompt/steer/followUp 先做模型/凭据预检——未选择模型时在 `before_agent_start` 之前就抛「未选择模型」（对齐原版，ae623fa2e / ac7371e97）；模型与凭据都存在才触发 `before_agent_start`。空闲准备互斥门保证并发时只准备一次：等待者转排队或等待本轮后入队；嵌套调用（扩展 handler 内再调 prompt/steer/followUp）用重入检测直接走排队，避免死锁；等待超过 30s（`IDLE_PREPARATION_TIMEOUT_MS = 30_000`）经 `runner.emitError`（event `before_agent_start`）上报超时（ac7371e97）。忙时的 `steer`/`followUp` 不等待这道门，直接排队。输入提交在预写之后失败时，经 `runner.emitError`（event `before_agent_start`）上报残留注入上下文（88cc02d39）。
+- `waitForRunSettled`（`RUN_SETTLE_TIMEOUT_MS = 5000`）：空闲 `prompt` 在提交结算后等本轮 `running` 结束（最多 5s），确保返回时本轮终态 view 已 ingest；未起 run 时先做 200ms 兜底再清运行状态（066ad9ea1）。
 
 **`agent_before_settle`（边界续跑；cfe41c28f）**
 
-- 仅当 runner 有 `agent_before_settle` 处理器且提供 `emitBoundary` 时触发；结果 `entries` 先落地：`custom` → 内存 `appendCustomEntry` + `entry_appended`，并 `persistCustomEntry`（`tui.custom-entry`）；`custom_message` → `display:true` 走可见消息预写（见下），`display:false` 写内存 `custom_message` + `entry_appended`；随后向 durable 提交带 `model` 的 `tui.custom-message` write。
-- 续跑门槛：只有「边界产生了模型可见上下文」（存在 content 非空的 `custom_message` draft）或「有已排队的待处理输入」（steering / followUp 镜像非空）才允许继续；请求 `continue: true` 但两者都不满足时，经 `runner.emitError`（event `agent_before_settle`）报原版文案 `agent_before_settle requested continuation without runnable model context` 并 settle（不续跑）。
-- 连续续跑上限 5 次（`MAX_CONSECUTIVE_CONTINUATIONS = 5`；原版没有上限，这是 fork 加的保险）：达到上限后再请求继续时上报 `agent_before_settle continuation limit reached (5)` 并 settle；新 run 开始（非续跑）或 settle 时计数清零。
-- 续跑执行：先 `root.submit({ type: "continue" })`；只有忙类错误（`ConversationBusy` / name 为 `ConversationBusy` / 消息含 busy）才回退为 `whenBusy: "followUp"` 的排队输入，回退输入是非空的 `"Continue."`（`entry: tui.custom-message`，`data: { customType: "durable-tui:continue", display: false }`）；其他错误如实经 `runner.emitError` 上报并 settle。
+- 因 abort 结束的 run 跳过 `agent_before_settle`，直接 settle（与原版一致，ac7371e97）。
+- 仅当 runner 有 `agent_before_settle` 处理器且提供 `emitBoundary` 时触发；结果 `entries` 先落地：`custom` → 内存 `appendCustomEntry` + `entry_appended`，并 `persistCustomEntry`（`tui.custom-entry`）；`custom_message` → `display:true` 登记回声 token 并在 durable 写入成功后走可见消息预写（见下；写失败取消 token），`display:false` 写内存 `custom_message` + `entry_appended`；随后向 durable 提交带 `model` 的 `tui.custom-message` write。
+- 续跑门槛基于最终上下文（已追加的 drafts + 既有会话投影）：转换后存在非 system 上下文且最后一条角色不是 assistant，或存在已排队的待处理输入（steering / followUp 镜像非空）才允许继续；请求 `continue: true` 但两者都不满足时，经 `runner.emitError`（event `agent_before_settle`）报原版文案 `agent_before_settle requested continuation without runnable model context` 并 settle（不续跑）。
+- 连续续跑上限 5 次（`MAX_CONSECUTIVE_CONTINUATIONS = 5`；原版没有上限，这是 fork 加的保险）：上限检查在追加 drafts **之前**，超限后不写入也不显示任何 boundary draft，上报 `agent_before_settle continuation limit reached (5)` 后 settle（88cc02d39）。续跑状态以续跑提交的结算为准：结算为 `done` / `unanswered` 时清 `continuationPending`；若续跑结算为 `unanswered`（如 `nothing_to_answer`）且当前 view 已无 live run，清 `running` 并 settle（非 `aborted` 时上报 `agent_before_settle continuation ended unanswered: <reason>`，88cc02d39）。新 run 开始（非续跑）或 settle 时计数清零。
+- 续跑执行：先 `root.submit({ type: "continue" })`；只有忙类错误——durable 的 `ConversationBusy` 实例或 `name === "ConversationBusy"`——才回退为 `whenBusy: "followUp"` 的排队输入，不再按错误文本是否含 busy 分类；回退输入是非空的 `"Continue."`（`entry: tui.custom-message`，`data: { customType: "durable-tui:continue", display: false }`）；其他错误如实经 `runner.emitError` 上报并 settle。
 
 **`pi.sendMessage` / 自定义消息（`tui.custom-message`）**
 
-- 记录形态：`{ kind: "tui.custom-message", data: { customType, display }, model: [用户角色消息，content 原样] }`（`display` 缺省按 false/隐藏处理）。
-- `event-adapter`：`display:false` 不发可见消息事件（无 `message_start` / `message_end`，run framing 不受影响）；`display:true` 在已宣布的 run 内发 `message_start` + `message_end`（`role: "custom"`）（event-adapter.ts:119-140、553-560）。
-- `display:true` 的显示规则（cfe41c28f）：边界处（`agent_before_settle` 的 `custom_message` draft）与忙时（运行中 `sendMessage`）提交的可见消息走「内存预写 + 一对 `message_start`/`message_end`」——`recordVisibleCustomMessage` 同步写 `sessionManager.appendCustomMessageEntry` 并发这对事件，同时按 **customType + timestamp + content** 登记待抑制回声；durable 同记录经 view 回流时过滤 adapter 的重复 `message_start`/`message_end`。空闲 `sendMessage` 的 `display:true` 也走内存预写。`before_agent_start` 写产生的可见消息不经内存预写，由 adapter 在条目到达时发事件。
-- 重启回放：`transcript-rebuild` 把两种都重建**一条** `{ type: "custom_message", customType, content, display }` 条目（transcript-rebuild.ts:98-110）。
+- 记录形态：`{ kind: "tui.custom-message", data: { customType, display, details?, echoToken? }, model: [{ role: "user", content 原样, timestamp }] }`（`display` 缺省按 false/隐藏处理）。`echoToken` 只在 `display:true` 且由 facade 做内存预写的可见消息上写入，是 UUID（`randomUUID()`）；`event-adapter` 与 `transcript-rebuild` 只按白名单读取 `customType` / `display` / `details`，不读取也不暴露 `echoToken` 给插件，且它不进入模型上下文（88cc02d39）。
+- `event-adapter`：`display:false` 不发可见消息事件（无 `message_start` / `message_end`，run framing 不受影响）；`display:true` 在已宣布的 run 内发 `message_start` + `message_end`（`role: "custom"`，携带 `details`）（event-adapter.ts:119-140、553-560）。
+- `display:true` 的显示规则：`before_agent_start` 注入、边界处（`agent_before_settle` 的 `custom_message` draft）以及走仅上下文 write 的 `sendMessage`（含忙时 `triggerTurn:false`）的可见消息统一走「durable 写入成功后内存预写 + 一对 `message_start`/`message_end`」——`recordVisibleCustomMessage` 同步写 `sessionManager.appendCustomMessageEntry`（含 `details`）并发这对事件（`before_agent_start` 原「不作内存预写」的说法已过期，88cc02d39）。写入前先登记待抑制回声 token，写失败时取消 token 且不预写；预先写好的消息不再由 adapter 重复显示。运行中触发 turn 的排队 `sendMessage` 与 idle 起 run 的 `sendMessage` 不预写，由条目到达时 adapter 发事件。
+- 回声抑制（88cc02d39）：待抑制回声表 `pendingVisibleEchoes` 存 UUID token，TTL 60s（`VISIBLE_ECHO_TTL_MS = 60_000`）、上限 64 条（`MAX_PENDING_VISIBLE_ECHOES = 64`，超出丢最旧）；watch 链收集本步新增的 `display:true` `tui.custom-message` 条目，按 `data.echoToken` 命中表并精确配对，只移除被匹配条目对应的那一对 `message_start`/`message_end` 事件（同时把该 durable entry 从 message_end 匹配中排除），其它条目不受影响。
+- 重启回放：`transcript-rebuild` 把两种都重建**一条** `{ type: "custom_message", customType, content, display, details? }` 条目（transcript-rebuild.ts:98-110），内容按白名单深拷贝，不暴露 `echoToken`。
 - 模型侧：按 user 角色、content 原样（字符串包为单个 text 块）（core/messages.ts:171-181）。
+
+**event-adapter 的消息映射与深拷贝（bd18b70b0 / 361f0d858 / 0daf54a5c）**
+
+- 只把 `pi.user`、`pi.assistant`、`pi.tool-result`（以及带 user 消息的 `pi.reset` handoff；`system` 角色跳过）映射为消息事件；`pi.compaction` / `pi.system` 等结构条目只进 `appendedEntries` 交由 facade 处理，不再把自动压缩摘要当作用户消息发出（0daf54a5c）。
+- 非引导（bootstrap 基线之后）的增量视图里，`pi.user` 用户条目即使早于 run 宣布也成对发 `message_start`/`message_end`（每条一次）；先到的用户消息暂存，run 在后续 view 宣布时并入本轮 `runMessages`（361f0d858、bd18b70b0、0daf54a5c）。
+- 对外消息、partial 与 custom-message payload 一律深拷贝（`cloneValue`）：durable 记录深冻结，直接交给 TUI 会在赋值（如 `/compact` 失败路径写 `errorMessage`）时崩溃（bd18b70b0）。
 
 **`pi.appendEntry`（`tui.custom-entry`）**
 
@@ -233,11 +245,11 @@ interface DurableRuntimeSeam {
 2. `tool_call` 的 `terminate` 提示在 durable `beforeTool` 无对应，丢弃。
 3. custom message 在 durable 里以 user 角色消息进入模型（应用 kind 标记来源），stable 事件侧是 custom 角色；模型侧转换已确认一致：stable `convertToLlm` 同样按 user 角色、content 原样（core/messages.ts:171-181）。
 4. `deliverAs: "nextTurn"` 用 `whenBusy: "followUp"` 近似；idle 下 `nextTurn` 按仅上下文追加处理。
-5. `tool_result.input` 是模型原始参数，不反映 `prepareArguments` / `beforeTool` 改写 / 校验；消费方 sidebar 只读 `details`、powerline 不读字段，影响可接受。
+5. `tool_result.input` 与 `tool_call.input` 都是模型原始参数的深拷贝（durable 记录深冻结），不反映 `prepareArguments` / `beforeTool` 改写 / 校验；消费方 sidebar 只读 `details`、powerline 不读字段，影响可接受。
 6. `persistCustomEntry`：内存追加与 `entry_appended` 同步先完成，durable 落地是异步、最终一致；durable 写失败只经 `runner.emitError` 上报，不向调用方抛出。
 7. `before_agent_start` 返回的 message 与用户输入不是同一事务（durable `input` draft 无 `contextMessages`），以前置独立提交落地。
 8. 桥接工具无 `structuredOutputSchema` 时不回写 `structuredOutput`（harness 会丢弃并报 extension error）。
-9. `agent_before_settle` 的连续续跑上限 5 次（原版没有上限，这是 fork 加的保险；见 4.5）。
+9. `agent_before_settle` 的连续续跑上限 5 次（原版没有上限，这是 fork 加的保险；超限时在写入/显示 boundary drafts 之前拦截并上报；见 4.5）。
 10. 排队的 `prompt` / `steer` / `followUp` 在提交被接纳后即返回、不等 settle；空闲 `prompt` 等待本轮 run 结束（与原版一致）。后续投递失败经 `runner.emitError` 上报（event `queue_input`），不在调用处抛出。
 
 ## 5. 共存规则 B
@@ -335,10 +347,21 @@ interface DurableRuntimeSeam {
 | WP10b 仅上下文 `sendMessage` | `sendMessage` 仅上下文分支（idle `triggerTurn` 非 true、运行中 `triggerTurn:false`）改用带 `model` 的 durable write；`display:true` 可见消息内存预写 | `durable-agent-session.ts`、相关测试 | WP2a-1 | 两类仅上下文 `sendMessage` 不再抛错；单测覆盖 | 已完成：a656a4555 |
 | WP11 `agent_before_settle` 与 `context`/`context_with_system` | `agent_before_settle`（`continue` + `entries`）与 `context` / `context_with_system`（经 `pi.generation` 的请求钩子） | durable-tui 侧扩展/接线、相关测试 | WP1、WP2a-1 | orchestrator 的 planner↔executor 角色切换依赖后三者；本轮内做 | 已完成：1d6483a4b + 037f68f70 |
 | F1a `before_agent_start` 追加顺序修复 | 处理器消息先写成带 `model` 的 `tui.custom-message`，再提交用户输入；返回全部 `messages` 而非只取首条 | `durable-agent-session.ts`、`prompt-parity.ts`、相关测试 | WP2a-2 | 单测覆盖追加顺序与多消息 | 已完成：b9f00cfc5 |
-| F1b 边界续跑门槛与可见消息去重 | `agent_before_settle` 续跑门槛（需模型可见边界上下文或有待处理输入）、连续上限 5 次、忙类错误回退非空 `"Continue."`；边界/忙时 `display:true` 预写并按 customType + timestamp + content 抑制 adapter 回声 | `durable-agent-session.ts`、相关测试 | WP2a-2、WP11 | 单测覆盖门槛报错、上限、回退与回声抑制 | 已完成：cfe41c28f |
+| F1b 边界续跑门槛与可见消息去重 | `agent_before_settle` 续跑门槛（需模型可见边界上下文或有待处理输入）、连续上限 5 次、忙类错误回退非空 `"Continue."`；边界/忙时 `display:true` 预写并按 customType + timestamp + content 抑制 adapter 回声（回声按 `data.echoToken` 的机制与上限后续由 88cc02d39 取代，见 R3-06） | `durable-agent-session.ts`、相关测试 | WP2a-2、WP11 | 单测覆盖门槛报错、上限、回退与回声抑制 | 已完成：cfe41c28f |
 | F1c 排队输入接纳即返回与 pending 状态清理 | 排队 `prompt`/`steer`/`followUp` 在接纳后即返回，后续失败经 `runner.emitError`（`queue_input`）上报；提交被拒回滚队列镜像/运行状态；忙时 `sendMessage` 加 compaction 门禁 | `durable-agent-session.ts`、`durable-runtime-seam.ts`、相关测试 | WP2a-2 | 单测覆盖排队返回、失败上报、回滚与 compaction 拒绝 | 已完成：8bee7cb47 |
 | F2 发布构建门禁与 npm 发布实测 tarball | CI/release workflow 与构建脚本：默认构建门禁、从 coding-agent 跑单测、`npm-publish` 消费已测 tarball | `.github/workflows/*`、`scripts/build-durable-tui-release.sh`、相关文档 | T3a | release workflow 构建并发布实测 tarball | 已完成：364b653a4 |
 | F3 兄弟扩展路径解码与 print `--with-extensions` | `fileURLToPath` 解析兄弟扩展路径（含空格/非 ASCII）；print 模式映射 `--with-extensions` 并保持 `--no-extensions` 优先 | `main.ts`、`print-mode-entry.ts`、相关测试 | WP8、WP6 | 单测覆盖路径解码与 print flags | 已完成：489ed9767 |
+| R3-01 prompt 等待终端 view | 空闲 `prompt` 在提交结算后等待本轮终态 view 被 ingest，并同步/回滚会话运行状态。 | `durable-agent-session.ts`、相关测试 | WP2a-2 | 单测覆盖终态同步与失败回滚 | 已完成：066ad9ea1 |
+| R3-02 release 脚本收口 | release 脚本清理陈旧产物、门禁运行时 bundle，并收口为单个 npm tarball。 | release workflow、`scripts/build-durable-tui-release.sh`、文档 | T3a | release workflow 可用 | 已完成：f53355574 |
+| R3-03 缺失模型/凭据显式报错 | 缺失模型或凭据时给出可执行错误并使 print 模式非零退出，不再静默空输出。 | `durable-agent-session.ts`、相关测试 | WP2a-2 | 单测覆盖无模型/无凭据错误与 print 退出码 | 已完成：ae623fa2e |
+| R3-04 用户消息事件对与深拷贝 | `event-adapter` 为用户消息补发 `message_start`、对外消息/payload 深拷贝、透传 custom-message `details`。 | `event-adapter.ts`、`transcript-rebuild.ts`、相关测试 | WP10a | 单测覆盖用户消息事件对、冻结记录可写与 details 透传 | 已完成：bd18b70b0 |
+| R3-05 最终上下文判定与队列镜像刷新 | 边界续跑改用最终上下文判定，并按提交身份刷新队列镜像。 | `durable-agent-session.ts`、相关测试 | WP11 | 单测覆盖续跑门槛与放置清理 | 已完成：a3297872d |
+| R3-06 第二轮 facade 评审修复 | 收口 echoToken 回声抑制与 TTL/上限、写成功后预写可见消息、`ConversationBusy` 窄判定、续跑结算与上限前置、空闲准备串行化及残留注入上报。 | `durable-agent-session.ts`、相关测试 | WP2a-2、WP10b | 单测覆盖回声、可见性、续跑状态与并发 prompt | 已完成：88cc02d39 |
+| R3-07 npm tarball 每次重建 | release 脚本每次重建 npm tarball，不复用陈旧输出。 | `scripts/build-durable-tui-release.sh` | R3-02 | 重复构建不命中旧 tarball | 已完成：801507821 |
+| R3-08 用户消息事件对先于 run 宣布 | run 宣布之前先对用户条目成对发 `message_start`/`message_end`。 | `event-adapter.ts`、相关测试 | R3-04 | 单测覆盖条目早于 run 宣布的场景 | 已完成：361f0d858 |
+| R3-09 afterTool 入参深拷贝 | `afterTool` 交给扩展的 `input` 改为 `structuredClone`，避免扩展改写冻结记录。 | `tool-bridge.ts`、相关测试 | WP3 | 单测覆盖冻结参数可改写 | 已完成：914d6469f |
+| R3-10 适配器只映射消息类条目 | 适配器只映射消息类条目，压缩摘要不再当用户消息，早到的用户消息并入本轮 `runMessages`。 | `event-adapter.ts`、相关测试 | R3-04 | 单测覆盖压缩摘要与早到用户消息 | 已完成：0daf54a5c |
+| R3-11 第三轮 facade 评审修复 | abort 跳过 `agent_before_settle`、空闲准备重入检测与 30s 超时、忙时 custom-message 不进文本镜像、模型未选择在 `before_agent_start` 前抛出。 | `durable-agent-session.ts`、相关测试 | R3-06 | 单测覆盖 abort 跳过边界、重入/超时、镜像与模型预检 | 已完成：ac7371e97 |
 | T3a npm 打包 | release workflow、打包脚本与 package 模板 | `.github/workflows/durable-tui-release.yml`、`scripts/build-durable-tui-release.sh`、`scripts/durable-tui-package.json.template` | 无 | release tarball 可构建 | 已完成：454c38cb1 |
 | 上游同步相关 | merge v1.10.0 + 类型/事件适配修复 + 上游测试漂移修复 | 全仓 | 无 | 类型与上游测试通过 | 已完成：merge 67463a1c1、类型修复 c1c86ffd（park 槽位 in-flight 跟踪）、上游测试漂移修复 6df18d9fa |
 
@@ -346,7 +369,7 @@ interface DurableRuntimeSeam {
 
 **执行状态**
 
-1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）。
+1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）→ 第三轮修复（066ad9ea1 / f53355574 / ae623fa2e / bd18b70b0 / a3297872d / 88cc02d39 / 801507821 / 361f0d858 / 914d6469f / 0daf54a5c / ac7371e97）。
 2. 进行中：无。
 
 **开工前的只读确认**（不混进实现包）：H2、H4、H5 已完成确认；H3 已在 WP9 确认：`AgentChange.tools` 是整表替换，`setActiveToolsByName` 用整表替换的 `{ remove }` 实现加回（cfe41c28f）。
