@@ -35,7 +35,12 @@ export type CustomMessageLike = {
  * error semantics are specified per method in ticket 014 section 4.3.
  */
 export interface DurableRuntimeSeam {
-	/** Admit user input; resolves once admitted, not when the run finishes. */
+	/**
+	 * Submit user input. While a run is active, resolves once the input is admitted
+	 * to the durable inbox (not when the run finishes); later settlement failures
+	 * are reported through the extension runner. When idle, mirrors the stable
+	 * prompt: resolves when the started run finishes. Admission errors reject.
+	 */
 	submitInput(input: {
 		text: string;
 		images?: readonly ImageContent[];

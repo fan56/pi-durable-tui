@@ -225,6 +225,7 @@ async function setupFacade(): Promise<{
 		appendCustomMessageEntry: ReturnType<typeof vi.fn>;
 	};
 	emit: ReturnType<typeof vi.fn>;
+	target: FakeAgentSession;
 	pushView: (value: unknown) => void;
 }> {
 	const templates: PromptTemplate[] = [];
@@ -336,6 +337,7 @@ async function setupFacade(): Promise<{
 		templates,
 		sessionManager,
 		emit: session._emit,
+		target: session,
 		pushView: (value: unknown) => watchCallback?.({ kind: "value", value }),
 	};
 }
@@ -803,6 +805,116 @@ describe("durable-tui facade seam: sendMessage context-only paths", () => {
 		};
 		expect(emit).toHaveBeenNthCalledWith(1, { type: "message_start", message: eventMessage });
 		expect(emit).toHaveBeenNthCalledWith(2, { type: "message_end", message: eventMessage });
+	});
+});
+
+function withDeadline<T>(promise: Promise<T>, ms = 500): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("blocked past deadline")), ms);
+		promise.then(
+			(value) => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			(error) => {
+				clearTimeout(timer);
+				reject(error);
+			},
+		);
+	});
+}
+
+describe("durable-tui facade prompt: submit failure and queue lifecycle", () => {
+	test("idle prompt submit failure restores idle state and allows the next prompt", async () => {
+		const { session, root, submitted } = await setupFacade();
+		root.submit.mockRejectedValueOnce(new Error("storage down"));
+
+		await expect(session.prompt("first")).rejects.toThrow("storage down");
+
+		expect(session.isIdle).toBe(true);
+		expect(session.isStreaming).toBe(false);
+		const raw = session as unknown as { _steeringMessages: string[]; _followUpMessages: string[] };
+		expect(raw._steeringMessages).toEqual([]);
+		expect(raw._followUpMessages).toEqual([]);
+
+		await expect(session.prompt("second")).resolves.toBeUndefined();
+		expect(submitted.at(-1)).toEqual({ type: "input", content: "second", whenBusy: "steer" });
+	});
+
+	test("prompt, steer, and followUp return once queued while the active run's inputs settle only at run end", async () => {
+		const { session, root, pushView, submitted } = await setupFacade();
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: `sub-${submitted.length}`,
+				wait: vi.fn(() => never),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+
+		await expect(
+			withDeadline(session.prompt("queued prompt", { streamingBehavior: "steer" })),
+		).resolves.toBeUndefined();
+		await expect(withDeadline(session.steer("queued steer"))).resolves.toBe("queued");
+		await expect(withDeadline(session.followUp("queued follow up"))).resolves.toBe("queued");
+
+		expect(submitted.map((draft) => (draft as { content?: unknown }).content)).toEqual([
+			"queued prompt",
+			"queued steer",
+			"queued follow up",
+		]);
+	});
+
+	test("clearQueue aborts only queued inputs that were not yet placed", async () => {
+		const { session, root, pushView, submitted, target } = await setupFacade();
+		const abortPlaced = vi.fn(async () => "aborted" as const);
+		const abortQueued = vi.fn(async () => "aborted" as const);
+		const never = new Promise<never>(() => {});
+		const submissions = [
+			{ id: "sub-1", wait: vi.fn(() => never), status: vi.fn(), abort: abortPlaced },
+			{ id: "sub-2", wait: vi.fn(() => never), status: vi.fn(), abort: abortQueued },
+		];
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return submissions[submitted.length - 1] as unknown as Submission;
+		});
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		await session.steer("placed input");
+		await session.followUp("still queued");
+		const callsBefore = target._handleAgentEvent.mock.calls.length;
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [
+				{
+					id: "e1",
+					kind: "pi.assistant",
+					model: [{ role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+				},
+			],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: ["sub-1"], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(target._handleAgentEvent.mock.calls.length).toBeGreaterThan(callsBefore));
+
+		(target as unknown as { clearQueue: () => { steering: string[]; followUp: string[] } }).clearQueue = vi.fn(
+			() => ({ steering: ["placed input"], followUp: ["still queued"] }),
+		);
+		session.clearQueue();
+
+		expect(abortPlaced).not.toHaveBeenCalled();
+		expect(abortQueued).toHaveBeenCalledWith(BACKGROUND_CONTEXT);
 	});
 });
 

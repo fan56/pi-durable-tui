@@ -230,6 +230,105 @@ describe("durable-tui runtime seam: submitInput", () => {
 
 		await expect(harness.seam.submitInput({ text: "hello" })).rejects.toThrow("harness rejected the input");
 	});
+
+	test("idle submit rejection restores idle state and the next prompt submits", async () => {
+		const harness = createSeamHarness();
+
+		harness.submit.mockRejectedValueOnce(new Error("storage down"));
+		await expect(harness.seam.submitInput({ text: "first" })).rejects.toThrow("storage down");
+		expect(harness.runState.running).toBe(false);
+		expect(harness.steeringMessages).toEqual([]);
+		expect(harness.followUpMessages).toEqual([]);
+		expect(harness.pendingQueuedInputs).toEqual([]);
+
+		await expect(harness.seam.submitInput({ text: "second" })).resolves.toBeUndefined();
+		expect(harness.submit).toHaveBeenCalledTimes(2);
+		expect(harness.submitted).toEqual([{ type: "input", content: "second", whenBusy: "steer" }]);
+	});
+});
+
+describe("durable-tui runtime seam: queued input admission and settlement", () => {
+	test("queued input resolves at admission while its settlement wait never resolves", async () => {
+		const harness = createSeamHarness({ running: true });
+		harness.submission.wait.mockReturnValue(new Promise<never>(() => {}));
+
+		await expect(harness.seam.submitInput({ text: "later", whenBusy: "followUp" })).resolves.toBeUndefined();
+
+		expect(harness.followUpMessages).toEqual(["later"]);
+		expect(harness.pendingQueuedInputs).toEqual([{ text: "later", submission: harness.submission }]);
+		expect(harness.submission.wait).toHaveBeenCalledWith(BACKGROUND_CONTEXT);
+	});
+
+	test("queued admission rejection rolls back the queue mirror and pending record", async () => {
+		const harness = createSeamHarness({
+			running: true,
+			submitImpl: async () => {
+				throw new Error("disk full");
+			},
+		});
+
+		await expect(harness.seam.submitInput({ text: "later", whenBusy: "followUp" })).rejects.toThrow("disk full");
+
+		expect(harness.followUpMessages).toEqual([]);
+		expect(harness.steeringMessages).toEqual([]);
+		expect(harness.pendingQueuedInputs).toEqual([]);
+		expect(harness.emitQueueUpdate).toHaveBeenCalledTimes(2);
+	});
+
+	test("queued input settled unanswered reports an error asynchronously and clears pending", async () => {
+		const harness = createSeamHarness({ running: true });
+		harness.submission.wait.mockResolvedValue({
+			status: "unanswered",
+			reason: "model_error",
+			detail: "provider failed",
+		} as never);
+
+		await harness.seam.submitInput({ text: "later", whenBusy: "followUp" });
+
+		await vi.waitFor(() =>
+			expect(harness.emitError).toHaveBeenCalledWith({
+				extensionPath: "<runtime>",
+				event: "queue_input",
+				error: "provider failed",
+			}),
+		);
+		expect(harness.pendingQueuedInputs).toEqual([]);
+	});
+
+	test("queued settlement wait rejection is reported without becoming an unhandled rejection", async () => {
+		const harness = createSeamHarness({ running: true });
+		harness.submission.wait.mockRejectedValue(new Error("storage closed"));
+
+		await expect(harness.seam.submitInput({ text: "later", whenBusy: "followUp" })).resolves.toBeUndefined();
+
+		await vi.waitFor(() =>
+			expect(harness.emitError).toHaveBeenCalledWith({
+				extensionPath: "<runtime>",
+				event: "queue_input",
+				error: "storage closed",
+			}),
+		);
+		expect(harness.pendingQueuedInputs).toEqual([]);
+	});
+
+	test("queued input settled done clears its pending record", async () => {
+		const harness = createSeamHarness({ running: true });
+		harness.submission.wait.mockResolvedValue({ status: "done", answer: 1 } as never);
+
+		await harness.seam.submitInput({ text: "later", whenBusy: "followUp" });
+
+		await vi.waitFor(() => expect(harness.pendingQueuedInputs).toEqual([]));
+		expect(harness.emitError).not.toHaveBeenCalled();
+	});
+
+	test("sendMessage rejects while compaction is in progress", async () => {
+		const harness = createSeamHarness({ compacting: true });
+
+		await expect(harness.seam.sendMessage({ customType: "ctx", content: "note" })).rejects.toThrow(
+			"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+		);
+		expect(harness.submit).not.toHaveBeenCalled();
+	});
 });
 
 describe("durable-tui runtime seam: submitWrite and persistCustomEntry", () => {

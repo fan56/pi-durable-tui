@@ -787,6 +787,17 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					});
 				}
 				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
+				// A placed queued input joins the live run's inputs; drop its pending
+				// record so clearQueue only withdraws inputs still in the inbox.
+				const placedIds = new Set((live?.run?.inputs ?? []).map((id) => String(id)));
+				if (placedIds.size > 0) {
+					for (let index = pendingQueuedInputs.length - 1; index >= 0; index--) {
+						const queued = pendingQueuedInputs[index];
+						if (queued?.submission !== undefined && placedIds.has(String(queued.submission.id))) {
+							pendingQueuedInputs.splice(index, 1);
+						}
+					}
+				}
 				if (events.some((event) => event.type === "agent_start")) {
 					runState.running = true;
 					runState.runStarts++;
@@ -1294,6 +1305,42 @@ export type DurableFacadeSeam = DurableRuntimeSeam;
 export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSeam {
 	const { root, context, runState } = deps;
 
+	const removePendingQueued = (queued: QueuedInput): void => {
+		const index = deps.pendingQueuedInputs.indexOf(queued);
+		if (index !== -1) deps.pendingQueuedInputs.splice(index, 1);
+	};
+
+	/** Report a queued input that settled without being delivered, without an unhandled rejection. */
+	const watchQueuedSettlement = (queued: QueuedInput, submission: Submission): void => {
+		void Promise.resolve()
+			.then(() => submission.wait(context))
+			.then(
+				(settled) => {
+					const record = settled as { status?: unknown; reason?: unknown; detail?: unknown };
+					if (record.status === "done" || record.status === "unanswered") removePendingQueued(queued);
+					if (record.status !== "unanswered") return;
+					// User-requested aborts (run abort, clearQueue) are not failures.
+					if (record.reason === "aborted") return;
+					const reason = typeof record.reason === "string" ? record.reason : "unknown";
+					const detail = typeof record.detail === "string" && record.detail.length > 0 ? record.detail : undefined;
+					deps.extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "queue_input",
+						error: detail ?? `queued input was not delivered (${reason})`,
+					});
+				},
+				(error) => {
+					removePendingQueued(queued);
+					deps.extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "queue_input",
+						error: errorMessageOf(error),
+					});
+				},
+			)
+			.catch(() => undefined);
+	};
+
 	const queueInput = async (
 		content: UserInput,
 		text: string,
@@ -1303,20 +1350,34 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 	): Promise<void> => {
 		// The parent's queue display: durable delivers the input as a user
 		// entry, whose message_start de-queues it again in the pipeline.
-		(behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages).push(text);
+		const mirror = behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages;
+		const mirrorIndex = mirror.length;
+		mirror.push(text);
 		deps.emitQueueUpdate();
-		const submission = await root.submit(
-			{
-				type: "input",
-				content,
-				whenBusy: behavior,
-				...(entry === undefined ? {} : { entry }),
-			},
-			context,
-		);
-		deps.pendingQueuedInputs.push({ text, submission });
+		let submission: Submission;
+		try {
+			submission = await root.submit(
+				{
+					type: "input",
+					content,
+					whenBusy: behavior,
+					...(entry === undefined ? {} : { entry }),
+				},
+				context,
+			);
+		} catch (error) {
+			// Roll back the queue mirror: nothing was admitted.
+			const index = mirror[mirrorIndex] === text ? mirrorIndex : mirror.lastIndexOf(text);
+			if (index !== -1 && mirror[index] === text) mirror.splice(index, 1);
+			deps.emitQueueUpdate();
+			throw error;
+		}
 		if (recordTitle) deps.recordTitle(text);
-		await submission.wait(context);
+		// Queued input returns at admission, like the stable steer()/followUp();
+		// durable settles it only when the run ends, and failures surface later.
+		const queued: QueuedInput = { text, submission };
+		deps.pendingQueuedInputs.push(queued);
+		watchQueuedSettlement(queued, submission);
 	};
 
 	const submitIdle = async (
@@ -1325,25 +1386,42 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		entry: InputEntry | undefined,
 		recordTitle: boolean,
 	): Promise<void> => {
+		const wasRunning = runState.running;
+		const previousAbortRequested = runState.abortRequested;
 		runState.running = true;
 		runState.abortRequested = false;
 		const before = runState.runStarts;
+		let submission: Submission;
+		try {
+			submission = await root.submit(
+				{
+					type: "input",
+					content,
+					whenBusy: "steer",
+					...(entry === undefined ? {} : { entry }),
+				},
+				context,
+			);
+		} catch (error) {
+			// Roll back the busy flag so a rejected submit does not wedge the facade.
+			if (runState.runStarts === before) {
+				runState.running = wasRunning;
+				runState.abortRequested = previousAbortRequested;
+			}
+			throw error;
+		}
 		if (recordTitle) deps.recordTitle(text);
-		const submission = await root.submit(
-			{
-				type: "input",
-				content,
-				whenBusy: "steer",
-				...(entry === undefined ? {} : { entry }),
-			},
-			context,
-		);
-		await submission.wait(context);
+		try {
+			await submission.wait(context);
+		} catch (error) {
+			if (runState.runStarts === before) runState.running = wasRunning;
+			throw error;
+		}
 		// If no run ever started (input dropped before a run began), clear
 		// the busy flag here; otherwise the agent_end translation clears it.
 		if (runState.runStarts === before) {
 			await sleep(200);
-			if (runState.runStarts === before) runState.running = false;
+			if (runState.runStarts === before) runState.running = wasRunning;
 		}
 	};
 
@@ -1486,6 +1564,11 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			});
 		},
 		async sendMessage(message, options) {
+			if (runState.compacting) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
 			const { text, images } = splitContent(message.content);
 			const content = buildInputContent(text, images);
 			const data: JsonObject = {
