@@ -534,3 +534,36 @@ WP9 场景：
 - **薄弱点**：`/import` 没有 teardown 之前的校验，是 R4 下的结构性弱点而非实现疏漏。回退路径依赖「旧 facade 能在合理时间内关完」，这一段没有超时保护。B1 的保真度丢失里，「分叉点的模型」最可能被用户注意到。预应用 `context_edit` 会让导入会话的历史显示与原版不同。
 - **隐藏耦合**：(1) fork 点的翻译依赖「内存转录的条目 id 等于 durable 条目 id 的字符串」这一恒等映射；上游若改变重建时的 id 策略，fork 点翻译会静默错位。(2) `/import` 与 `/resume` 在 `session_before_switch` 里无法按 `reason` 区分，只能按「目标文件当时是否存在」判断。(3) 工厂回退依赖 main.ts 记录的 `current` 在每次切换后都被更新——漏一处，回退就挂错目录。(4) 导入会话的幂等键依赖 `canonicalJson` 的规则，发布后不能改。(5) 跨 cwd 之后，`/sessions` 的正确性依赖 carrier 用 `current.cwd` 解析——这是本票引入的新前提，此前不成立也不需要。
 - **单点故障**：`durable-agent-session.ts`（facade 选项、关闭时序、失败清理）与 `main.ts`（工厂接线）是 WP4a、WP4b、WP7a 与 WP6c、WP7b 的必经文件；逻辑已尽量移到新文件（`session-switch-host.ts`），但接线仍在这两处。工厂回退若有漏洞，故障形态仍是进程退出。
+
+## 10. 执行状态
+
+状态：WP0–WP9 已完成（WP9 在途）。
+
+| WP | 状态 | 提交 |
+| --- | --- | --- |
+| WP0 只读核实 | 已完成 | —（设计票 `02f37edd1`、`ae639c826`） |
+| WP1 契约类型 | 已完成 | `af7dbc82a`、`5ff83e094` |
+| WP2a 条目映射 | 已完成 | `a858adfd9` |
+| WP2b 计划器 | 已完成 | `ccac664b0` |
+| WP3 导入写入器 | 已完成 | `6f9e01703`、`5ff83e094`（契约对齐） |
+| WP3b fork 计划器 | 已完成 | `5339a18f8` |
+| WP4a facade 接种 | 已完成 | `8e8946754` |
+| WP4b 关闭可等待与失败清理 | 已完成 | `ef62b3e5d` |
+| WP5 sidecar 与幂等查找 | 已完成 | `33c9f3539` |
+| WP5b transcript-rebuild 补 `pi.system` | 已完成 | `e9f1deb01` |
+| WP6a seam 令牌 | 已完成 | `03d1c4273` |
+| WP6b 切换宿主 | 已完成 | `f50776bff`、`ec143355b` |
+| WP6c `/resume` 与 `/import` 接线 | 已完成 | `8d112acbe` |
+| WP7a facade 暴露 fork 所需 | 已完成 | `8e8946754`（实现）、`3abae17a4`（单测） |
+| WP7b `/fork` 接线与 `/tree` 文案 | 已完成 | `4ebbdf4d5` |
+| WP8 文档 | 已完成 | 本提交 |
+| WP9 e2e | 在途 | — |
+
+## 11. 已知的遗留项
+
+- **`/tree` 第二阶段（`forkAndSwitch`）未做**：`/tree` 仍只拒绝并提示指向 `/fork`；`DurableTuiForkHost` 上留有可选的 `forkAndSwitch?` 签名。
+- **回退后的成功文案**：工厂失败回退到原会话后，上游仍显示 `Forked to new session` / `Cloned to new session` / `Resumed session` / `Session imported from: <path>`，用户先看到回退 warning 再看到成功状态。
+- **诊断去重**：运行时诊断按「类型 + 文案」去重，同一进程里两次相同文案的导入提示第二次不显示。
+- **`sourcePath` 在 `/import` 事件里拿不到**：`import` 令牌没有 `sourcePath`，副本清理只依赖 `destinationExistedBefore === false`、登记路径守卫与非源文件守卫；`sourceAlreadyStored` 的事件路径已存在，改走 `/resume` 流程（可按内容哈希复用，未命中时可能叠加一次导入确认），不清理该文件。
+- **空切片按票放行**：`planFork` 允许空切片生成空 `ForkPlan`（等价 `/new` 加一条 `parent` 记录），不视为错误。
+- **其他与票面的出入**：§4.1.4 的「源内容变了」info 诊断（`Source changed since it was imported; imported as a new session`）未实现，源内容变化时按新内容哈希走首次导入流程（重新确认并新建会话，只有通用 `Imported N…` / `Not imported: …` 提示）；确认框实现文案为 `Import stock session` / `This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.`（与 §4.1.7 措辞不同）。

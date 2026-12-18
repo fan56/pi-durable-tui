@@ -1,3 +1,29 @@
+## Unreleased (after 0.13.0)
+
+### Added
+
+- Stock pi JSONL sessions now import into durable sessions through `/resume`
+  and `/import`: `/resume` asks once before the first import and reuses an
+  already imported session (by content hash) on repeat, `/import` removes the
+  upstream copy after the switch, and provenance is recorded in `session.json`.
+- `/fork` and `/clone` create a new durable session directory and switch to
+  it; the sidecar records `parent`, inherits the title, and seeds the parent's
+  current model and thinking level.
+- `session_start` (`resume` / `fork`) reasons are passed through to the durable
+  session.
+
+### Fixed
+
+- Rebuilt transcripts keep entry ids stable (versioned header) and no longer
+  leave a dangling retained-segment start (`firstKeptEntryId`).
+- `/extensions` now targets the current session after a switch.
+- Failed switches delete the newly created empty directory, await the old
+  facade's close, and roll back to the previous session with a warning.
+
+### Changed
+
+- `/tree` now refuses with a notice pointing at `/fork`.
+
 Experimental pre-release of the durable coding agent (pi-durable-tui 0.13.0, 2026-12-19).
 
 The official durable coding agent is in development; this is a preview that runs

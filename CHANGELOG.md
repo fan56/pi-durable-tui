@@ -6,6 +6,53 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
+## [Unreleased]
+
+### Added
+
+- **Stock pi JSONL sessions import into durable sessions through `/resume` and `/import`.**
+  `/resume` pre-flights the selected session before teardown, confirms once
+  (`Import stock session`) on first import, then creates a new durable session
+  under the effective cwd and switches; the source file is not modified.
+  Re-running `/resume` on the same content reuses the already imported session
+  without a confirmation, while changed content imports as a new session.
+  `/import <path.jsonl>` imports the copy upstream makes and removes it after a
+  successful switch or rollback (the source file is never deleted).
+  Imported diagnostics report `Imported N messages into a durable session` and
+  `Not imported: …` for counted drops; provenance is stored in
+  `session.json.importedFrom` (`8d112acbe`).
+- **`/fork` and `/clone` branch into a new durable session directory.** `/fork`
+  slices the active view before the selected user message and `/clone` at the
+  current leaf; the new sidecar records `parent` and inherits the parent title,
+  and the new session is seeded with the parent's current model and thinking
+  level (`4ebbdf4d5`).
+- **`session_start` reasons are passed through to the durable session.** The
+  facade forwards `sessionStartEvent` to `createAgentSessionFromServices`, so
+  `resume` / `fork` reasons reach `AgentSession` (`8e8946754`).
+
+### Fixed
+
+- **Rebuilt transcripts no longer reorder entry ids or leave the retained
+  segment start dangling.** The rebuilt header carries
+  `CURRENT_SESSION_VERSION` (an unversioned header triggered v1→v2 migration,
+  which reissued every entry id), and a compaction `firstKeptEntryId` naming an
+  entry that did not survive mapping falls back to the next mapped entry
+  (`8e8946754`).
+- **`/extensions` now reads the current session after a switch.** The
+  `__durableTui.session` reference is refreshed after every successful switch,
+  rollback and startup (`8d112acbe`).
+- **Failed switches no longer leave an empty new directory or an unawaited
+  close.** Facade `close()` returns its in-flight promise and is idempotent,
+  failures after directory creation delete the new directory after releasing
+  the lock, and the switch host rolls back to the previous session with a
+  warning diagnostic (`ef62b3e5d`).
+
+### Changed
+
+- **`/tree` notice now points at `/fork`**: `durable-tui: tree navigation is not
+  supported — use /fork to branch from a message, or /new for a fresh session
+  (staying in the current session)` (`4ebbdf4d5`).
+
 ## [0.13.0] — 2026-12-19
 
 ### Upstream sync
