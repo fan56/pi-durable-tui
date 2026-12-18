@@ -87,8 +87,8 @@ Flags 与 `pi` 基本一致，缺少 RPC 模式。
 
 ### 导入与分叉
 
-- `/resume`：用原版选择器选中普通 pi JSONL 会话后，先只读预检；该内容在当前 cwd 已导入过则直接切到已导入的 durable 会话，否则首次弹一次确认（`Import stock session`），确认后复制成一个新的 durable 会话并切换，原文件不动。同一份会话再次 `/resume` 不再确认；源内容变了会再导入一份新会话（不合并、不覆盖）。成功提示 `Imported N messages into a durable session`，有丢弃项时追加 `Not imported: …`。
-- `/import <path.jsonl>`：原版确认后把文件复制到会话目录再切换；成功后（以及失败回退时）删除上游留下的副本，源文件保留。源文件已在默认目录且同名时不复制，也不会被清理。
+- `/resume`：用原版选择器选中普通 pi JSONL 会话后，先只读预检；该内容在生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根下已导入过则直接切到已导入的 durable 会话，否则首次弹一次确认（`Import stock session`），确认后复制成一个新的 durable 会话并切换。本功能不改写源文件（上游打开旧版本或末行缺换行的会话文件时的既有迁移/补换行行为不变）。同一份会话再次 `/resume` 不再确认；源内容变了会再导入一份新会话（不合并、不覆盖）。成功提示 `Imported N messages into a durable session`，有丢弃项时追加 `Not imported: …`。
+- `/import <path.jsonl>`：原版确认后把文件复制到会话目录再切换；成功后（以及失败回退时）删除上游留下的副本（仅当副本位于该 cwd 的原版默认会话目录内且不是源文件），源文件保留。源文件已在默认目录且同名时不复制，也不会被清理。
 - `/fork` 与 `/clone`：`/fork` 在所选用户消息之前分叉，`/clone` 在当前叶子处分叉；都创建一个新目录的 durable 会话并切换过去（`Forked to new session` / `Cloned to new session`）。`/fork` 选择器只列当前活动转录里的用户消息，不列已被压缩掉的历史和其它分支。
 - 导入丢弃/降级的内容（按 `importedFrom.skipped` 计数）：compaction 之前的历史、不在当前路径的分支、保留段里的 system 消息与旧 compaction、compaction 的 `tokensBefore`/`details`/`usage`/`fromHook`/`systemMessage`、`excludeFromContext` 的 bash 命令、无对应调用的 toolResult、被 `replacement: null` 省略的 `context_edit` 目标、`label`、`usage` 与未知类型。模型切换与思考档记录不写条目，改为新会话的初始模型/思考档（思考档缺省 `off`）；`context_edit` 在写入前预应用，会改变界面显示的原始消息内容。
 - 切换失败时回退到切换前的会话并显示 warning 诊断；工厂新建的空目录会被删除。
@@ -160,7 +160,8 @@ Verified against a real model:
   - `/fork` 选择器只列当前活动转录里的用户消息（不含被压缩掉的历史与其它分支）；在保留段第一条用户消息前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档（`store()/load()`）、任务、compaction 之前的历史与累计用量。
   - 导入不带 compaction 之前的历史、累计用量与扩展会话文档；导入会话的条目时间戳全部等于导入时刻，`createdAt` 也是导入时刻。
   - 导入会话里 `branch_summary` 与 `bashExecution` 显示为普通用户消息；`context_edit` 预应用会改变界面显示的原消息内容；保留段里的 system 消息、compaction 的细节字段与孤儿 toolResult 被丢弃；`aborted` / `error` / `deferred` 的 assistant 仍保留在条目里但不进模型上下文；思考档缺省为 `off`（而非设置默认值）；模型不可用或思考档不支持时回落默认并提示。
-  - `/resume` 与 `/sessions` 是两个选择器：`/resume` 是原版普通会话选择器（现可导入），`/sessions` 列出 durable 会话。同一内容只在当前 cwd 的会话根里复用，跨 cwd 再次导入会得到另一个会话。
+  - `/resume` 与 `/sessions` 是两个选择器：`/resume` 是原版普通会话选择器（现可导入），`/sessions` 列出 durable 会话。复用按生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的会话根查找：源 cwd 存在时同一源文件从另一 cwd 导入也会复用同一会话；只有源 cwd 不存在且从不同当前 cwd 继续导入时才会各得一个会话。
+  - `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
   - 切换失败回退时，上游仍会显示成功文案（`Forked to new session`、`Cloned to new session`、`Resumed session`、`Session imported from: <path>`），用户会先看到回退 warning 再看到成功状态。
   - 诊断按「类型 + 文案」去重，同一进程里两次相同文案的导入提示第二次不显示。
   - `/import` 的 `session_before_switch` 事件拿不到源路径：源文件已在默认会话目录且同名时按 `/resume` 流程处理（命中内容哈希则复用，否则可能再弹一次导入确认，源文件不删）；副本清理在切换成功或回退时执行，进程在复制后清理前崩溃会残留一个副本。

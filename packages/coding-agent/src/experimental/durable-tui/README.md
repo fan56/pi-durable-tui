@@ -93,8 +93,8 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 
 - `/resume` 仍用原版选择器（列出普通 JSONL 会话）；durable 会话用 `/sessions` 选。
 - 选中普通会话后在 teardown 之前预检：文件不可读、缺少 `session` header、或活动段没有可导入内容时，提示 warning 并留在当前会话。源 cwd 不存在时交给原版 Continue / Fork / Cancel 提示；选 Continue 后按生效 cwd 重跑流程。
-- 当前 cwd 的 durable 会话根下已有相同内容哈希的导入（`session.json.importedFrom.contentHash`）时，`/resume` 不再确认，直接切到已导入的那份。
-- 首次导入弹一次确认：`Import stock session` / `This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.`。取消会提示 `durable-tui: import cancelled — staying in the current session` 并留在原会话；确认后按生效 cwd 新建 durable 会话目录、写入并校验计划、重建转录后切换。**源 JSONL 文件不被修改**。
+- 幂等查找按**生效 cwd** 的 durable 会话根进行：源 header 的 cwd 存在时用它，否则用当前 cwd（按 `realpath(resolve(cwd))` 归一化）。该根下已有相同内容哈希的导入（`session.json.importedFrom.contentHash`）时，`/resume` 不再确认，直接切到已导入的那份；复用的 `locationId` 取目录名，不信任 sidecar 里的 `id`。
+- 首次导入弹一次确认：`Import stock session` / `This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.`。取消会提示 `durable-tui: import cancelled — staying in the current session` 并留在原会话；确认后按生效 cwd 新建 durable 会话目录、写入并校验计划、重建转录后切换。**本功能不改写源 JSONL 文件**；上游 `SessionManager.open` 打开旧版本或末行缺换行的会话文件时的既有迁移/补换行改写行为不变。
 - 源文件内容变了（内容哈希不同）会重新确认并再导入一份新会话，不合并、不覆盖。成功后诊断：`Imported N messages into a durable session`（info）；有丢弃时追加 `Not imported: <reason> <count>, ...`（warning）。
 - 没有 UI（`!ctx.hasUI`）时无法确认，取消切换并提示 warning。
 - 导入会话就是普通 durable 会话，出现在 `/sessions` 与 `--list`。`title` = 路径上第一条有文本的用户消息（截 120 字），`name` = 最后一条 `session_info`，来源记录在 `session.json.importedFrom`（`sourceId`、`sourceCwd`、`sourceCreatedAt`、`contentHash`、`skipped`）。
@@ -103,7 +103,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 
 - 原版命令先确认 `Import session` / `Replace current session with <path>?`，再把源文件复制到当前会话目录（重名加 `-1`、`-2`……），并在复制前发 `session_before_switch("resume", <副本路径>)`。
 - 事件触发时上游副本尚不存在，守卫登记一次性 `import` 令牌，不再二次确认；工厂用上游已打开的 manager 重新计划，写入并切换到新 durable 会话。原版最终状态为 `Session imported from: <path>`。
-- 切换成功后（失败回退时也）删除上游留下的副本，三条守卫：事件前目标不存在（`destinationExistedBefore === false`）、路径等于登记的副本路径、不是用户的源文件。清理失败只记日志。若进程在「复制之后、清理之前」崩溃，会残留一个副本，该副本会出现在 `/resume` 列表里。
+- 切换成功后（失败回退时也）删除上游留下的副本，守卫：事件前目标不存在（`destinationExistedBefore === false`）、不是用户的源文件、目标直接位于该 cwd 的原版默认会话目录（`getDefaultSessionDir(cwd)`）之内；守卫在事件登记时冻结解析后的目标路径（`resolvedTargetPath`），不在默认会话目录内则拒绝删除。清理失败只记日志。若进程在「复制之后、清理之前」崩溃，会残留一个副本，该副本会出现在 `/resume` 列表里。
 - 源文件本来就在默认会话目录且同名（`sourceAlreadyStored`）时上游不复制；守卫把该已有路径按 `/resume` 目标处理（命中内容哈希则复用，否则弹导入确认），源文件保留。事件里拿不到源路径，所以这种情况下可能在上游确认之外再看到一次导入确认。
 - 源文件不存在时上游在发事件前就抛 `SessionImportFileNotFoundError`。内容为空/缺 header 等情况在工厂里失败，回退到原会话并显示 warning。
 
@@ -136,7 +136,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 - `message`：user → `pi.user`；assistant → `pi.assistant`（一条消息一条条目，`stopReason` 原样保留，但 durable 投影不把 `aborted` / `error` / `deferred` 的 assistant 送进模型上下文）；toolResult → `pi.tool-result`（`data: { diagnostics: [] }`）；system → `pi.system`（`content` 为 null 变空串）；`bashExecution` → `pi.user`（套 `bashExecutionToText`）；`role: "custom"` → `tui.custom-message`。`custom` 条目 → `tui.custom-entry`；`custom_message` → `tui.custom-message`（不写 `echoToken`）；`branch_summary` → 套分支摘要前缀/后缀的 `pi.user`；最近一次 compaction → 单独的 `plan.compaction`，最后写入 `pi.compaction`（摘要包装串、`data: { reason: "manual" }`，`head` 解析到保留段第一条已写条目，否则后续段第一条，否则 `"self"`）。
 - `model_change` / `thinking_level_change` 不写条目，进入 `seedAgent`：思考档取最后一条 `thinking_level_change`，缺省 `"off"`；模型取最后一条 `model_change` 与最后一条 assistant 消息的 provider/model 中靠后的那个。优先级：`seedAgent` > 启动 `--provider/--model` > 设置默认；模型不可用或思考档不受支持时回落默认并给 warning 诊断。
 - `session_info` 不写条目，最后一条成为 `session.json.name`。
-- `context_edit` 在写入前对活动段预应用（同一目标以活动段内最后一条为准；`replacement: null` 丢弃目标）。与原版差异：会改变 TUI 显示的原始消息内容，原版只改模型投影。
+- `context_edit` 在写入前对活动段预应用（同一目标以活动段内最后一条为准；`replacement: null` 丢弃目标）。与原版差异：会改变 TUI 显示的原始消息内容，原版只改模型投影；`replacement` 替换对 `bashExecution` / `branch_summary` 目标不生效（它们映射为普通用户消息后按原角色无法替换，`replacement: null` 仍会丢弃目标）。
 - header 不写条目，只记录 `importedFrom`；导入会话归属**生效 cwd**，不是源 cwd。
 - 时间戳：durable 条目没有逐条时间；转录重建给每个导入条目同一个导入时刻，`createdAt` 也是导入时刻（源文件里的时间丢失）。
 - 不导入：compaction 之前的历史、累计用量、扩展会话文档（`store()/load()`）与任务；fork 同样不带这些，也不带分叉点当时的模型与思考档。
@@ -151,7 +151,8 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 - `/resume` 与 `/sessions` 是两个选择器：前者是原版普通会话选择器（现可导入），后者列出 durable 会话。
 - 诊断按「类型 + 文案」去重，同一进程里两次内容相同的导入提示，第二次不显示。
 - `/import` 的 `session_before_switch` 事件拿不到源路径，`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
-- 幂等查找只扫当前 cwd 的 durable 会话根：同一源文件从另一 cwd 导入会得到另一个会话。
+- 幂等查找按生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根进行：源 cwd 存在时，同一源文件即使从另一个 cwd `/resume` 也会复用该根下的同一会话；只有源 cwd 不存在且从不同当前 cwd 继续导入时才会各得一个会话。
+- `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
 - `/fork` 选择器只列当前活动转录里的用户消息；在保留段第一条用户消息之前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档、任务、compaction 之前的历史与累计用量。
 - `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件会按普通会话导入，该派生文件不清理。
 
