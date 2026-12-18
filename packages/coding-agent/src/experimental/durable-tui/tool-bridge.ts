@@ -27,7 +27,8 @@
 // the optional `hooks` option (the DurableRuntimeSeam methods). `beforeTool`
 // hands `emitToolCall` a mutable copy of the call arguments and forwards its
 // returned `{ arguments }` or `{ block }` back to durable; `afterTool` hands
-// `emitToolResult` the call and result and returns the replacement result
+// `emitToolResult` a mutable copy of the call arguments and the result and
+// returns the replacement result
 // (`output` / `details` / `isError`). Callers wire this as
 //
 //   createStableToolBridge({
@@ -150,8 +151,9 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 			const seamCall: SeamToolCall = {
 				toolCallId: call.id,
 				toolName: call.name,
+				// Durable freezes context entries, so handlers get a mutable copy.
 				// Known difference from stable: durable's afterTool receives the raw model arguments, not rewritten/validated.
-				input: call.arguments,
+				input: structuredClone(call.arguments),
 				...(call.parent === undefined ? {} : { parentToolCallId: call.parent.callId }),
 			};
 			const replaced = await hooks.emitToolResult(seamCall, result);

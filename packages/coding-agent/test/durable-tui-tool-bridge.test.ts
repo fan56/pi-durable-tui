@@ -218,7 +218,8 @@ describe("tool bridge afterTool hook", () => {
 			input: { text: "secret" },
 			parentToolCallId: "parent-2",
 		});
-		expect(seamCall.input).toBe(call.arguments);
+		expect(seamCall.input).not.toBe(call.arguments);
+		expect(seamCall.input).toEqual(call.arguments);
 		expect(passedResult).toBe(result);
 		expect(replaced).toMatchObject({
 			output: [{ type: "text", text: "redacted" }],
@@ -226,6 +227,35 @@ describe("tool bridge afterTool hook", () => {
 			isError: true,
 		});
 		expect(replaced?.diagnostics).toEqual(result.diagnostics);
+	});
+
+	test("hands emitToolResult a mutable copy of deeply frozen call arguments", async () => {
+		const deepFreeze = (value: unknown): void => {
+			if (value === null || typeof value !== "object") return;
+			for (const child of Object.values(value)) deepFreeze(child);
+			Object.freeze(value);
+		};
+		const frozenArguments: JsonObject = { text: "secret", nested: { count: 1 }, list: ["item"] };
+		deepFreeze(frozenArguments);
+		const emitToolCall = vi.fn(async (_call: SeamToolCall): Promise<{ arguments?: JsonObject }> => ({}));
+		const emitToolResult = vi.fn(async (call: SeamToolCall, result: ToolExecutionResult) => {
+			expect(Object.isFrozen(call.input)).toBe(false);
+			call.input.text = "mutated";
+			return result;
+		});
+		const { hooks } = setupBridge([], { emitToolCall, emitToolResult });
+		const call = callFixture({ arguments: frozenArguments });
+		const result: ToolExecutionResult = { output: [{ type: "text", text: "ok" }], isError: false };
+
+		await hooks().afterTool(call, result, undefined, undefined);
+
+		expect(emitToolResult).toHaveBeenCalledTimes(1);
+		const seamCall = emitToolResult.mock.calls[0]![0];
+		expect(Object.isFrozen(seamCall.input)).toBe(false);
+		expect(seamCall.input).toEqual({ text: "mutated", nested: { count: 1 }, list: ["item"] });
+		expect(seamCall.input).not.toBe(frozenArguments);
+		expect(frozenArguments).toEqual({ text: "secret", nested: { count: 1 }, list: ["item"] });
+		expect(result).toEqual({ output: [{ type: "text", text: "ok" }], isError: false });
 	});
 
 	test("leaves structuredOutput untouched when the tool declares no schema", async () => {
