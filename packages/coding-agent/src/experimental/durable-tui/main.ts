@@ -5,10 +5,17 @@
 // A deliberate subset of stable's flags:
 //   --continue, -c          attach the newest durable session for this cwd
 //   --provider P --model M  explicit initial model
-//   --no-extensions, -ne    skip user/project extensions entirely
+//   --no-extensions, -ne    load no global settings package; manifest untouched
+//   --with-extensions       ignore the disabled list and load every global package
 //   -e, --extension PATH    load one extra extension (repeatable)
 //   --list                  print the sessions recorded for this cwd and exit
 //   -h, --help              usage
+//
+// Extension modes: the default loads every global settings package minus the
+// ones disabled through /extensions (no manifest means all packages, matching
+// upstream pi). --no-extensions restores upstream semantics: global packages
+// are skipped without reading the manifest. --with-extensions is the escape
+// hatch: it ignores the disabled list and lets upstream load everything.
 
 import { existsSync, realpathSync } from "node:fs";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
@@ -22,7 +29,8 @@ import { InteractiveMode } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
-import { loadSelection, readGlobalPackages, resolveSelection } from "./extension-picker.ts";
+import { loadEnabledPackages, readGlobalPackages } from "./extension-picker.ts";
+import { packageLoadSource, resolveExtensionBootMode } from "./extensions-manager.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { listSessions } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
@@ -64,6 +72,7 @@ interface TuiArgs {
 	provider: string | undefined;
 	model: string | undefined;
 	noExtensions: boolean;
+	withExtensions: boolean;
 	extraExtensions: string[];
 	list: boolean;
 }
@@ -75,6 +84,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 		provider: undefined,
 		model: undefined,
 		noExtensions: false,
+		withExtensions: false,
 		extraExtensions: [],
 		list: false,
 	};
@@ -103,6 +113,9 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-ne":
 				args.noExtensions = true;
 				break;
+			case "--with-extensions":
+				args.withExtensions = true;
+				break;
 			case "--extension":
 			case "-e":
 				args.extraExtensions.push(value());
@@ -116,7 +129,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [-e PATH]... [--list]\n",
+					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n",
 				);
 				process.exit(0);
 				break;
@@ -138,26 +151,6 @@ const cwd = realpathSync(process.cwd());
 // the sessions root — --list, clean boots, and full-mode boots all attach.
 migrateLegacySessionsRoot();
 
-// --- startup extension selection ---------------------------------------------
-// First boot: no selection file → none of the global packages load (clean
-// base + builtin MCP). Once /extensions has saved a selection, clean-mode boots
-// resolve its names against the global settings packages and append each as
-// an extra extension. Full mode (--with-extensions, i.e. no -ne) loads
-// everything and ignores the selection entirely.
-let appliedExtensionPaths: string[] = [];
-if (!args.list && args.noExtensions) {
-	const globalPackages = await readGlobalPackages();
-	const saved = await loadSelection();
-	if (saved !== undefined && saved.length > 0) {
-		const resolved = resolveSelection(saved, globalPackages);
-		for (const dropped of saved.filter((n) => !resolved.some((r) => r.name === n))) {
-			console.error(`durable-tui: saved extension "${dropped}" is not in global settings anymore — skipped`);
-		}
-		appliedExtensionPaths = resolved.map((r) => r.path);
-		args.extraExtensions.push(...appliedExtensionPaths);
-	}
-}
-
 if (args.list) {
 	const sessions = await listSessions(tuiSessionsRoot(cwd));
 	if (sessions.length === 0) {
@@ -172,12 +165,38 @@ if (args.list) {
 	process.exit(0);
 }
 
+// --- startup extensions ------------------------------------------------------
+// Default mode loads every global settings package minus the manifest's
+// disabled list; --no-extensions skips global packages without touching the
+// manifest; --with-extensions ignores the manifest and lets upstream load all.
+// In the first two modes upstream's noExtensions is set so settings packages
+// are not loaded implicitly, and the explicit boot set rides along as
+// additionalExtensionPaths (local directories by path, npm specifiers by their
+// raw `npm:` source so the upstream package loader resolves them).
+const extensionMode = resolveExtensionBootMode(args);
+let enabledPackageSources: string[] = [];
+let appliedExtensionSources: string[] = [];
+if (extensionMode === "enabled") {
+	const { all, enabled } = await loadEnabledPackages();
+	enabledPackageSources = enabled.map(packageLoadSource);
+	appliedExtensionSources = [...enabledPackageSources];
+	console.error(`[durable-tui] extensions: ${enabled.length} loaded, ${all.length - enabled.length} skipped`);
+} else if (extensionMode === "all") {
+	const all = await readGlobalPackages();
+	appliedExtensionSources = all.map(packageLoadSource);
+	console.error(`[durable-tui] extensions: ${all.length} loaded (disabled list ignored)`);
+} else {
+	console.error("[durable-tui] extensions: 0 loaded (--no-extensions)");
+}
+
 const sessionFlags = {
 	cwd,
 	...(args.model === undefined
 		? {}
 		: { model: { ...(args.provider ? { provider: args.provider } : {}), model: args.model } }),
-	...(args.noExtensions ? { noExtensions: true } : {}),
+	// Only the escape hatch leaves upstream extension discovery on; the other
+	// modes pass their exact boot set below.
+	...(extensionMode === "all" ? {} : { noExtensions: true }),
 	// The /sessions picker ships with the entry itself; explicit CLI paths
 	// (and even --no-extensions) keep it loaded.
 	//
@@ -187,7 +206,8 @@ const sessionFlags = {
 	// as sibling .js. Try the sibling of the running file first, then both
 	// extensions, so one build artifact serves both layouts.
 	extraExtensions: [
-		...(args.extraExtensions.length > 0 ? args.extraExtensions : []),
+		...args.extraExtensions,
+		...enabledPackageSources,
 		resolveSiblingExtension("./sessions-extension"),
 		resolveSiblingExtension("./extensions-manager"),
 		resolveSiblingExtension("./activity-panel"),
@@ -203,7 +223,7 @@ const tui = await createDurableTuiSession({
 // loading through this seam — objects cannot travel via process.env.
 (globalThis as { __durableTui?: unknown }).__durableTui = {
 	session: tui.session,
-	appliedExtensionPaths: new Set(appliedExtensionPaths),
+	appliedExtensionPaths: new Set(appliedExtensionSources),
 };
 setThemeJsonValidator(validateThemeJson);
 initTheme(tui.services.settingsManager.getTheme(), true);
