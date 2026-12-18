@@ -4,12 +4,18 @@ import { join } from "node:path";
 import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
+import type { SessionManager } from "../src/core/session-manager.ts";
 import { createDurableForkHost } from "../src/experimental/durable-tui/main.ts";
 import type {
 	DurableTuiCurrentSession,
 	DurableTuiSeam,
+	DurableTuiSessionFacade,
 	SeedAgentConfig,
 } from "../src/experimental/durable-tui/session-import-types.ts";
+import {
+	createGlobalSwitchHostSeam,
+	createRuntimeFactory,
+} from "../src/experimental/durable-tui/session-switch-host.ts";
 
 const CWD = "/tmp/pi-durable-tui-fork-host-test/project";
 const SESSION_ID = "1794385047177-09d86d9f-d724-4a65-9307-b397f4446936";
@@ -111,5 +117,46 @@ describe("durable-tui fork host entry id translation", () => {
 		await expect(forkHost.planFork("session-unknown", "before")).rejects.toMatchObject({
 			code: "entryNotFound",
 		});
+	});
+
+	test("translates session entry ids after a switch installs the new current session", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		const entries = view();
+		const facade: DurableTuiSessionFacade = {
+			session: {} as AgentSession,
+			services: { diagnostics: [] } as unknown as DurableTuiSessionFacade["services"],
+			extensionsResult: {},
+			modelFallbackMessage: undefined,
+			locationId: SESSION_ID,
+			throwingRuntimeFactory: async () => {
+				throw new Error("unused");
+			},
+			close: vi.fn(async () => undefined),
+			cwd: CWD,
+			conversationId: 1,
+			activeEntries: async () => entries,
+			durableEntryIdFor: (sessionEntryId) => sessionIds.get(sessionEntryId),
+			agentConfig: async () => FORK_SEED_AGENT,
+		};
+		const forkHost = createDurableForkHost(() => SESSION_ID);
+		(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { forkHost };
+		const factory = createRuntimeFactory({
+			createDurableTuiSession: vi.fn(async () => facade),
+			removeImportCopy: vi.fn(async () => ({ removed: true })),
+			planImport: vi.fn(() => {
+				throw new Error("unused");
+			}),
+			findImportedByHash: vi.fn(async () => undefined),
+			sessionsRoot: () => CWD,
+			baseOptions: {},
+			seam: createGlobalSwitchHostSeam(),
+		});
+		const sessionManager = { getSessionFile: () => undefined } as unknown as SessionManager;
+
+		await factory({ cwd: CWD, agentDir: "/agent", sessionManager });
+		const plan = await forkHost.planFork("session-11", "before");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "before" });
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
 	});
 });

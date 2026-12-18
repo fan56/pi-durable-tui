@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { EntryId } from "@earendil-works/pi-durable";
 import { describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.ts";
@@ -70,6 +71,7 @@ function makeFacade(options: {
 	cwd: string;
 	session?: FakeSession;
 	diagnostics?: AgentSessionRuntimeDiagnostic[];
+	durableEntryIdFor?: (sessionEntryId: string) => EntryId | undefined;
 }): DurableTuiSessionFacade {
 	const session = options.session ?? makeSession();
 	return {
@@ -85,6 +87,7 @@ function makeFacade(options: {
 		cwd: options.cwd,
 		conversationId: 1,
 		activeEntries: async () => [],
+		durableEntryIdFor: options.durableEntryIdFor ?? (() => undefined),
 		agentConfig: async () => ({}),
 	};
 }
@@ -204,6 +207,7 @@ function makePrevious(spec: { locationId?: string; cwd?: string; session?: FakeS
 		session: asSession(session),
 		close: vi.fn(async () => {}),
 		activeEntries: async () => [],
+		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
 	};
 	return { previous, session };
@@ -759,5 +763,45 @@ describe("durable-tui session switch host", () => {
 		await factory(makeRuntimeOptions({ cwd: STARTUP_CWD, reason: "new" }));
 
 		expect(create.mock.calls[0]![0].extraExtensions).toEqual(["/ext/boot"]);
+	});
+
+	test("forwards the entry id lookup to the new facade after a switch", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: STARTUP_CWD });
+		const seamInfo = makeSeam({ current: previous });
+		const durableEntryIdFor = vi.fn((sessionEntryId: string) =>
+			sessionEntryId === "session-1" ? (1 as EntryId) : undefined,
+		);
+		const nextFacade = makeFacade({ locationId: ID_B, cwd: STARTUP_CWD, durableEntryIdFor });
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+
+		await factory(makeRuntimeOptions({ cwd: STARTUP_CWD, reason: "new" }));
+
+		expect(seamInfo.current()?.durableEntryIdFor("session-1")).toBe(1);
+		expect(seamInfo.current()?.durableEntryIdFor("missing")).toBeUndefined();
+		expect(durableEntryIdFor.mock.calls).toEqual([["session-1"], ["missing"]]);
+	});
+
+	test("forwards the entry id lookup to the restored facade after a rollback", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const seamInfo = makeSeam({ current: previous });
+		const durableEntryIdFor = vi.fn((sessionEntryId: string) =>
+			sessionEntryId === "session-2" ? (2 as EntryId) : undefined,
+		);
+		const reopened = makeFacade({ locationId: ID_A, cwd: PREVIOUS_CWD, durableEntryIdFor });
+		const create = vi
+			.fn<SessionSwitchHostDeps["createDurableTuiSession"]>()
+			.mockRejectedValueOnce(new Error("switch failed"))
+			.mockResolvedValueOnce(reopened);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+
+		const result = await factory(makeRuntimeOptions({ cwd: PREVIOUS_CWD, reason: "new" }));
+
+		expect(result.session).toBe(reopened.session);
+		expect(seamInfo.current()?.durableEntryIdFor("session-2")).toBe(2);
+		expect(seamInfo.current()?.durableEntryIdFor("missing")).toBeUndefined();
+		expect(durableEntryIdFor.mock.calls).toEqual([["session-2"], ["missing"]]);
 	});
 });

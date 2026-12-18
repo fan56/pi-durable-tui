@@ -186,6 +186,7 @@ function setupForkSeam(entries: EntryRecord[], config: SeedAgentConfig = FORK_SE
 		session: {} as AgentSession,
 		close: vi.fn(async () => {}),
 		activeEntries: vi.fn(async () => entries),
+		durableEntryIdFor: () => undefined,
 		agentConfig: vi.fn(async () => config),
 	};
 	const currentLocationId = SESSION_ID;
@@ -704,6 +705,7 @@ function makeFacade(locationId: string, cwd: string, diagnostics: AgentSessionRu
 		cwd,
 		conversationId: 1,
 		activeEntries: async () => [],
+		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
 	};
 	return { facade, session };
@@ -779,6 +781,7 @@ function setupSeam(currentCwd = STARTUP_CWD) {
 		session: previousSession as unknown as AgentSession,
 		close: vi.fn(async () => {}),
 		activeEntries: async () => [],
+		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
 	};
 	const seam: Partial<DurableTuiSeam> = {
