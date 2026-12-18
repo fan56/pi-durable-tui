@@ -252,12 +252,54 @@ describe("DurableEventAdapter", () => {
 			kind: "pi.system",
 			model: [{ role: "system", content: "prompt" }],
 		} as unknown as EntryRecord;
-		const compaction = { id: "c1", kind: "pi.compaction", data: { reason: "threshold" } } as unknown as EntryRecord;
+		const compaction = {
+			id: "c1",
+			kind: "pi.compaction",
+			model: [{ role: "user", content: [{ type: "text", text: "<summary>earlier</summary>" }], timestamp: "" }],
+			data: { reason: "threshold" },
+		} as unknown as EntryRecord;
 		const second = adapter.translate(view([...baseline, system, compaction, assistantEntry("e1", userMessage("q"))]));
 		// Structural entries carry no agent events; non-message entries surface
 		// through appendedEntries for the facade (compaction materialization).
 		expect(second.events).toHaveLength(0);
 		expect(second.appendedEntries.map((entry) => entry.id)).toEqual(["s1", "c1", "e1"]);
+	});
+
+	test("a real compaction summary in a live run emits no message events", () => {
+		const adapter = new DurableEventAdapter();
+		adapter.translate(view([]));
+		adapter.translate(view([], live({ run: { ...RUN } })));
+		const compaction = {
+			id: "c1",
+			kind: "pi.compaction",
+			model: [{ role: "user", content: [{ type: "text", text: "<summary>earlier</summary>" }], timestamp: "" }],
+			data: { reason: "threshold" },
+		} as unknown as EntryRecord;
+		const step = adapter.translate(view([compaction], live({ run: { ...RUN } })));
+		expect(step.events).toHaveLength(0);
+		expect(step.appendedEntries.map((entry) => entry.id)).toEqual(["c1"]);
+		const end = adapter.translate(view([compaction])).events as AnyEvent[];
+		const agentEnd = end.at(-1)!;
+		expect(agentEnd.type).toBe("agent_end");
+		expect(agentEnd.messages).toEqual([]);
+	});
+
+	test("a pi.reset handoff user message is still mapped during a run", () => {
+		const adapter = new DurableEventAdapter();
+		adapter.translate(view([]));
+		adapter.translate(view([], live({ run: { ...RUN } })));
+		const reset = {
+			id: "r1",
+			kind: "pi.reset",
+			model: [{ role: "user", content: "handoff note", timestamp: "" }],
+		} as unknown as EntryRecord;
+		const step = adapter.translate(view([reset], live({ run: { ...RUN } })));
+		const types = (step.events as AnyEvent[]).map((event) => event.type);
+		expect(types).toEqual(["message_start", "message_end"]);
+		expect((step.events as AnyEvent[])[0]!.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "handoff note" }],
+		});
 	});
 
 	test("string user content is normalized to text blocks", () => {
@@ -441,6 +483,15 @@ describe("DurableEventAdapter", () => {
 		expect(pairs.map((event) => event.type)).toEqual(["message_start", "message_end"]);
 		expect(pairs[0]!.message).toBe(pairs[1]!.message);
 		expect(pairs[0]!.message).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "e2e-kiwi-21" }],
+		});
+		// The run announced after the entry still carries it in agent_end.
+		const agentEnd = events.at(-1)! as AnyEvent;
+		expect(agentEnd.type).toBe("agent_end");
+		const runMessages = agentEnd.messages as { role: string; content: unknown }[];
+		expect(runMessages).toHaveLength(1);
+		expect(runMessages[0]).toMatchObject({
 			role: "user",
 			content: [{ type: "text", text: "e2e-kiwi-21" }],
 		});

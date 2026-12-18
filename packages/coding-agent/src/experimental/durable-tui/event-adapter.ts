@@ -54,6 +54,8 @@ export class DurableEventAdapter {
 	private readonly openBlocks = new Set<number>();
 	private readonly slots = new Map<string, SlotTrack>();
 	private runMessages: AgentMessage[] = [];
+	/** User entries emitted before the run they belong to was announced. */
+	private pendingRunMessages: AgentMessage[] = [];
 	private turnMessage: AgentMessage | undefined;
 	private turnToolResults: ToolResultMessage[] = [];
 	private readonly seenEntryIds = new Set<string>();
@@ -87,7 +89,8 @@ export class DurableEventAdapter {
 		const events: AgentEvent[] = [];
 		if (running && !this.runAnnounced) {
 			this.runAnnounced = true;
-			this.runMessages = [];
+			this.runMessages = this.pendingRunMessages;
+			this.pendingRunMessages = [];
 			events.push({ type: "agent_start" });
 		}
 		const appended = this.computeAppended(view);
@@ -139,10 +142,22 @@ export class DurableEventAdapter {
 				this.runMessages.push(message);
 				continue;
 			}
+			// Only transcript message entries become agent messages; structural
+			// entries (pi.system, pi.compaction, ...) surface via appendedEntries
+			// alone. A pi.reset carries a message only for its handoff.
+			if (
+				entry.kind !== "pi.user" &&
+				entry.kind !== "pi.assistant" &&
+				entry.kind !== "pi.tool-result" &&
+				entry.kind !== "pi.reset"
+			) {
+				continue;
+			}
 			const rawMessage = entryMessage(entry);
 			if (rawMessage === undefined) continue;
 			const message = cloneValue(rawMessage);
 			if (message.role === "system") continue; // stable never emits system messages as agent events
+			if (entry.kind === "pi.reset" && message.role !== "user") continue;
 			const userEntry = entry.kind === "pi.user" && message.role === "user";
 			if (message.role === "assistant") {
 				// A streamed assistant already had its message_start from the partial;
@@ -170,6 +185,7 @@ export class DurableEventAdapter {
 			if (message.role === "user") events.push({ type: "message_start", message: normalized });
 			events.push({ type: "message_end", message: normalized });
 			if (this.runAnnounced) this.runMessages.push(normalized);
+			else this.pendingRunMessages.push(normalized);
 			if (message.role === "toolResult") this.turnToolResults.push(message);
 		}
 	}
