@@ -31,6 +31,9 @@
 #   pi-durable-tui        launcher (node ./bundle/durable-tui.js)
 #   bundle/               esbuild output; every dependency except the externals
 #                         below is inlined here
+#   bundle/native/        pi-tui native prebuilds (same relative tree as the
+#                         upstream pi-tui package's native/) so the bundled
+#                         clipboard loader resolves them via <moduleDir>/../native
 #   dist/                 runtime assets resolved under <install>/dist by
 #                         src/config.ts helpers (builtin themes, interactive
 #                         assets, HTML export templates) plus docs/examples
@@ -160,6 +163,27 @@ cp packages/coding-agent/src/core/export-html/vendor/*.js "$BUNDLE_DIR/dist/core
 # field, bun copy-binary-assets); the archive matches.
 cp -r packages/coding-agent/docs "$BUNDLE_DIR/docs"
 cp -r packages/coding-agent/examples "$BUNDLE_DIR/examples"
+
+# Native platform prebuilds (clipboard and modifier helpers). Upstream ships
+# them inside the pi-tui package as native/<platform>/prebuilds/<platform>-<arch>/
+# *.node, resolved by getNativeModuleCandidates() relative to the loader's
+# module directory. In the bundle the loader is compiled into bundle/chunks, so
+# its ../native candidate is bundle/native: copying the whole native tree at
+# that root keeps the same relative layout and makes getNativeClipboard() work.
+# The prebuilds are tracked in git for every supported platform, so a clean
+# checkout has them; guard the copy for trees without them (assertion below).
+NATIVE_SRC="packages/tui/native"
+if [[ -d "$NATIVE_SRC" ]]; then
+	cp -r "$NATIVE_SRC" "$BUNDLE_DIR/bundle/native"
+	if [[ -n "$(find "$NATIVE_SRC" -path '*/prebuilds/*' -name '*.node' 2>/dev/null | head -n 1)" ]]; then
+		source_prebuilds="$(find "$NATIVE_SRC" -path '*/prebuilds/*' -name '*.node' | wc -l | tr -d ' ')"
+		staged_prebuilds="$(find "$BUNDLE_DIR/bundle/native" -path '*/prebuilds/*' -name '*.node' | wc -l | tr -d ' ')"
+		if [[ "$staged_prebuilds" -lt 1 || "$staged_prebuilds" -ne "$source_prebuilds" ]]; then
+			echo "error: staged native prebuilds ($staged_prebuilds) do not match checkout ($source_prebuilds)" >&2
+			exit 1
+		fi
+	fi
+fi
 
 # The manifest template lives in scripts/ so it is reviewed as JSON instead of
 # hiding in a heredoc. __VERSION__ comes from VERSION. Dependency pins are

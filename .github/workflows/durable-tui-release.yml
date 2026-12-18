@@ -119,7 +119,11 @@ jobs:
           tar -xzf release/pi-durable-tui-*-linux-x64.tar.gz -C "$stage"
           cd "$stage/pi-durable-tui"
           npm pack --dry-run --json > /tmp/npm-pack-dry-run.json
-          node - <<'NODE'
+          # The checkout ships native prebuilds (tracked in git); the tarball
+          # must carry them at the loader's relative path. Count from the
+          # checkout so a tree without prebuilds does not fail this gate.
+          PREBUILD_COUNT="$(find "$GITHUB_WORKSPACE/packages/tui/native" -path '*/prebuilds/*' -name '*.node' 2>/dev/null | wc -l | tr -d ' ')"
+          PREBUILD_COUNT="$PREBUILD_COUNT" node - <<'NODE'
           const fs = require("node:fs");
           const [pack] = JSON.parse(fs.readFileSync("/tmp/npm-pack-dry-run.json", "utf8"));
           const files = pack.files.map((file) => file.path);
@@ -130,7 +134,13 @@ jobs:
           if (!files.includes("package.json") || !files.includes("README.md") || !files.includes("LICENSE")) {
             throw new Error("npm package is missing package.json, README.md, or LICENSE");
           }
-          console.log(`npm package: ${files.length} files, ${pack.size} bytes`);
+          const prebuilds = files.filter((file) => file.endsWith(".node"));
+          if (Number(process.env.PREBUILD_COUNT || "0") > 0 && prebuilds.length === 0) {
+            throw new Error("npm package is missing native prebuilds (expected *.node under bundle/native/)");
+          }
+          const misplaced = prebuilds.filter((file) => !file.startsWith("bundle/native/"));
+          if (misplaced.length > 0) throw new Error(`native prebuilds are outside bundle/native/: ${misplaced.join(", ")}`);
+          console.log(`npm package: ${files.length} files (${prebuilds.length} native prebuilds), ${pack.size} bytes`);
           NODE
 
       - name: Checksums
