@@ -63,7 +63,7 @@ export interface StableToolBridgeOptions {
 	session: AgentSession;
 	/** The durable registry the mirrored extension installs into. */
 	registry: Registry;
-	/** Working directory for the minimal extension tool context. */
+	/** Stable session working directory (must match the session's own cwd). */
 	cwd: string;
 	/** Seam tool-hook callbacks; omit for the legacy direct-emission path. */
 	hooks?: StableToolBridgeHooks;
@@ -87,20 +87,15 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 }
 
 export function createStableToolBridge(options: StableToolBridgeOptions): StableToolBridge {
-	const { session, registry, cwd, hooks } = options;
+	const { session, registry, hooks } = options;
 	let knownToolNames = new Set<string>();
 	let warnedNonDirect = false;
 
-	const buildToolContext = (): ExtensionToolContext =>
-		({
-			cwd,
-			sessionManager: session.sessionManager,
-			get model() {
-				return session.model;
-			},
-			getContextUsage: () => session.getContextUsage(),
-			abort: () => void session.abort(),
-		}) as unknown as ExtensionToolContext;
+	// Upstream stable wraps extension tools with the runner's createToolContext();
+	// reuse it so bridged tools see the full ExtensionToolContext (modelRegistry,
+	// ui/mode, thinking level, nested tool calls, ...) instead of a partial subset.
+	const buildToolContext = (toolCallId: string, signal: AbortSignal | undefined): ExtensionToolContext =>
+		session.extensionRunner.createToolContext(toolCallId, signal);
 
 	const toolHooks = {
 		beforeTool: async (
@@ -217,7 +212,7 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 					args as never,
 					context.abortSignal,
 					onUpdate as never,
-					buildToolContext(),
+					buildToolContext(api.callId, context.abortSignal),
 				);
 				// Durable and stable share the discriminator: a defined `kind` is
 				// a ToolPark. Bridged stable tools cannot park, so never read its

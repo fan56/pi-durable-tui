@@ -10,8 +10,14 @@ import type {
 } from "@earendil-works/pi-durable";
 import { describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { createExtensionRuntime } from "../src/core/extensions/loader.ts";
+import { ExtensionRunner } from "../src/core/extensions/runner.ts";
+import type { ExtensionActions, ExtensionContextActions, ExtensionToolContext } from "../src/core/extensions/types.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import type { SeamToolCall } from "../src/experimental/durable-tui/durable-runtime-seam.ts";
 import { createStableToolBridge, type StableToolBridgeHooks } from "../src/experimental/durable-tui/tool-bridge.ts";
+import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 
 type FakeTool = {
 	readonly name: string;
@@ -53,7 +59,10 @@ function fakeSession(tools: readonly FakeTool[] = []) {
 		getAllTools: () => infos,
 		getActiveToolNames: () => tools.map((tool) => tool.name),
 		getToolDefinition: (name: string) => definitions.get(name),
-		extensionRunner: { emitToolCall },
+		extensionRunner: {
+			emitToolCall,
+			createToolContext: () => ({}) as unknown as ExtensionToolContext,
+		},
 		sessionManager: {},
 		model: undefined,
 		getContextUsage: () => undefined,
@@ -108,7 +117,12 @@ function setupBridge(tools: readonly FakeTool[] = [], hooks?: StableToolBridgeHo
 	return { bridge, extension, runnerEmitToolCall: emitToolCall, hooks: () => hooksOf(extension) };
 }
 
-async function executeTool(extension: Extension, name: string, args: Record<string, unknown> = {}) {
+async function executeTool(
+	extension: Extension,
+	name: string,
+	args: Record<string, unknown> = {},
+	signal?: AbortSignal,
+) {
 	const registration = extension.tools?.find((tool) => tool.name === name);
 	if (registration === undefined) throw new Error(`bridged tool ${name} missing`);
 	const api = {
@@ -116,7 +130,7 @@ async function executeTool(extension: Extension, name: string, args: Record<stri
 		output: vi.fn(),
 		details: vi.fn(async () => {}),
 	} as unknown as ToolExecutionApi<JsonValue>;
-	return registration.execute(args, api, {} as never);
+	return registration.execute(args, api, (signal === undefined ? {} : { abortSignal: signal }) as never);
 }
 
 function callFixture(overrides: Partial<ToolHookCall> = {}): ToolHookCall {
@@ -349,6 +363,139 @@ describe("tool bridge adapted execute", () => {
 		expect(text?.type === "text" ? text.text : "").toContain("kind sleep");
 		expect(output).not.toHaveBeenCalled();
 		expect(details).not.toHaveBeenCalled();
+	});
+
+	test("passes the complete ExtensionToolContext from the stable extension runner", async () => {
+		const sessionManager = SessionManager.inMemory("/tmp/work");
+		const modelRegistry = await createInMemoryModelRegistry(AuthStorage.inMemory());
+		const runtime = createExtensionRuntime();
+		const runner = new ExtensionRunner([], runtime, "/tmp/work", sessionManager, modelRegistry);
+		const model = { id: "test-model", provider: "test" } as unknown as NonNullable<ExtensionToolContext["model"]>;
+		const scopedModels = [{ model }] as unknown as ReturnType<ExtensionContextActions["getScopedModels"]>;
+		const abortController = new AbortController();
+		const extensionActions: ExtensionActions = {
+			sendMessage: () => {},
+			sendUserMessage: () => {},
+			appendEntry: () => {},
+			appendUsage: () => {},
+			setSessionName: () => {},
+			getSessionName: () => undefined,
+			setLabel: () => {},
+			getActiveTools: () => [],
+			getAllTools: () => [],
+			getSettings: () => ({}),
+			setActiveTools: () => {},
+			refreshTools: () => {},
+			getCommands: () => [],
+			setModel: async () => false,
+			getThinkingLevel: () => "medium",
+			setThinkingLevel: () => {},
+		};
+		const contextActions: ExtensionContextActions = {
+			getModel: () => model,
+			getScopedModels: () => scopedModels,
+			isIdle: () => true,
+			isProjectTrusted: () => true,
+			getSignal: () => abortController.signal,
+			abort: () => {},
+			hasPendingMessages: () => false,
+			shutdown: () => {},
+			getContextUsage: () => ({ tokens: 1, contextWindow: 100, percent: 1 }),
+			compact: () => {},
+			getSystemPrompt: () => "system",
+			getCallableTools: () => [],
+		};
+		runner.bindCore(extensionActions, contextActions);
+		const createToolContext = vi.spyOn(runner, "createToolContext");
+		let received: ExtensionToolContext | undefined;
+		const tool: FakeTool = {
+			name: "ctx_probe",
+			description: "probe",
+			parameters: { type: "object" },
+			execute: async (...args: unknown[]) => {
+				received = args[4] as ExtensionToolContext;
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const { registry, installed } = fakeRegistry();
+		const bridge = createStableToolBridge({
+			session: {
+				getAllTools: () => [
+					{
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters,
+						exposure: "direct",
+						sourceInfo: { path: "extensions/probe.ts" },
+					},
+				],
+				getToolDefinition: () => tool,
+				extensionRunner: runner,
+				sessionManager,
+				model,
+				getContextUsage: () => undefined,
+				abort: () => {},
+			} as unknown as AgentSession,
+			registry,
+			cwd: "/tmp/work",
+		});
+		bridge.sync();
+		const extension = installed();
+		if (extension === undefined) throw new Error("bridge extension was not installed");
+		const signal = new AbortController().signal;
+
+		const outcome = await executeTool(extension, "ctx_probe", {}, signal);
+
+		expect(outcome).toMatchObject({ output: [{ type: "text", text: "ok" }] });
+		expect(createToolContext).toHaveBeenCalledWith("call-1", signal);
+		if (received === undefined) throw new Error("tool context missing");
+		const ctx = received;
+		const requiredKeys = [
+			"ui",
+			"mode",
+			"hasUI",
+			"cwd",
+			"sessionManager",
+			"modelRegistry",
+			"model",
+			"scopedModels",
+			"thinkingLevel",
+			"isIdle",
+			"isProjectTrusted",
+			"signal",
+			"abort",
+			"hasPendingMessages",
+			"shutdown",
+			"getContextUsage",
+			"compact",
+			"getSystemPrompt",
+			"tools",
+			"executeTool",
+		] as const;
+		for (const key of requiredKeys) {
+			expect(ctx[key]).toBeDefined();
+		}
+		expect(ctx.cwd).toBe("/tmp/work");
+		expect(ctx.mode).toBe("print");
+		expect(ctx.hasUI).toBe(false);
+		expect(ctx.sessionManager).toBe(sessionManager);
+		expect(ctx.modelRegistry).toBe(modelRegistry);
+		expect(typeof ctx.modelRegistry.find).toBe("function");
+		expect(ctx.modelRegistry.find("missing", "missing")).toBeUndefined();
+		expect(ctx.model).toBe(model);
+		expect(ctx.scopedModels).toBe(scopedModels);
+		expect(ctx.thinkingLevel).toBe("medium");
+		expect(ctx.isIdle()).toBe(true);
+		expect(ctx.isProjectTrusted()).toBe(true);
+		expect(ctx.signal).toBe(abortController.signal);
+		expect(ctx.hasPendingMessages()).toBe(false);
+		expect(ctx.getContextUsage()).toEqual({ tokens: 1, contextWindow: 100, percent: 1 });
+		expect(ctx.getSystemPrompt()).toBe("system");
+		expect(ctx.tools).toEqual([]);
+		expect(typeof ctx.abort).toBe("function");
+		expect(typeof ctx.shutdown).toBe("function");
+		expect(typeof ctx.compact).toBe("function");
+		expect(typeof ctx.executeTool).toBe("function");
 	});
 });
 
