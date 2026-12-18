@@ -58,14 +58,14 @@ describe("rebuildTranscript", () => {
 			Record<string, unknown>,
 			...Record<string, unknown>[],
 		];
-		expect(header["type"]).toBe("session");
-		expect(header["id"]).toBe("conv-1");
-		expect(header["cwd"]).toBe("/tmp/lab");
+		expect(header.type).toBe("session");
+		expect(header.id).toBe("conv-1");
+		expect(header.cwd).toBe("/tmp/lab");
 
-		expect(chain.map((item) => item["type"])).toEqual(["message", "message", "message"]);
-		expect(chain[0]!["parentId"]).toBe(null);
-		expect(chain[1]!["parentId"]).toBe(chain[0]!["id"]);
-		expect(chain[2]!["parentId"]).toBe(chain[1]!["id"]);
+		expect(chain.map((item) => item.type)).toEqual(["message", "message", "message"]);
+		expect(chain[0]!.parentId).toBe(null);
+		expect(chain[1]!.parentId).toBe(chain[0]!.id);
+		expect(chain[2]!.parentId).toBe(chain[1]!.id);
 		// Entry ids are reused so durable head references stay valid.
 		expect(rebuilt.idMap.get("e2")).toBe("e2");
 	});
@@ -117,6 +117,6 @@ describe("rebuildTranscript", () => {
 		const entries = [entry({ id: "e1", kind: "pi.reset", model: [userMessage("handoff text")] })];
 		const rebuilt = rebuildTranscript("conv-1", "/tmp/lab", entries);
 		expect(rebuilt.stats.mapped).toBe(1);
-		expect(rebuilt.fileEntries[1]!["type"]).toBe("message");
+		expect(rebuilt.fileEntries[1]!.type).toBe("message");
 	});
 });

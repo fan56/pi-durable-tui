@@ -20,7 +20,9 @@ type ContentBlock = AssistantMessage["content"][number];
 /** What the adapter announced about one `pi.live.tools` slot so far. */
 interface SlotTrack {
 	name: string;
-	status: "pending" | "running" | "done";
+	// Parked slots (`sleeping`/`waiting`) stay in flight for consumers: only
+	// `done` ends a tool execution, so parking must not emit tool_execution_end.
+	status: "pending" | "running" | "sleeping" | "waiting" | "done";
 	args: AiJsonObject | undefined;
 	output: string;
 }

@@ -75,7 +75,7 @@ describe("DurableEventAdapter", () => {
 		]);
 		// agent_end carries the run's accumulated messages.
 		const agentEnd = events.at(-1)!;
-		expect(agentEnd["messages"]).toHaveLength(1);
+		expect(agentEnd.messages).toHaveLength(1);
 	});
 
 	test("folds streamed assistant deltas into message_start/update/end", () => {
@@ -122,11 +122,11 @@ describe("DurableEventAdapter", () => {
 		]);
 		// The streamed partial is one live object mutated by the deltas; the
 		// final message_end carries the durable entry's message.
-		const update = events[4]!["message"] as { content: { type: string; text: string }[] };
+		const update = events[4]!.message as { content: { type: string; text: string }[] };
 		expect(update.content[0]!.text).toBe("hello world");
-		const end = events[6]!["message"] as { content: { type: string; text: string }[] };
+		const end = events[6]!.message as { content: { type: string; text: string }[] };
 		expect(end.content[0]!.text).toBe("hello world");
-		const delta = events[4]!["assistantMessageEvent"] as { type: string; delta: string };
+		const delta = events[4]!.assistantMessageEvent as { type: string; delta: string };
 		expect(delta.type).toBe("text_delta");
 		expect(delta.delta).toBe("hello world");
 	});
@@ -153,15 +153,15 @@ describe("DurableEventAdapter", () => {
 			),
 		]);
 		const updates = events.filter((event) => event.type === "message_update");
-		const ameTypes = updates.map((event) => event["assistantMessageEvent"]).map((e) => (e as AnyEvent)["type"]);
+		const ameTypes = updates.map((event) => event.assistantMessageEvent).map((e) => (e as AnyEvent).type);
 		// Each stored-partial step yields the stock streaming event types —
 		// including the thinking_end inferred from the text block following it —
 		// NOT a uniform "start" (which starved thinking widgets of deltas).
 		expect(ameTypes).toEqual(["thinking_start", "thinking_delta", "thinking_end", "text_start", "text_delta"]);
-		const delta = updates[1]!["assistantMessageEvent"] as AnyEvent;
-		expect(delta["delta"]).toBe("hmm");
-		const end = updates[2]!["assistantMessageEvent"] as AnyEvent;
-		expect(end["content"]).toBe("hmm");
+		const delta = updates[1]!.assistantMessageEvent as AnyEvent;
+		expect(delta.delta).toBe("hmm");
+		const end = updates[2]!.assistantMessageEvent as AnyEvent;
+		expect(end.content).toBe("hmm");
 	});
 
 	test("an assistant entry within a run synthesizes its message_start", () => {
@@ -229,12 +229,12 @@ describe("DurableEventAdapter", () => {
 			"tool_execution_end",
 		]);
 		const start = events[4]!;
-		expect(start["args"]).toEqual({ cmd: "ls" });
-		const update = events[6]!["partialResult"] as { content: { text: string }[] };
+		expect(start.args).toEqual({ cmd: "ls" });
+		const update = events[6]!.partialResult as { content: { text: string }[] };
 		expect(update.content[0]!.text).toBe("a.txt\nb.txt\n");
 		const end = events[8]!;
-		expect(end["isError"]).toBe(false);
-		const result = end["result"] as { content: { text: string }[] };
+		expect(end.isError).toBe(false);
+		const result = end.result as { content: { text: string }[] };
 		expect(result.content[0]!.text).toBe("done");
 	});
 
@@ -269,7 +269,7 @@ describe("DurableEventAdapter", () => {
 			view([{ id: "e1", kind: "pi.user", model: [raw] } as unknown as EntryRecord], live({ run: { ...RUN } })),
 		]);
 		expect(events.filter((event) => event.type === "message_end")).toHaveLength(1);
-		const message = events.find((event) => event.type === "message_end")!["message"] as {
+		const message = events.find((event) => event.type === "message_end")!.message as {
 			content: { type: string; text: string }[];
 		};
 		expect(Array.isArray(message.content)).toBe(true);
@@ -294,7 +294,50 @@ describe("DurableEventAdapter", () => {
 			view([], live({ run: { ...RUN, turns: 1 } })),
 			view([]),
 		]);
-		expect(events.at(-1)!["type"]).toBe("agent_end");
-		expect((events.at(-1)!["messages"] as unknown[]).length).toBe(0);
+		expect(events.at(-1)!.type).toBe("agent_end");
+		expect((events.at(-1)!.messages as unknown[]).length).toBe(0);
+	});
+
+	test("a parked slot (running -> sleeping -> waiting -> done) stays in flight until done", () => {
+		const adapter = new DurableEventAdapter();
+		const resultMessage = {
+			role: "toolResult",
+			content: [{ type: "text", text: "done" }],
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+		};
+		const answer = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { cmd: "ls" } }],
+			timestamp: "",
+		};
+		const resultEntry = { id: "e2", kind: "pi.tool-result", model: [resultMessage] } as unknown as EntryRecord;
+		const slot = (status: string, extra: Record<string, unknown> = {}) =>
+			live({
+				run: { ...RUN },
+				tools: [{ callId: "tc1", name: "bash", status, ...extra }],
+			});
+		const steps = [
+			view([]),
+			view([assistantEntry("e1", answer)], live({ run: { ...RUN } })),
+			view([assistantEntry("e1", answer)], slot("running")),
+			// Parking keeps the call in flight: no end event while sleeping/waiting.
+			view([assistantEntry("e1", answer)], slot("sleeping")),
+			view([assistantEntry("e1", answer)], slot("waiting")),
+			view([assistantEntry("e1", answer), resultEntry], slot("done", { entry: "e2" })),
+		];
+		const perStep: AnyEvent[][] = [];
+		for (const one of steps) perStep.push(adapter.translate(one).events as AnyEvent[]);
+		const events = perStep.flat();
+		expect(events.filter((event) => event.type === "tool_execution_start")).toHaveLength(1);
+		const ends = events.filter((event) => event.type === "tool_execution_end");
+		expect(ends).toHaveLength(1);
+		// No end at the running/sleeping/waiting views; it lands only on done.
+		for (const step of perStep.slice(0, -1)) {
+			expect(step.filter((event) => event.type === "tool_execution_end")).toHaveLength(0);
+		}
+		expect(perStep.at(-1)!.filter((event) => event.type === "tool_execution_end")).toHaveLength(1);
+		expect(ends[0]!.isError).toBe(false);
 	});
 });
