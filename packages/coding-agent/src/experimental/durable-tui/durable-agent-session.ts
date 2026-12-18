@@ -148,7 +148,7 @@ export interface DurableTuiSession {
 	modelFallbackMessage: string | undefined;
 	/** Durable directory id (`selectTuiSession*` location id) — resume with --session. */
 	locationId: string;
-	/** A factory that throws: /new, /resume, /fork, and import stay out of v0.1 scope. */
+	/** A factory that throws: in-process runtime session replacement is unsupported. */
 	throwingRuntimeFactory: () => Promise<never>;
 	close(): Promise<void>;
 	/** Delete this facade's directory when this facade created it (WP4b). */
@@ -1675,23 +1675,21 @@ export async function createDurableTuiSession(
 			if (closePromise !== undefined) return closePromise;
 			closed = true;
 			closePromise = (async () => {
-				const errors: unknown[] = [];
 				const steps: [string, () => unknown][] = [
 					["watch.stop", () => watch.stop()],
 					["harness.close", () => harness.close(context)],
 					["envs.cleanup", () => envs.cleanup(context)],
-					["location.release", () => location.release()],
 				];
 				for (const [label, step] of steps) {
 					try {
 						await step();
 					} catch (error) {
-						errors.push(error);
 						console.error(`[durable-tui] close step ${label} failed:`, error);
 					}
 				}
-				if (errors.length === 1) throw errors[0];
-				if (errors.length > 1) throw new AggregateError(errors, "durable-tui: session close failed");
+				// Only a failed lock release leaves the directory unusable for
+				// another process, so only that failure rejects close().
+				await location.release();
 			})();
 			return closePromise;
 		}
@@ -1699,7 +1697,7 @@ export async function createDurableTuiSession(
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		const throwingRuntimeFactory = async (): Promise<never> => {
-			throw new Error("durable-tui: /new, /resume, /fork, and import are planned for v0.4 (session management)");
+			throw new Error("durable-tui: in-process runtime session replacement is not supported");
 		};
 		return {
 			session: proxy,
@@ -1732,6 +1730,9 @@ export async function createDurableTuiSession(
 				["session dispose", target === undefined ? undefined : () => target?.dispose()],
 				["envs cleanup", envsCleanup],
 				["harness close", harnessClose],
+				// Remove a created directory while the lock still excludes other
+				// processes, so no concurrent `-c` can attach to a deleted directory.
+				["discard created session", location.created ? () => discardCreatedLocation(location) : undefined],
 				["location release", () => location.release()],
 			];
 			for (const [label, step] of teardownSteps) {
@@ -1744,12 +1745,12 @@ export async function createDurableTuiSession(
 			}
 		} else if (closePromise !== undefined) {
 			await closePromise.catch((closeError) => console.error("[durable-tui] close failed:", closeError));
-		}
-		if (location.created) {
-			try {
-				await discardCreatedLocation(location);
-			} catch (discardError) {
-				console.error("[durable-tui] discarding created session failed:", discardError);
+			if (location.created) {
+				try {
+					await discardCreatedLocation(location);
+				} catch (discardError) {
+					console.error("[durable-tui] discarding created session failed:", discardError);
+				}
 			}
 		}
 		throw error;

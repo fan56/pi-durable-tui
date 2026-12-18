@@ -878,16 +878,116 @@ describe("durable-tui facade close and failed creation cleanup", () => {
 		await reopened.release();
 	});
 
-	test("a failing close step rejects close while still releasing the directory lock", async () => {
+	test("a failing non-lock close step reports the error, resolves close, and releases the lock", async () => {
+		const cwd = makeTempDir();
+		const { created, directory } = await openRealFacade(cwd, {}, () => {
+			const root = h.root as { watch: ReturnType<typeof vi.fn> };
+			root.watch = vi.fn(async () => ({
+				start: vi.fn(),
+				stop: vi.fn(async () => {
+					throw new Error("watch stop boom");
+				}),
+			}));
+		});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await expect(created.close()).resolves.toBeUndefined();
+			expect(errorSpy).toHaveBeenCalledWith("[durable-tui] close step watch.stop failed:", expect.any(Error));
+		} finally {
+			errorSpy.mockRestore();
+		}
+		expect(existsSync(`${directory}.lock`)).toBe(false);
+		expect(existsSync(directory)).toBe(true);
+	});
+
+	test("a failing harness close reports the error, resolves close, and still releases the lock", async () => {
 		const cwd = makeTempDir();
 		const { created, directory } = await openRealFacade(cwd);
 		const harness = h.harness as { close: ReturnType<typeof vi.fn> };
 		harness.close.mockRejectedValueOnce(new Error("harness close boom"));
-
-		await expect(created.close()).rejects.toThrow("harness close boom");
-		createdSessions.pop();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await expect(created.close()).resolves.toBeUndefined();
+			expect(errorSpy).toHaveBeenCalledWith("[durable-tui] close step harness.close failed:", expect.any(Error));
+		} finally {
+			errorSpy.mockRestore();
+		}
 		expect(existsSync(`${directory}.lock`)).toBe(false);
 		expect(existsSync(directory)).toBe(true);
+	});
+
+	test("close rejects when the directory lock cannot be released", async () => {
+		h.realLocation = false;
+		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
+		location.release = vi.fn(async () => {
+			throw new Error("release boom");
+		});
+		const created = await openFacade(location);
+		createdSessions.pop();
+		const harness = h.harness as { close: ReturnType<typeof vi.fn> };
+		expect(harness.close).not.toHaveBeenCalled();
+
+		await expect(created.close()).rejects.toThrow("release boom");
+		expect(location.release).toHaveBeenCalledTimes(1);
+	});
+
+	test("a post-create failure removes the new directory and frees it for recreation", async () => {
+		const cwd = makeTempDir();
+		await expect(
+			openRealFacade(cwd, {}, () => {
+				const root = h.root as { watch: ReturnType<typeof vi.fn> };
+				root.watch = vi.fn(async () => {
+					throw new Error("watch boom");
+				});
+			}),
+		).rejects.toThrow("watch boom");
+
+		const root = tuiSessionsRoot(realpathSync(cwd));
+		expect(readdirSync(root)).toEqual([]);
+		// The directory name is free again and a fresh session can be created.
+		const recreated = await selectTuiSession(cwd, false);
+		expect(recreated.created).toBe(true);
+		expect(existsSync(recreated.directory)).toBe(true);
+		expect(existsSync(`${recreated.directory}.lock`)).toBe(true);
+		await recreated.release();
+		expect(existsSync(`${recreated.directory}.lock`)).toBe(false);
+	});
+
+	test("a failing discard during create failure still releases the lock and rethrows the original error", async () => {
+		h.realLocation = false;
+		const failingLocation = makeLocation(makeTempDir(), SESSION_ID_B, true);
+		// Point the location outside the sessions root so discard refuses to delete it.
+		failingLocation.directory = join(makeTempDir(), SESSION_ID_B);
+		mkdirSync(failingLocation.directory, { recursive: true });
+		setupSession({ location: failingLocation });
+		const root = h.root as { watch: ReturnType<typeof vi.fn> };
+		root.watch = vi.fn(async () => {
+			throw new Error("watch boom");
+		});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await expect(createDurableTuiSession({ cwd: failingLocation.cwd, continueSession: false })).rejects.toThrow(
+				"watch boom",
+			);
+		} finally {
+			errorSpy.mockRestore();
+		}
+		expect(failingLocation.release).toHaveBeenCalledTimes(1);
+		expect(existsSync(failingLocation.directory)).toBe(true);
+	});
+
+	test("releasing a lock after its directory is gone does not throw", async () => {
+		const cwd = makeTempDir();
+		const location = await selectTuiSession(cwd, false);
+		rmSync(location.directory, { recursive: true, force: true });
+		await expect(location.release()).resolves.toBeUndefined();
+		expect(existsSync(`${location.directory}.lock`)).toBe(false);
+
+		const vanished = await selectTuiSession(cwd, false);
+		// Simulate the lock directory disappearing along with the session directory.
+		rmSync(vanished.directory, { recursive: true, force: true });
+		rmSync(`${vanished.directory}.lock`, { recursive: true, force: true });
+		await expect(vanished.release()).resolves.toBeUndefined();
 	});
 });
 
