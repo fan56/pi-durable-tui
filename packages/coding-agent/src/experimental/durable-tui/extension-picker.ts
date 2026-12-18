@@ -4,9 +4,13 @@
 // Startup wiring (main.ts): call loadEnabledPackages() to get the boot set —
 // `all` is every global settings package, `enabled` is that list minus the
 // disabled keys in the manifest. With no saved manifest every package is
-// enabled, matching upstream pi. Local directory candidates carry the resolved
-// `path`; npm candidates carry only `source` and are resolved by the upstream
-// package loader (core/package-manager.ts resolvePackageSources).
+// enabled, and resolveExtensionBootPlan() then leaves upstream extension
+// discovery untouched (the same resource loading as --with-extensions). When a
+// package is disabled, the enabled set rides on additionalExtensionPaths:
+// local directories by path and installed npm packages by their managed
+// `<agentDir>/npm/node_modules/<name>` directory, so the resource loader sees
+// the same directory as the settings package and registers its resources once.
+// Only uninstalled npm specs keep their `npm:` source (temporary install).
 //
 // Manifest: ~/.pi/agent/durable-tui-extensions.json (PI_DURABLE_EXT_CONFIG
 // overrides the path), schema 2:
@@ -21,7 +25,7 @@
 // fakes; production callers rely on the defaults.
 
 import { readFile, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { getAgentDir } from "../../config.ts";
 
 /** Filesystem operations used by the picker; tests inject fakes. */
@@ -222,6 +226,98 @@ function npmDisplayName(spec: string): string {
 	const name = versionAt === -1 ? trimmed : trimmed.slice(0, versionAt);
 	const slash = name.indexOf("/");
 	return slash === -1 ? name : name.slice(slash + 1);
+}
+
+/** Full npm package name (scope kept) from an `npm:` spec; version is stripped. */
+function npmPackageName(spec: string): string | undefined {
+	const trimmed = spec.trim();
+	if (trimmed === "") return undefined;
+	const match = trimmed.match(/^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/);
+	const name = match?.[1] ?? trimmed;
+	if (name.split("/").some((part) => part === "" || part === "." || part === "..")) return undefined;
+	return name;
+}
+
+/**
+ * Resolves an installed user-scope npm package directory from its `npm:` source.
+ * Mirrors package-manager's managed layout `<agentDir>/npm/node_modules/<name>`.
+ * Returns undefined when the package is not installed there.
+ */
+export async function resolveInstalledNpmPackageDir(
+	source: string,
+	agentDir: string = getAgentDir(),
+	fs: ExtensionPickerFs = defaultFs,
+): Promise<string | undefined> {
+	if (!source.startsWith("npm:")) return undefined;
+	const name = npmPackageName(source.slice("npm:".length));
+	if (name === undefined) return undefined;
+	const nodeModulesDir = resolve(agentDir, "npm", "node_modules");
+	const dir = resolve(nodeModulesDir, ...name.split("/"));
+	if (!dir.startsWith(`${nodeModulesDir}${sep}`)) return undefined;
+	const info = await fs.stat(dir).catch(() => undefined);
+	return info?.isDirectory() ? dir : undefined;
+}
+
+/** Source string handed to the resource loader at startup. */
+async function packageBootSource(pkg: PackageCandidate, agentDir: string, fs: ExtensionPickerFs): Promise<string> {
+	if (pkg.path !== undefined) return pkg.path;
+	if (pkg.source.startsWith("npm:")) {
+		return (await resolveInstalledNpmPackageDir(pkg.source, agentDir, fs)) ?? pkg.source;
+	}
+	return pkg.source;
+}
+
+/** Raw settings source keys used by the /extensions seam to track applied packages. */
+function packageSourceKey(pkg: PackageCandidate): string {
+	return pkg.path ?? pkg.source;
+}
+
+export interface ExtensionBootPlanInput {
+	/** Boot mode chosen from CLI flags. */
+	mode: "none" | "all" | "enabled";
+	/** Every global settings package, in settings order (empty for none). */
+	packages: readonly PackageCandidate[];
+	/** Enabled subset; defaults to `packages`. */
+	enabled?: readonly PackageCandidate[];
+}
+
+export interface ExtensionBootPlan {
+	/** True when upstream must skip settings packages. */
+	noExtensions: boolean;
+	/**
+	 * Package sources for additionalExtensionPaths. Undefined when upstream
+	 * discovers the settings packages itself (default with nothing disabled, or
+	 * --with-extensions).
+	 */
+	additionalExtensionPaths: string[] | undefined;
+	/** Enabled settings source keys already loaded at boot. */
+	appliedSources: string[];
+}
+
+/** Maps the boot mode and enabled set to the session's extension wiring. */
+export async function resolveExtensionBootPlan(
+	input: ExtensionBootPlanInput,
+	agentDir: string = getAgentDir(),
+	fs: ExtensionPickerFs = defaultFs,
+): Promise<ExtensionBootPlan> {
+	if (input.mode === "none") {
+		return { noExtensions: true, additionalExtensionPaths: undefined, appliedSources: [] };
+	}
+	const enabled = input.enabled ?? input.packages;
+	if (input.mode === "all" || enabled.length === input.packages.length) {
+		// Nothing disabled: upstream loads every settings package, same as --with-extensions.
+		return {
+			noExtensions: false,
+			additionalExtensionPaths: undefined,
+			appliedSources: enabled.map(packageSourceKey),
+		};
+	}
+	const additionalExtensionPaths = await Promise.all(enabled.map((pkg) => packageBootSource(pkg, agentDir, fs)));
+	return {
+		noExtensions: true,
+		additionalExtensionPaths,
+		appliedSources: enabled.map(packageSourceKey),
+	};
 }
 
 /** Subtracts disabled source keys from the settings candidates. */

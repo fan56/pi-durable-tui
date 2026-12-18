@@ -14,9 +14,11 @@
 //
 // Extension modes: the default loads every global settings package minus the
 // ones disabled through /extensions (no manifest means all packages, matching
-// upstream pi). --no-extensions restores upstream semantics: global packages
-// are skipped without reading the manifest. --with-extensions is the escape
-// hatch: it ignores the disabled list and lets upstream load everything.
+// upstream pi). With nothing disabled upstream loads the settings packages
+// itself, exactly like --with-extensions. --no-extensions restores upstream
+// semantics: global packages are skipped without reading the manifest.
+// --with-extensions is the escape hatch: it ignores the disabled list and lets
+// upstream load everything.
 
 import { realpathSync } from "node:fs";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
@@ -30,8 +32,8 @@ import { InteractiveMode } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
-import { loadEnabledPackages, readGlobalPackages } from "./extension-picker.ts";
-import { packageLoadSource, resolveExtensionBootMode } from "./extensions-manager.ts";
+import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
+import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
 	type DurableEntryFlags,
 	type DurablePrintArgs,
@@ -181,19 +183,24 @@ if (entry.path === "print") {
 
 // --- startup extensions ------------------------------------------------------
 // Default mode loads every global settings package minus the manifest's
-// disabled list; --no-extensions skips global packages without touching the
-// manifest; --with-extensions ignores the manifest and lets upstream load all.
-// In the first two modes upstream's noExtensions is set so settings packages
-// are not loaded implicitly, and the explicit boot set rides along as
-// additionalExtensionPaths (local directories by path, npm specifiers by their
-// raw `npm:` source so the upstream package loader resolves them).
+// disabled list. With nothing disabled it leaves upstream discovery on
+// (identical to --with-extensions). When packages are disabled, upstream skips
+// settings packages and the enabled set rides on additionalExtensionPaths:
+// local directories by path and installed npm packages by their managed
+// directory (same directory settings resolution uses, so resources register
+// once); uninstalled npm specs keep their raw `npm:` source.
+// --no-extensions skips global packages without touching the manifest;
+// --with-extensions ignores the manifest and lets upstream load all.
 const extensionMode = resolveExtensionBootMode(bootFlags);
-let enabledPackageSources: string[] = [];
+let packageBootSources: string[] = [];
 let appliedExtensionSources: string[] = [];
+let skipUpstreamExtensions = extensionMode === "none";
 if (extensionMode === "enabled") {
 	const { all, enabled, legacyManifestMigration } = await loadEnabledPackages();
-	enabledPackageSources = enabled.map(packageLoadSource);
-	appliedExtensionSources = [...enabledPackageSources];
+	const plan = await resolveExtensionBootPlan({ mode: "enabled", packages: all, enabled });
+	packageBootSources = plan.additionalExtensionPaths ?? [];
+	appliedExtensionSources = plan.appliedSources;
+	skipUpstreamExtensions = plan.noExtensions;
 	if (legacyManifestMigration !== undefined) {
 		console.error(
 			`[durable-tui] legacy extension selection retired (backup: ${legacyManifestMigration.backupPath}); loading all settings packages; re-disable via /extensions`,
@@ -202,7 +209,8 @@ if (extensionMode === "enabled") {
 	console.error(`[durable-tui] extensions: ${enabled.length} loaded, ${all.length - enabled.length} skipped`);
 } else if (extensionMode === "all") {
 	const all = await readGlobalPackages();
-	appliedExtensionSources = all.map(packageLoadSource);
+	const plan = await resolveExtensionBootPlan({ mode: "all", packages: all });
+	appliedExtensionSources = plan.appliedSources;
 	console.error(`[durable-tui] extensions: ${all.length} loaded (disabled list ignored)`);
 } else {
 	console.error("[durable-tui] extensions: 0 loaded (--no-extensions)");
@@ -213,9 +221,9 @@ const sessionFlags = {
 	...(bootFlags.model === undefined
 		? {}
 		: { model: { ...(bootFlags.provider ? { provider: bootFlags.provider } : {}), model: bootFlags.model } }),
-	// Only the escape hatch leaves upstream extension discovery on; the other
-	// modes pass their exact boot set below.
-	...(extensionMode === "all" ? {} : { noExtensions: true }),
+	// Only a filtered boot set asks upstream to skip settings packages; the
+	// default with nothing disabled and --with-extensions leave it on.
+	...(skipUpstreamExtensions ? { noExtensions: true } : {}),
 	// The /sessions picker ships with the entry itself; explicit CLI paths
 	// (and even --no-extensions) keep it loaded.
 	//
@@ -226,7 +234,7 @@ const sessionFlags = {
 	// extensions, so one build artifact serves both layouts.
 	extraExtensions: [
 		...bootFlags.extraExtensions,
-		...enabledPackageSources,
+		...packageBootSources,
 		resolveSiblingExtension("./sessions-extension"),
 		resolveSiblingExtension("./extensions-manager"),
 		resolveSiblingExtension("./activity-panel"),
