@@ -49,6 +49,8 @@ export interface EnabledPackages {
 	enabled: readonly PackageCandidate[];
 	/** Disabled keys with no matching settings package; ignored, dropped on next save. */
 	stale: readonly string[];
+	/** Set only when this call migrated a legacy v1 manifest in place. */
+	legacyManifestMigration?: { backupPath: string };
 }
 
 const defaultFs: ExtensionPickerFs = {
@@ -124,20 +126,30 @@ export async function readDisabledList(
 	fs: ExtensionPickerFs = defaultFs,
 	now: () => Date = () => new Date(),
 ): Promise<string[]> {
+	const { disabled } = await readDisabledState(manifestPath, fs, now);
+	return disabled;
+}
+
+async function readDisabledState(
+	manifestPath: string,
+	fs: ExtensionPickerFs,
+	now: () => Date,
+): Promise<{ disabled: string[]; migrated: boolean }> {
 	const raw = await fs.readFile(manifestPath).catch(() => undefined);
-	if (raw === undefined) return [];
+	if (raw === undefined) return { disabled: [], migrated: false };
 	const manifest = parseManifest(raw);
 	if (manifest.kind === "v1") {
 		// v1's allow-list only applied to the clean-mode boot that no longer exists;
 		// the new default loads every package, so the migrated list starts empty.
 		try {
 			await rewriteLegacyManifest(manifestPath, raw, fs, now);
+			return { disabled: [], migrated: true };
 		} catch (error) {
 			console.error("[durable-tui] failed to migrate v1 extensions manifest:", error);
+			return { disabled: [], migrated: false };
 		}
-		return [];
 	}
-	return manifest.kind === "v2" ? manifest.disabled : [];
+	return { disabled: manifest.kind === "v2" ? manifest.disabled : [], migrated: false };
 }
 
 /** Writes the schema 2 manifest with the given disabled source keys. */
@@ -239,7 +251,9 @@ export async function loadEnabledPackages(
 	fs: ExtensionPickerFs = defaultFs,
 	now: () => Date = () => new Date(),
 ): Promise<EnabledPackages> {
-	const disabled = await readDisabledList(manifestPath, fs, now);
+	const { disabled, migrated } = await readDisabledState(manifestPath, fs, now);
 	const candidates = await readGlobalPackages(settingsPath, fs);
-	return computeEnabledPackages(candidates, disabled);
+	const result = computeEnabledPackages(candidates, disabled);
+	if (migrated) return { ...result, legacyManifestMigration: { backupPath: `${manifestPath}.v1.bak` } };
+	return result;
 }

@@ -61,8 +61,10 @@ function createHarness(options: HarnessOptions) {
 	});
 
 	const offered: string[][] = [];
+	const titles: string[] = [];
 	const selections = [...options.selections];
-	const select = vi.fn(async (_title: string, labels: string[]) => {
+	const select = vi.fn(async (title: string, labels: string[]) => {
+		titles.push(title);
 		offered.push(labels);
 		const action = selections.shift();
 		return typeof action === "function" ? action(labels) : action;
@@ -75,7 +77,7 @@ function createHarness(options: HarnessOptions) {
 		reload,
 	} as unknown as ExtensionCommandContext;
 	const run = () => handlers.get("extensions")!("", ctx);
-	return { addExtensionPaths, notify, offered, reload, run, seam, writes };
+	return { addExtensionPaths, notify, offered, reload, run, seam, titles, writes };
 }
 
 const LOCAL_A: PackageCandidate = { name: "pi-alpha", source: "/pkgs/pi-alpha", path: "/pkgs/pi-alpha" };
@@ -205,5 +207,18 @@ describe("/extensions disabled checklist", () => {
 		expect(harness.addExtensionPaths).not.toHaveBeenCalled();
 		expect(harness.reload).not.toHaveBeenCalled();
 		expect(harness.notify).toHaveBeenCalledWith("已保存：启用 2 个扩展，重启 pi-durable-tui 后生效", "info");
+	});
+
+	test("notes that disabling a package does not hide its themes", async () => {
+		const harness = createHarness({
+			packages: [LOCAL_A],
+			disabled: [],
+			selections: [CANCEL_ROW],
+			applied: [LOCAL_A.path!],
+		});
+
+		await harness.run();
+
+		expect(harness.titles[0]).toContain("注：禁用某个包不会屏蔽它提供的主题（主题不受扩展开关影响）");
 	});
 });

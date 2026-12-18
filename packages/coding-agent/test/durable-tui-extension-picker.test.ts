@@ -147,6 +147,33 @@ describe("v1 migration", () => {
 		const result = await loadEnabledPackages(manifestPath, settingsPath);
 		expect(result.enabled.map((entry) => entry.source)).toEqual([localPath]);
 	});
+
+	test("reports the migration with its backup only on the loading call that migrated", async () => {
+		const localPath = await makePackageDir("pi-local");
+		await writeSettings([localPath, "npm:awesome-pi-themes"]);
+		const legacyRaw = `${JSON.stringify({ selected: ["pi-local"], savedAt: "2026-01-02T03:04:05.000Z" }, null, "\t")}\n`;
+		await writeFile(manifestPath, legacyRaw, "utf8");
+
+		const first = await loadEnabledPackages(manifestPath, settingsPath);
+		expect(first.legacyManifestMigration).toEqual({ backupPath: `${manifestPath}.v1.bak` });
+		expect(first.enabled.map((entry) => entry.source)).toEqual([localPath, "npm:awesome-pi-themes"]);
+		expect(await readFile(`${manifestPath}.v1.bak`, "utf8")).toBe(legacyRaw);
+
+		const second = await loadEnabledPackages(manifestPath, settingsPath);
+		expect(second.legacyManifestMigration).toBeUndefined();
+		expect(second.enabled.map((entry) => entry.source)).toEqual([localPath, "npm:awesome-pi-themes"]);
+	});
+
+	test("reports no migration for a missing or schema 2 manifest", async () => {
+		expect((await loadEnabledPackages(manifestPath, settingsPath)).legacyManifestMigration).toBeUndefined();
+
+		const localPath = await makePackageDir("pi-local");
+		await writeSettings([localPath]);
+		await writeDisabledList([localPath], manifestPath);
+		const result = await loadEnabledPackages(manifestPath, settingsPath);
+		expect(result.legacyManifestMigration).toBeUndefined();
+		expect(result.enabled).toEqual([]);
+	});
 });
 
 describe("readGlobalPackages", () => {

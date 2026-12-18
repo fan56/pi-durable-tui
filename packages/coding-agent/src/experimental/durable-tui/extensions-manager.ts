@@ -18,6 +18,9 @@ import { type PackageCandidate, readDisabledList, readGlobalPackages, writeDisab
 
 const DONE_ROW = "完成：保存并重载（新勾选立即生效）";
 const CANCEL_ROW = "取消：不保存退出";
+// Extension toggles do not affect theme discovery, so state it in the header.
+const CHECKLIST_TITLE =
+	"启动加载的扩展（回车切换勾选，Esc 退出）\n注：禁用某个包不会屏蔽它提供的主题（主题不受扩展开关影响）";
 
 export type ExtensionBootMode = "none" | "all" | "enabled";
 
@@ -76,7 +79,7 @@ export function registerExtensionsManager(pi: ExtensionAPI, deps: ExtensionsMana
 					pkg,
 					label: `${disabled.has(pkg.source) ? "[ ]" : "[x]"} ${pkg.name}`,
 				}));
-				const picked = await ctx.ui.select("启动加载的扩展（回车切换勾选，Esc 退出）", [
+				const picked = await ctx.ui.select(CHECKLIST_TITLE, [
 					...rows.map((row) => row.label),
 					DONE_ROW,
 					CANCEL_ROW,

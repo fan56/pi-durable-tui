@@ -4,7 +4,12 @@ import { join } from "node:path";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
-import { parsePrintArgs, runDurablePrintMode } from "../src/experimental/durable-tui/print-mode-entry.ts";
+import {
+	parsePrintArgs,
+	printEntryFlags,
+	resolveEntryDecision,
+	runDurablePrintMode,
+} from "../src/experimental/durable-tui/print-mode-entry.ts";
 
 type FakeSession = {
 	sessionManager: { getHeader: () => object | undefined };
@@ -176,6 +181,69 @@ describe("parsePrintArgs", () => {
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("resolveEntryDecision", () => {
+	it("stays on the interactive path when parsePrintArgs returns null", () => {
+		expect(resolveEntryDecision(null)).toEqual({ path: "interactive" });
+	});
+
+	it("routes to print with boot flags mapped from upstream flags", async () => {
+		const printArgs = await parsePrintArgs([
+			"-p",
+			"--mode",
+			"json",
+			"--provider",
+			"openai",
+			"--model",
+			"gpt-4o-mini",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--continue",
+			"--session",
+			"sess-1",
+			"hi",
+		]);
+		const decision = resolveEntryDecision(printArgs);
+		expect(decision).toEqual({
+			path: "print",
+			printArgs,
+			flags: {
+				continueSession: true,
+				sessionId: "sess-1",
+				provider: "openai",
+				model: "gpt-4o-mini",
+				noExtensions: true,
+				withExtensions: false,
+				extraExtensions: ["./ext.ts"],
+			},
+		});
+	});
+
+	it("defaults print boot flags to the enabled package set", async () => {
+		const decision = resolveEntryDecision(await parsePrintArgs(["-p", "hi"]));
+		expect(decision.path).toBe("print");
+		if (decision.path !== "print") return;
+		expect(decision.flags).toEqual({
+			continueSession: false,
+			sessionId: undefined,
+			provider: undefined,
+			model: undefined,
+			noExtensions: false,
+			withExtensions: false,
+			extraExtensions: [],
+		});
+	});
+});
+
+describe("printEntryFlags", () => {
+	it("falls back to --session-id when --session is absent", async () => {
+		const printArgs = await parsePrintArgs(["-p", "--session-id", "sess-2", "hi"]);
+		expect(printArgs).not.toBeNull();
+		if (printArgs === null) return;
+		expect(printEntryFlags(printArgs.parsed).sessionId).toBe("sess-2");
 	});
 });
 

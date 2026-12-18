@@ -4,14 +4,14 @@
 //
 // Wiring in packages/coding-agent/src/experimental/durable-tui/main.ts:
 // - Before parsing interactive flags (`parseArgs(process.argv.slice(2))`),
-//   call `const printArgs = await parsePrintArgs(process.argv.slice(2));`.
-// - When `printArgs !== null`, skip the interactive arg parser and build the
-//   durable session/runtime from `printArgs.parsed` with the same sessionFlags
-//   mapping (provider/model, noExtensions, extensions, continue,
-//   session/sessionId), then construct `runtime` as usual.
+//   call `const entry = resolveEntryDecision(await parsePrintArgs(process.argv.slice(2)))`.
+// - When `entry.path === "print"`, skip the interactive arg parser and build the
+//   durable session/runtime from `entry.printArgs.parsed` via `entry.flags` with
+//   the same session/extension mapping as the interactive path, then construct
+//   `runtime` as usual.
 // - After `const runtime = new AgentSessionRuntime(...)` and before
 //   `new InteractiveMode(...)`, run
-//   `process.exitCode = await runDurablePrintMode(runtime, printArgs.options);`
+//   `process.exitCode = await runDurablePrintMode(runtime, entry.printArgs.options);`
 //   followed by `await tui.close(); stopThemeWatcher();` and skip
 //   InteractiveMode. runPrintMode disposes runtimeHost itself in its finally.
 
@@ -27,6 +27,41 @@ export interface DurablePrintArgs {
 	options: PrintModeOptions;
 	/** Upstream parse result for session and runtime setup flags. */
 	parsed: Args;
+}
+
+/** Session and extension boot flags shared by the interactive and print paths. */
+export interface DurableEntryFlags {
+	continueSession: boolean;
+	sessionId: string | undefined;
+	provider: string | undefined;
+	model: string | undefined;
+	noExtensions: boolean;
+	withExtensions: boolean;
+	extraExtensions: string[];
+}
+
+/** Which entry path main.ts takes for the current argv. */
+export type DurableEntryDecision =
+	| { path: "interactive" }
+	| { path: "print"; printArgs: DurablePrintArgs; flags: DurableEntryFlags };
+
+/** Chooses print mode only when parsePrintArgs found print-mode arguments. */
+export function resolveEntryDecision(printArgs: DurablePrintArgs | null): DurableEntryDecision {
+	if (printArgs === null) return { path: "interactive" };
+	return { path: "print", printArgs, flags: printEntryFlags(printArgs.parsed) };
+}
+
+/** Maps upstream parsed flags to the durable session's boot flags. */
+export function printEntryFlags(parsed: Args): DurableEntryFlags {
+	return {
+		continueSession: parsed.continue === true,
+		sessionId: parsed.session ?? parsed.sessionId,
+		provider: parsed.provider,
+		model: parsed.model,
+		noExtensions: parsed.noExtensions === true,
+		withExtensions: false,
+		extraExtensions: parsed.extensions ?? [],
+	};
 }
 
 /**

@@ -8,6 +8,7 @@
 //   --no-extensions, -ne    load no global settings package; manifest untouched
 //   --with-extensions       ignore the disabled list and load every global package
 //   -e, --extension PATH    load one extra extension (repeatable)
+//   -p, --print             one-shot print mode (upstream flags; --mode json too)
 //   --list                  print the sessions recorded for this cwd and exit
 //   -h, --help              usage
 //
@@ -31,6 +32,13 @@ import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts
 import { createDurableTuiSession } from "./durable-agent-session.ts";
 import { loadEnabledPackages, readGlobalPackages } from "./extension-picker.ts";
 import { packageLoadSource, resolveExtensionBootMode } from "./extensions-manager.ts";
+import {
+	type DurableEntryFlags,
+	type DurablePrintArgs,
+	parsePrintArgs,
+	resolveEntryDecision,
+	runDurablePrintMode,
+} from "./print-mode-entry.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { listSessions } from "./session-meta.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
@@ -129,7 +137,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n",
+					"usage: main.ts [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list]\n" +
+						"       main.ts -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
 				break;
@@ -145,24 +154,34 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 	return args;
 }
 
-const args = parseArgs(process.argv.slice(2));
+const rawArgv = process.argv.slice(2);
+const entry = resolveEntryDecision(await parsePrintArgs(rawArgv));
 const cwd = realpathSync(process.cwd());
 // Carry pre-rename sessions (durable-p1-sessions) over before anything reads
 // the sessions root — --list, clean boots, and full-mode boots all attach.
 migrateLegacySessionsRoot();
 
-if (args.list) {
-	const sessions = await listSessions(tuiSessionsRoot(cwd));
-	if (sessions.length === 0) {
-		console.log(`No durable-tui sessions recorded for ${cwd}`);
-	} else {
-		for (const session of sessions) {
-			const name = session.name === undefined ? "" : `  name: ${session.name}`;
-			const title = session.title === undefined ? "" : `  ${session.title.slice(0, 60)}`;
-			console.log(`${session.createdAt}  ${session.id}${name}${title}`);
+let bootFlags: DurableEntryFlags;
+let printArgs: DurablePrintArgs | null = null;
+if (entry.path === "print") {
+	printArgs = entry.printArgs;
+	bootFlags = entry.flags;
+} else {
+	const args = parseArgs(rawArgv);
+	if (args.list) {
+		const sessions = await listSessions(tuiSessionsRoot(cwd));
+		if (sessions.length === 0) {
+			console.log(`No durable-tui sessions recorded for ${cwd}`);
+		} else {
+			for (const session of sessions) {
+				const name = session.name === undefined ? "" : `  name: ${session.name}`;
+				const title = session.title === undefined ? "" : `  ${session.title.slice(0, 60)}`;
+				console.log(`${session.createdAt}  ${session.id}${name}${title}`);
+			}
 		}
+		process.exit(0);
 	}
-	process.exit(0);
+	bootFlags = args;
 }
 
 // --- startup extensions ------------------------------------------------------
@@ -173,13 +192,18 @@ if (args.list) {
 // are not loaded implicitly, and the explicit boot set rides along as
 // additionalExtensionPaths (local directories by path, npm specifiers by their
 // raw `npm:` source so the upstream package loader resolves them).
-const extensionMode = resolveExtensionBootMode(args);
+const extensionMode = resolveExtensionBootMode(bootFlags);
 let enabledPackageSources: string[] = [];
 let appliedExtensionSources: string[] = [];
 if (extensionMode === "enabled") {
-	const { all, enabled } = await loadEnabledPackages();
+	const { all, enabled, legacyManifestMigration } = await loadEnabledPackages();
 	enabledPackageSources = enabled.map(packageLoadSource);
 	appliedExtensionSources = [...enabledPackageSources];
+	if (legacyManifestMigration !== undefined) {
+		console.error(
+			`[durable-tui] legacy extension selection retired (backup: ${legacyManifestMigration.backupPath}); loading all settings packages; re-disable via /extensions`,
+		);
+	}
 	console.error(`[durable-tui] extensions: ${enabled.length} loaded, ${all.length - enabled.length} skipped`);
 } else if (extensionMode === "all") {
 	const all = await readGlobalPackages();
@@ -191,9 +215,9 @@ if (extensionMode === "enabled") {
 
 const sessionFlags = {
 	cwd,
-	...(args.model === undefined
+	...(bootFlags.model === undefined
 		? {}
-		: { model: { ...(args.provider ? { provider: args.provider } : {}), model: args.model } }),
+		: { model: { ...(bootFlags.provider ? { provider: bootFlags.provider } : {}), model: bootFlags.model } }),
 	// Only the escape hatch leaves upstream extension discovery on; the other
 	// modes pass their exact boot set below.
 	...(extensionMode === "all" ? {} : { noExtensions: true }),
@@ -206,7 +230,7 @@ const sessionFlags = {
 	// as sibling .js. Try the sibling of the running file first, then both
 	// extensions, so one build artifact serves both layouts.
 	extraExtensions: [
-		...args.extraExtensions,
+		...bootFlags.extraExtensions,
 		...enabledPackageSources,
 		resolveSiblingExtension("./sessions-extension"),
 		resolveSiblingExtension("./extensions-manager"),
@@ -216,8 +240,8 @@ const sessionFlags = {
 };
 const tui = await createDurableTuiSession({
 	...sessionFlags,
-	continueSession: args.continueSession,
-	...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
+	continueSession: bootFlags.continueSession,
+	...(bootFlags.sessionId === undefined ? {} : { sessionId: bootFlags.sessionId }),
 });
 // The /extensions command (jiti module) reaches back for append-only extension
 // loading through this seam — objects cannot travel via process.env.
@@ -241,10 +265,13 @@ for (const diagnostic of tui.services.diagnostics) {
 let currentLocationId = tui.locationId;
 // InteractiveMode's quit path ends in process.exit(0), so a finally block
 // would never run. Node runs synchronous "exit" listeners on process.exit —
-// that's our only reliable hook for the resume hint.
-process.on("exit", () => {
-	printResumeHint(currentLocationId);
-});
+// that's our only reliable hook for the resume hint. Print mode keeps stdout
+// for the response only.
+if (printArgs === null) {
+	process.on("exit", () => {
+		printResumeHint(currentLocationId);
+	});
+}
 const runtimeFactory: CreateAgentSessionRuntimeFactory = async (options) => {
 	const reason = options.sessionStartEvent?.reason;
 	if (reason === "resume") {
@@ -268,12 +295,18 @@ const runtimeFactory: CreateAgentSessionRuntimeFactory = async (options) => {
 	return toRuntimeResult(next);
 };
 const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
-try {
-	const interactiveMode = new InteractiveMode(runtime, { modelFallbackMessage: tui.modelFallbackMessage });
-	await interactiveMode.run();
-} finally {
+if (printArgs !== null) {
+	process.exitCode = await runDurablePrintMode(runtime, printArgs.options);
 	await tui.close();
 	stopThemeWatcher();
+} else {
+	try {
+		const interactiveMode = new InteractiveMode(runtime, { modelFallbackMessage: tui.modelFallbackMessage });
+		await interactiveMode.run();
+	} finally {
+		await tui.close();
+		stopThemeWatcher();
+	}
 }
 
 /** Mirror stable's exit line: the exact command that reattaches this session. */
