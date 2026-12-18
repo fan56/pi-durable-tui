@@ -6,6 +6,97 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
+## [0.13.0] — 2026-12-18
+
+### Upstream sync
+
+- **Synced the upstream base from pi v1.5.2 to v1.10.0** (coding-agent 1.10.0,
+  durable 1.10.0, ai 1.10.0), including durable's 1.6.0 / 1.6.1 breaking
+  changes: tool calls may now park (`{ kind: "sleep" | "wait" }`), `RunEndTask`
+  is renamed `HookTask`, codemode namespaces come from extensions, and the
+  `pi.tool` / `pi.generation` task versions advanced. The fork adapted the tool
+  bridge and event adapter: parked tool slots remain in flight until `done`
+  instead of emitting a premature `tool_execution_end`, and mirrored extension
+  tools refuse parks with an explicit error result.
+- **`scripts/generate-coding-agent-install-lock.mjs` now validates internal
+  package versions against the workspace package list only**, not the
+  `@earendil-works/pi-` scope prefix. Upstream durable gained the registry
+  dependency `@earendil-works/pi-images@0.1.1`, which the old scope-based check
+  misclassified as an internal package and rejected on version. Upstream test
+  fixtures were refreshed for the model catalog drift.
+
+### Install and distribution
+
+- **New npm package `@aiwayds/pi-durable-tui`** (`npm i -g
+  @aiwayds/pi-durable-tui`, command `pi-durable-tui`), built from the
+  self-contained bundle and published alongside the four-platform GitHub
+  Release archives. The release workflow's `npm-publish` job only runs when the
+  repository has an `NPM_TOKEN` secret; without it the version is published
+  manually with a locally logged-in account. The package manifest comes from
+  `scripts/durable-tui-package.json.template`.
+- **Default startup loads all global settings packages minus the disabled
+  list.** `--no-extensions` / `-ne` skips every settings package without
+  reading the manifest (upstream semantics); `--with-extensions` ignores the
+  manifest and loads everything. `/extensions` is now a disabled checklist
+  persisted as schema 2 at `~/.pi/agent/durable-tui-extensions.json`, covering
+  local directories and `npm:` packages. A legacy v1 allow-list is backed up
+  to `.v1.bak`, replaced with an empty disabled list, and announced once on
+  stderr.
+- **Print mode** (`-p` / `--print`, `--mode text|json`) runs through upstream
+  `runPrintMode` on the durable runtime.
+
+### Extension compatibility
+
+- Extension `tool_result` events are dispatched from the durable `afterTool`
+  hook, with result writes (`content`, `details`, `isError`, `usage`,
+  `structuredContent`) applied back to the durable result.
+- `tool_call` handlers can block and mutate arguments in place; durable
+  re-validates rewritten arguments after the hook. `terminate` remains
+  unsupported and is ignored.
+- `before_agent_start` fires on `prompt` / `steer` / `followUp`, and its
+  returned message is injected as a custom message before the input. A
+  returned `systemPrompt` override is not applied and is reported to the user.
+- Image input is accepted on prompts, `sendUserMessage`, and `sendMessage`.
+- Prompt templates and `/skill:name` expansion run on the prompt path.
+- `pi.sendUserMessage` and `pi.sendMessage` are wired to the durable runtime
+  seam, including hidden context-only messages (`display: false` is model-visible
+  but hidden in the UI; `display: true` is rendered).
+- `pi.appendEntry` persists as `tui.custom-entry` records and replays on resume;
+  custom messages persist as `tui.custom-message` records.
+- `session_compact`, `agent_before_settle` (boundary entries and `continue`),
+  and request-time `context` / `context_with_system` events are now dispatched.
+- MCP and other non-`direct` exposure tools are mirrored into the tool bridge
+  as `direct` (degraded mapping); `hidden` tools are skipped.
+
+### Fixed
+
+- **Parked tool slots no longer end early.** A tool slot in `sleeping` /
+  `waiting` stays in flight until `done`, so consumers do not see a
+  `tool_execution_end` while the call is still parked.
+- **Thinking now has a single display owner.** The activity panel yields the
+  thinking phase to `pi-think-panel` when it is loaded (`/activity think
+  auto|activity|off`, default `auto`), and still yields to the native expanded
+  thinking block with `hideThinkingBlock: false`.
+
+### Known differences and not in this release
+
+Known differences:
+
+- `tool_result.input` is the model's raw arguments and does not reflect
+  extension rewrites or validation.
+- Non-`direct` tools mirrored as `direct` make prompts larger; `hidden` tools
+  are skipped.
+- `agent_before_settle` context preview fields are empty
+  (`contextEntries: []`, `contextMessages: []`, `llmMessages: []`,
+  `pendingMessages: []`, `canContinue: false`).
+- Disabling an extension package does not hide the themes it provides.
+- `sendMessage` with `triggerTurn: false` during a run lands at the next
+  context boundary, not immediately.
+
+Not in this release: `/fork` and `/tree` (durable has no in-session branch
+tree; use `/sessions` and `/new`), `/import`, `/resume` over plain JSONL
+sessions, RPC mode, and `before_agent_start` `systemPrompt` overrides.
+
 ## [0.12.1] — 2026-11-11
 
 ### Fixed
