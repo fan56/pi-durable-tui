@@ -155,6 +155,15 @@ export function bindHeadlessInternals(session: AgentSession): HeadlessSessionCon
 				void seam.sendUserMessage(content, options).catch((error) => reportError("send_user_message", error));
 			};
 			runtime.appendEntry = (customType, data) => {
+				// Extensions read the entry back synchronously (getBranch().at(-1)),
+				// so the in-memory append and event come first; the durable write is
+				// admitted asynchronously and failures only get reported.
+				const manager = session.sessionManager as AgentSession["sessionManager"] | undefined;
+				if (manager !== undefined) {
+					const entryId = manager.appendCustomEntry(customType, data);
+					const entry = manager.getEntry(entryId);
+					if (entry !== undefined) internals._emit({ type: "entry_appended", entry });
+				}
 				void seam.persistCustomEntry({ customType, data }).catch((error) => reportError("append_entry", error));
 			};
 			return true;

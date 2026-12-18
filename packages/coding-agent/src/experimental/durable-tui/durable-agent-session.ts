@@ -17,19 +17,24 @@
 //      session_info_changed events
 //   6. tool-loadout visibility backed by the durable registry
 
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { ImageContent, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	Conversation,
 	ConversationView,
 	EntryRecord,
+	InputEntry,
 	JsonObject,
 	LiveState,
 	ModelRef,
 	Submission,
+	SubmissionDraft,
+	ToolExecutionResult,
 	ToolRegistration,
+	UserInput,
 } from "@earendil-works/pi-durable";
 import { Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -44,9 +49,17 @@ import type { AgentSessionServices } from "../../core/agent-session-services.ts"
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../core/agent-session-services.ts";
 import type { CompactionResult } from "../../core/compaction/compaction.ts";
 import { prepareCompaction } from "../../core/compaction/compaction.ts";
-import type { ToolDefinition, ToolInfo } from "../../core/extensions/types.ts";
+import type {
+	ToolCallEvent,
+	ToolCallEventResult,
+	ToolDefinition,
+	ToolInfo,
+	ToolResultEvent,
+	ToolResultEventResult,
+} from "../../core/extensions/types.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { sleep } from "../../utils/sleep.ts";
+import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
 import {
 	configureHarnessHttp,
@@ -201,10 +214,62 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		// The title latch must be durable, not per-facade-instance: switching
 		// back to an old session and prompting must not overwrite its title.
 		let titleRecorded = (await readMeta(location.directory))?.title !== undefined;
-		// Extension-driven pi.sendMessage would race the durable engine on the
-		// same SessionManager; refuse it loudly instead (oldfox review #3).
-		if (!internals.guardExtensionLlmCalls()) {
-			console.error("[durable-tui] could not guard pi.sendMessage (upstream runner shape changed?)");
+		const recordTitle = (text: string): void => {
+			if (titleRecorded) return;
+			titleRecorded = true;
+			void updateMeta(location.directory, { title: text.slice(0, 120) });
+		};
+
+		// Facade state shared by the overrides and the event ingest path.
+		const runState: DurableFacadeRunState = {
+			running: false,
+			compacting: false,
+			abortRequested: false,
+			runStarts: 0,
+		};
+		const pendingQueuedInputs: QueuedInput[] = [];
+		let seam!: DurableRuntimeSeam;
+		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
+			if (promptOptions?.images !== undefined && promptOptions.images.length > 0) {
+				throw new Error("durable-tui: images are not supported yet (upstream tools/read limitation)");
+			}
+			// Extension commands ("/name args") execute immediately, exactly
+			// like the base prompt path (e.g. /mcp from the MCP manager).
+			// `expandPromptTemplates: false` disables the dispatch, as in base.
+			if (text.startsWith("/") && promptOptions?.expandPromptTemplates !== false) {
+				const handled = await internals.tryExecuteExtensionCommand(text);
+				if (handled) return;
+			}
+			if (runState.compacting) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
+			// Host-synthesized input events (ticket 009 resolution 5): run
+			// extension input handlers exactly like the base prompt path.
+			const handled = await internals.runInputHandlers(
+				text,
+				promptOptions?.source ?? "interactive",
+				promptOptions?.streamingBehavior,
+			);
+			if (handled === undefined) return;
+			await seam.submitInput({ text: handled.text, whenBusy: promptOptions?.streamingBehavior });
+		};
+		seam = createRuntimeSeam({
+			root,
+			context,
+			extensionRunner: session.extensionRunner,
+			prompt: promptOverride,
+			runState,
+			steeringMessages: internals.steeringMessages,
+			followUpMessages: internals.followUpMessages,
+			emitQueueUpdate: () => internals.emitQueueUpdate(),
+			recordTitle,
+			pendingQueuedInputs,
+			reportError: (message, error) => console.error(`[durable-tui] ${message}:`, error),
+		});
+		if (!internals.bindRuntimeSeam(seam)) {
+			console.error("[durable-tui] could not bind the runtime seam (upstream runner shape changed?)");
 		}
 
 		// v0.2 tool bridge: mirror every ACTIVE bridged stable tool (the
@@ -221,16 +286,10 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			toolBridge.sync();
 		};
 
-		// Facade state shared by the overrides and the event ingest path.
-		let running = false;
-		let compacting = false;
-		let abortRequested = false;
-		let runStarts = 0;
 		// Manual compaction: the compact() override materializes the result
 		// itself; the ingest path must not double-append.
 		let manualCompaction = false;
 		let manualCompactionEntry: EntryRecord | undefined;
-		const pendingQueuedInputs: QueuedInput[] = [];
 		// Tool-loadout cache for the sync tool surface (ticket 009 gap 6).
 		const toolRegistrations = new Map<string, ToolRegistration>();
 		let activeToolNames: string[] = [];
@@ -328,8 +387,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				const step = adapter.translate(view);
 				const live = (view.docs["pi.live"] ?? undefined) as LiveState | undefined;
 				if (step.events.some((event) => event.type === "agent_start")) {
-					running = true;
-					runStarts++;
+					runState.running = true;
+					runState.runStarts++;
 					// Cheap reconciliation: a silently-drifted stable tool set
 					// (e.g. setActiveTools without a registry refresh) would
 					// otherwise freeze the mirror (oldfox review #4).
@@ -372,21 +431,15 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					}
 				}
 				if (step.events.some((event) => event.type === "agent_end")) {
-					running = false;
-					await internals.emitExtensionEvent({ type: "agent_settled", aborted: abortRequested });
-					internals.emitSessionEvent({ type: "agent_settled", aborted: abortRequested });
-					abortRequested = false;
+					runState.running = false;
+					await internals.emitExtensionEvent({ type: "agent_settled", aborted: runState.abortRequested });
+					internals.emitSessionEvent({ type: "agent_settled", aborted: runState.abortRequested });
+					runState.abortRequested = false;
 				}
 				syncSessionProgress(view, live);
 			});
 			chain = run.catch((error) => console.error("[durable-tui] event ingestion failed:", error));
 		});
-
-		const recordTitle = (text: string): void => {
-			if (titleRecorded) return;
-			titleRecorded = true;
-			void updateMeta(location.directory, { title: text.slice(0, 120) });
-		};
 
 		/** Queueing a registered extension command is an error, as in base. */
 		const rejectQueuedExtensionCommand = async (text: string): Promise<void> => {
@@ -398,86 +451,25 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			}
 		};
 
-		const queueInput = async (text: string, behavior: "steer" | "followUp"): Promise<void> => {
-			// The parent's queue display: durable delivers the input as a user
-			// entry, whose message_start de-queues it again in the pipeline.
-			(behavior === "followUp" ? internals.followUpMessages : internals.steeringMessages).push(text);
-			internals.emitQueueUpdate();
-			const submission = await root.submit({ type: "input", content: text, whenBusy: behavior }, context);
-			pendingQueuedInputs.push({ text, submission });
-			recordTitle(text);
-			await submission.wait(context);
-		};
-		const submitIdle = async (text: string): Promise<void> => {
-			running = true;
-			abortRequested = false;
-			const before = runStarts;
-			recordTitle(text);
-			const submission = await root.submit({ type: "input", content: text, whenBusy: "steer" }, context);
-			await submission.wait(context);
-			// If no run ever started (input dropped before a run began), clear
-			// the busy flag here; otherwise the agent_end translation clears it.
-			if (runStarts === before) {
-				await sleep(200);
-				if (runStarts === before) running = false;
-			}
-		};
-
 		const overrides: Record<string, unknown> = {
-			prompt: async (text: string, promptOptions?: PromptOptions): Promise<void> => {
-				if (promptOptions?.images !== undefined && promptOptions.images.length > 0) {
-					throw new Error("durable-tui: images are not supported yet (upstream tools/read limitation)");
-				}
-				// Extension commands ("/name args") execute immediately, exactly
-				// like the base prompt path (e.g. /mcp from the MCP manager).
-				// `expandPromptTemplates: false` disables the dispatch, as in base.
-				if (text.startsWith("/") && promptOptions?.expandPromptTemplates !== false) {
-					const handled = await internals.tryExecuteExtensionCommand(text);
-					if (handled) return;
-				}
-				if (compacting) {
-					throw new Error(
-						"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-					);
-				}
-				// Host-synthesized input events (ticket 009 resolution 5): run
-				// extension input handlers exactly like the base prompt path.
-				const handled = await internals.runInputHandlers(
-					text,
-					promptOptions?.source ?? "interactive",
-					promptOptions?.streamingBehavior,
-				);
-				if (handled === undefined) return;
-				if (running) {
-					if (promptOptions?.streamingBehavior === undefined) {
-						throw new Error(
-							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-						);
-					}
-					await queueInput(handled.text, promptOptions.streamingBehavior);
-					return;
-				}
-				await submitIdle(handled.text);
-			},
+			prompt: promptOverride,
 			steer: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
 				const handled = await internals.runInputHandlers(text, "interactive", "steer");
 				if (handled === undefined) return "handled";
-				if (running) await queueInput(handled.text, "steer");
-				else await submitIdle(handled.text);
+				await seam.submitInput({ text: handled.text, whenBusy: "steer" });
 				return "queued";
 			},
 			followUp: async (text: string): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
 				const handled = await internals.runInputHandlers(text, "interactive", "followUp");
 				if (handled === undefined) return "handled";
-				if (running) await queueInput(handled.text, "followUp");
-				else await submitIdle(handled.text);
+				await seam.submitInput({ text: handled.text, whenBusy: "followUp" });
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
-				if (!running && !compacting) return;
-				abortRequested = true;
+				if (!runState.running && !runState.compacting) return;
+				runState.abortRequested = true;
 				await root.abort(context);
 			},
 			abortCompaction: (): void => {
@@ -486,8 +478,8 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 				void root.abort(context);
 			},
 			compact: async (customInstructions?: string): Promise<CompactionResult> => {
-				if (running) await (overrides.abort as () => Promise<void>)();
-				compacting = true;
+				if (runState.running) await (overrides.abort as () => Promise<void>)();
+				runState.compacting = true;
 				manualCompaction = true;
 				manualCompactionEntry = undefined;
 				// Mirror the base ordering: compaction_start fires before any
@@ -546,7 +538,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					});
 					throw error;
 				} finally {
-					compacting = false;
+					runState.compacting = false;
 					manualCompaction = false;
 					manualCompactionEntry = undefined;
 				}
@@ -625,7 +617,7 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 					.catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
 			},
 			waitForIdle: async (): Promise<void> => {
-				while (running || compacting) await sleep(100);
+				while (runState.running || runState.compacting) await sleep(100);
 			},
 			// /extensions append-only loading: /reload re-resolves this exact array
 			// (the loader has no public mutator and no remove channel), so
@@ -646,9 +638,9 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 		};
 		const proxy = new Proxy(session, {
 			get: (t, prop) => {
-				if (prop === "isStreaming") return running;
-				if (prop === "isIdle") return !running && !compacting && t.isIdle;
-				if (prop === "isCompacting") return compacting || t.isCompacting;
+				if (prop === "isStreaming") return runState.running;
+				if (prop === "isIdle") return !runState.running && !runState.compacting && t.isIdle;
+				if (prop === "isCompacting") return runState.compacting || t.isCompacting;
 				if (prop in overrides) return overrides[prop as string];
 				const value = Reflect.get(t, prop, t);
 				return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(t) : value;
@@ -696,6 +688,279 @@ export async function createDurableTuiSession(options: DurableTuiSessionOptions)
 			await location.release().catch(() => {});
 		}
 		throw error;
+	}
+}
+
+/** Mutable facade state shared by the runtime seam and the session overrides. */
+export interface DurableFacadeRunState {
+	running: boolean;
+	compacting: boolean;
+	abortRequested: boolean;
+	runStarts: number;
+}
+
+/** The extension-runner surface the seam dispatches; structural so tests can fake it. */
+type SeamExtensionRunner = {
+	emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined>;
+	emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined>;
+};
+
+export interface DurableRuntimeSeamDeps {
+	root: Pick<Conversation, "submit">;
+	context: Context;
+	extensionRunner: SeamExtensionRunner;
+	/** The facade's prompt override, so pi.sendUserMessage keeps its dispatch defaults. */
+	prompt: (text: string, promptOptions?: PromptOptions) => Promise<void>;
+	runState: DurableFacadeRunState;
+	steeringMessages: string[];
+	followUpMessages: string[];
+	emitQueueUpdate: () => void;
+	recordTitle: (text: string) => void;
+	pendingQueuedInputs: { text: string; submission: Submission | undefined }[];
+	reportError: (message: string, error: unknown) => void;
+}
+
+const CUSTOM_MESSAGE_NOT_IMPLEMENTED =
+	"durable-tui: pi.sendMessage without a new run (idle without triggerTurn, or triggerTurn:false) is not implemented yet in durable-tui. Return the message from a before_agent_start handler instead, or pass { triggerTurn: true } to start a run.";
+
+/**
+ * Map the seven stable extension-facing entry points onto the durable root
+ * conversation (ticket 014 section 4). The compacting/queueing rules mirror
+ * the facade prompt override; the tool events map the durable tool hooks.
+ */
+export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableRuntimeSeam {
+	const { root, context, runState } = deps;
+
+	const queueInput = async (
+		content: UserInput,
+		text: string,
+		behavior: "steer" | "followUp",
+		entry: InputEntry | undefined,
+		recordTitle: boolean,
+	): Promise<void> => {
+		// The parent's queue display: durable delivers the input as a user
+		// entry, whose message_start de-queues it again in the pipeline.
+		(behavior === "followUp" ? deps.followUpMessages : deps.steeringMessages).push(text);
+		deps.emitQueueUpdate();
+		const submission = await root.submit(
+			{
+				type: "input",
+				content,
+				whenBusy: behavior,
+				...(entry === undefined ? {} : { entry }),
+			},
+			context,
+		);
+		deps.pendingQueuedInputs.push({ text, submission });
+		if (recordTitle) deps.recordTitle(text);
+		await submission.wait(context);
+	};
+
+	const submitIdle = async (
+		content: UserInput,
+		text: string,
+		entry: InputEntry | undefined,
+		recordTitle: boolean,
+	): Promise<void> => {
+		runState.running = true;
+		runState.abortRequested = false;
+		const before = runState.runStarts;
+		if (recordTitle) deps.recordTitle(text);
+		const submission = await root.submit(
+			{
+				type: "input",
+				content,
+				whenBusy: "steer",
+				...(entry === undefined ? {} : { entry }),
+			},
+			context,
+		);
+		await submission.wait(context);
+		// If no run ever started (input dropped before a run began), clear
+		// the busy flag here; otherwise the agent_end translation clears it.
+		if (runState.runStarts === before) {
+			await sleep(200);
+			if (runState.runStarts === before) runState.running = false;
+		}
+	};
+
+	const resolveWhenBusy = (whenBusy: "steer" | "followUp" | undefined): "steer" | "followUp" => {
+		if (runState.running && whenBusy === undefined) {
+			throw new Error(
+				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+			);
+		}
+		return whenBusy ?? "steer";
+	};
+
+	return {
+		async submitInput(input) {
+			const content = buildInputContent(input.text, input.images);
+			if (runState.compacting) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
+			if (runState.running) {
+				await queueInput(content, input.text, resolveWhenBusy(input.whenBusy), undefined, true);
+				return;
+			}
+			await submitIdle(content, input.text, undefined, true);
+		},
+		async submitWrite(entry) {
+			if (entry.kind.startsWith("pi.")) {
+				throw new Error(
+					`durable-tui: entry kind "${entry.kind}" is reserved (the "pi." prefix belongs to pi core)`,
+				);
+			}
+			const draft: SubmissionDraft = {
+				type: "write",
+				entry: { kind: entry.kind, ...(entry.data === undefined ? {} : { data: entry.data }) },
+			};
+			await root.submit(draft, context);
+		},
+		async emitToolCall(call) {
+			const input = cloneArguments(call.input);
+			const before = serializeInput(input);
+			try {
+				const result = await deps.extensionRunner.emitToolCall({
+					type: "tool_call",
+					toolName: call.toolName,
+					toolCallId: call.toolCallId,
+					...(call.parentToolCallId === undefined ? {} : { parentToolCallId: call.parentToolCallId }),
+					input,
+				} as ToolCallEvent);
+				if (result?.block) return { block: result.reason ?? "blocked by extension" };
+				if (before !== undefined && serializeInput(input) !== before) {
+					return { arguments: input as JsonObject };
+				}
+				return {};
+			} catch (error) {
+				return { block: error instanceof Error ? error.message : String(error) };
+			}
+		},
+		async emitToolResult(call, result) {
+			const event = {
+				type: "tool_result",
+				toolName: call.toolName,
+				toolCallId: call.toolCallId,
+				...(call.parentToolCallId === undefined ? {} : { parentToolCallId: call.parentToolCallId }),
+				input: call.input,
+				content: result.output ?? [],
+				...(result.details === undefined ? {} : { details: result.details }),
+				...(result.structuredOutput === undefined ? {} : { structuredContent: result.structuredOutput }),
+				isError: result.isError === true,
+				usage: result.usage,
+			} as ToolResultEvent;
+			let change: ToolResultEventResult | undefined;
+			try {
+				change = await deps.extensionRunner.emitToolResult(event);
+			} catch (error) {
+				deps.reportError("tool_result dispatch failed", error);
+				return result;
+			}
+			if (change === undefined) return result;
+			const next: Record<string, unknown> = { ...result };
+			if (change.content !== undefined) {
+				next.output = change.content;
+				// Replacing content drops structured output unless replaced too.
+				if (change.structuredContent === undefined) delete next.structuredOutput;
+			}
+			if (change.structuredContent !== undefined) next.structuredOutput = change.structuredContent;
+			if (change.details !== undefined) next.details = toJsonValue(change.details);
+			if (change.isError !== undefined) next.isError = change.isError;
+			if (change.usage !== undefined) next.usage = change.usage;
+			return next as unknown as ToolExecutionResult;
+		},
+		async persistCustomEntry(entry) {
+			try {
+				const data: JsonObject = {
+					customType: entry.customType,
+					...(entry.data === undefined ? {} : { data: toJsonValue(entry.data) }),
+				};
+				await root.submit({ type: "write", entry: { kind: "tui.custom-entry", data } }, context);
+			} catch (error) {
+				// Memory persistence already happened in the runtime binding; the
+				// entry just stays visible for this process only.
+				deps.reportError("custom entry persist failed", error);
+			}
+		},
+		async sendUserMessage(content, options) {
+			const { text, images } = splitContent(content);
+			await deps.prompt(text, {
+				expandPromptTemplates: options?.expandPromptTemplates ?? false,
+				...(options?.deliverAs === undefined ? {} : { streamingBehavior: options.deliverAs }),
+				...(images === undefined ? {} : { images }),
+				source: "extension",
+			});
+		},
+		async sendMessage(message, options) {
+			const { text, images } = splitContent(message.content);
+			const content = buildInputContent(text, images);
+			const entry: InputEntry = {
+				kind: "tui.custom-message",
+				data: {
+					customType: message.customType,
+					...(message.display === undefined ? {} : { display: message.display }),
+				},
+			};
+			if (runState.running) {
+				if (options?.triggerTurn === false) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
+				const behavior =
+					options?.deliverAs === "followUp" || options?.deliverAs === "nextTurn" ? "followUp" : "steer";
+				await queueInput(content, text, behavior, entry, false);
+				return;
+			}
+			if (options?.triggerTurn !== true) throw new Error(CUSTOM_MESSAGE_NOT_IMPLEMENTED);
+			await submitIdle(content, text, entry, false);
+		},
+	};
+}
+
+function buildInputContent(text: string, images: readonly ImageContent[] | undefined): UserInput {
+	if (images === undefined || images.length === 0) return text;
+	return [{ type: "text", text }, ...images];
+}
+
+function splitContent(content: string | readonly (TextContent | ImageContent)[]): {
+	text: string;
+	images: ImageContent[] | undefined;
+} {
+	if (typeof content === "string") return { text: content, images: undefined };
+	const textParts: string[] = [];
+	const images: ImageContent[] = [];
+	for (const part of content) {
+		if (part.type === "text") textParts.push(part.text);
+		else images.push(part);
+	}
+	return { text: textParts.join("\n"), images: images.length === 0 ? undefined : images };
+}
+
+function toJsonValue(value: unknown): JsonValue {
+	if (isJsonValue(value)) return value;
+	try {
+		const serialized = JSON.stringify(value);
+		if (serialized === undefined) return null;
+		const parsed: unknown = JSON.parse(serialized);
+		return isJsonValue(parsed) ? parsed : null;
+	} catch {
+		return String(value);
+	}
+}
+
+function cloneArguments(input: Record<string, unknown>): Record<string, unknown> {
+	try {
+		return structuredClone(input) as Record<string, unknown>;
+	} catch {
+		return { ...input };
+	}
+}
+
+function serializeInput(input: Record<string, unknown>): string | undefined {
+	try {
+		return JSON.stringify(input);
+	} catch {
+		return undefined;
 	}
 }
 

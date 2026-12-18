@@ -39,9 +39,8 @@ export interface DurableRuntimeSeam {
 	submitInput(input: {
 		text: string;
 		images?: readonly ImageContent[];
-		whenBusy: "steer" | "followUp";
-		/** `before_agent_start` messages placed as context before this input. */
-		contextMessages?: readonly CustomMessageLike[];
+		/** How a busy conversation queues the input; omitted behaves like the prompt override. */
+		whenBusy?: "steer" | "followUp";
 	}): Promise<void>;
 
 	/** Display-only entry (not model context): appended immediately, even mid-run. */
