@@ -196,7 +196,16 @@ export interface ImportedFromRecord {
 /** One-shot switch token shared between handlers and the runtime factory (§4.0.1). */
 export type PendingSwitch =
 	| { kind: "resume"; targetPath: string; sourcePath?: string }
-	| { kind: "reuse"; targetPath: string; locationId: string; sourcePath?: string }
+	| {
+			kind: "reuse";
+			targetPath: string;
+			locationId: string;
+			/** Effective cwd whose durable sessions root holds the imported session. */
+			cwd: string;
+			/** Imported session directory; locationId is its basename. */
+			directory: string;
+			sourcePath?: string;
+	  }
 	| { kind: "import"; targetPath: string; destinationExistedBefore: boolean; sourcePath?: string }
 	| { kind: "fork"; plan: ForkPlan; seedAgent?: SeedAgentConfig };
 

@@ -79,7 +79,13 @@ describe("pending switch store", () => {
 		setPendingSwitch(second);
 		expect(takePendingSwitch()).toEqual(second);
 
-		setPendingSwitch({ kind: "reuse", targetPath: "/tmp/c.jsonl", locationId: "loc-1" });
+		setPendingSwitch({
+			kind: "reuse",
+			targetPath: "/tmp/c.jsonl",
+			locationId: "loc-1",
+			cwd: "/tmp",
+			directory: "/tmp/loc-1",
+		});
 		clearPendingSwitch();
 		expect(takePendingSwitch()).toBeUndefined();
 	});
@@ -120,7 +126,13 @@ describe("matchesPendingSwitch", () => {
 		expect(matchesPendingSwitch(imported, "resume", "/tmp/copy.jsonl")).toBe(true);
 		expect(matchesPendingSwitch(imported, "resume", "/tmp/source.jsonl")).toBe(false);
 
-		const reused: PendingSwitch = { kind: "reuse", targetPath: "/tmp/reuse.jsonl", locationId: "loc-2" };
+		const reused: PendingSwitch = {
+			kind: "reuse",
+			targetPath: "/tmp/reuse.jsonl",
+			locationId: "loc-2",
+			cwd: "/tmp",
+			directory: "/tmp/loc-2",
+		};
 		expect(matchesPendingSwitch(reused, "resume", "/tmp/reuse.jsonl")).toBe(true);
 		expect(matchesPendingSwitch(reused, "resume", "/tmp/other.jsonl")).toBe(false);
 	});

@@ -6,6 +6,8 @@
 // facade. Any failure after teardown rolls back to the previous session with a
 // warning diagnostic; refusals of unsupported targets throw as before.
 
+import { realpathSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type {
 	CreateAgentSessionRuntimeFactory,
@@ -80,7 +82,7 @@ type RuntimeFactoryOptions = Parameters<CreateAgentSessionRuntimeFactory>[0];
 type ImportToken = Extract<PendingSwitch, { kind: "import" }>;
 
 type SwitchBranch =
-	| { kind: "reuse"; locationId: string }
+	| { kind: "reuse"; locationId: string; cwd: string; directory: string }
 	| { kind: "resume-import"; token: Extract<PendingSwitch, { kind: "resume" | "import" }> }
 	| { kind: "fork"; plan: ForkPlan }
 	| { kind: "carrier"; locationId: string; cwd: string }
@@ -229,10 +231,10 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 
 			switch (branch.kind) {
 				case "reuse": {
-					createdCwd = options.cwd;
+					createdCwd = branch.cwd;
 					createdNewDirectory = false;
 					facade = await createFacade(
-						{ cwd: options.cwd, continueSession: false, sessionId: branch.locationId },
+						{ cwd: branch.cwd, continueSession: false, sessionId: basename(branch.directory) },
 						options.sessionStartEvent,
 					);
 					break;
@@ -240,13 +242,13 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 				case "resume-import": {
 					const plan = deps.planImport({ kind: "manager", manager: options.sessionManager });
 					if (plan.empty) throw new Error(EMPTY_IMPORT_ERROR);
-					const root = deps.sessionsRoot(options.cwd);
+					const root = deps.sessionsRoot(normalizeCwd(options.cwd));
 					const existing = await deps.findImportedByHash(root, plan.contentHash);
 					if (existing !== undefined) {
 						createdCwd = options.cwd;
 						createdNewDirectory = false;
 						facade = await createFacade(
-							{ cwd: options.cwd, continueSession: false, sessionId: existing.id },
+							{ cwd: options.cwd, continueSession: false, sessionId: basename(existing.directory) },
 							options.sessionStartEvent,
 						);
 					} else {
@@ -356,7 +358,9 @@ function resolveBranch(
 	previous: DurableTuiCurrentSession | undefined,
 ): SwitchBranch {
 	const reason = options.sessionStartEvent?.reason ?? "new";
-	if (token?.kind === "reuse") return { kind: "reuse", locationId: token.locationId };
+	if (token?.kind === "reuse") {
+		return { kind: "reuse", locationId: token.locationId, cwd: token.cwd, directory: token.directory };
+	}
 	if (token?.kind === "resume" || token?.kind === "import") return { kind: "resume-import", token };
 	if (token?.kind === "fork") return { kind: "fork", plan: token.plan };
 	if (reason === "resume") {
@@ -368,6 +372,16 @@ function resolveBranch(
 	}
 	if (reason === "fork") throw new Error(CROSS_STORE_FORK_ERROR);
 	return { kind: "new" };
+}
+
+/** Match selectTuiSession's realpath(resolve(cwd)) normalization, tolerating missing paths. */
+function normalizeCwd(cwd: string): string {
+	const resolved = resolve(cwd);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
 }
 
 function durableIdFromCarrierPath(

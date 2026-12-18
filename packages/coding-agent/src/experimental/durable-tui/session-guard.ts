@@ -12,7 +12,8 @@
 //   - /fork and /clone build a plan through the mounted fork host, then
 //     register a fork token.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { clearPendingSwitch, setPendingSwitch } from "./session-import-seam.ts";
 import type { DurableTuiCurrentSession, DurableTuiSeam, ForkPlan, SeedAgentConfig } from "./session-import-types.ts";
@@ -158,12 +159,17 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 		awaitingMissingCwdRetry = undefined;
 	}
 
-	const existing = await findImportedByHash(tuiSessionsRoot(ctx.cwd), plan.contentHash);
+	// Imports belong to the effective cwd: the source header cwd when it still
+	// exists, otherwise the current session cwd (the same cwd the factory opens).
+	const effectiveCwd = effectiveCwdOf(plan.source.cwd, ctx.cwd);
+	const existing = await findImportedByHash(tuiSessionsRoot(effectiveCwd), plan.contentHash);
 	if (existing !== undefined) {
 		setPendingSwitch({
 			kind: "reuse",
 			targetPath,
-			locationId: existing.id,
+			locationId: basename(existing.directory),
+			cwd: effectiveCwd,
+			directory: existing.directory,
 			sourcePath: targetPath,
 		});
 		return undefined;
@@ -182,6 +188,21 @@ async function handleResumeTarget(targetPath: string, ctx: ExtensionContext): Pr
 	}
 	setPendingSwitch({ kind: "resume", targetPath, sourcePath: targetPath });
 	return undefined;
+}
+
+/** Match selectTuiSession's realpath(resolve(cwd)) normalization, tolerating missing paths. */
+function normalizeCwd(cwd: string): string {
+	const resolved = resolve(cwd);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+function effectiveCwdOf(sourceCwd: string, ctxCwd: string): string {
+	if (sourceCwd !== "" && existsSync(sourceCwd)) return normalizeCwd(sourceCwd);
+	return normalizeCwd(ctxCwd);
 }
 
 function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {

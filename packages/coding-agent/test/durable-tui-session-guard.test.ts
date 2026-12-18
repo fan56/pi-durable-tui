@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -98,13 +98,22 @@ function writeStockSession(options: { cwd?: string; entries?: unknown[]; dir?: s
 	return filePath;
 }
 
-function writeImportedSession(dir: string, hash: string, id: string): void {
-	const sessionDir = join(tuiSessionsRoot(dir), id);
+function normalizedCwd(dir: string): string {
+	const resolved = join(dir);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+function writeImportedSession(dir: string, hash: string, id: string, sidecarId = id): string {
+	const sessionDir = join(tuiSessionsRoot(normalizedCwd(dir)), id);
 	mkdirSync(sessionDir, { recursive: true });
 	writeFileSync(
 		join(sessionDir, "session.json"),
 		JSON.stringify({
-			id,
+			id: sidecarId,
 			cwd: dir,
 			createdAt: TS,
 			updatedAt: TS,
@@ -113,6 +122,7 @@ function writeImportedSession(dir: string, hash: string, id: string): void {
 		"utf8",
 	);
 	writeFileSync(join(sessionDir, "session.sqlite"), "", "utf8");
+	return sessionDir;
 }
 
 const FORK_SEED_AGENT: SeedAgentConfig = {
@@ -404,10 +414,11 @@ describe("durable-tui session guard", () => {
 		const handlers = register();
 		const { ctx, notify, confirm } = context(CWD, false);
 		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
-		const stockPath = writeStockSession();
+		const sourceDir = tempDir();
+		const stockPath = writeStockSession({ cwd: sourceDir, dir: sourceDir });
 		const plan = planStockImport({ kind: "file", path: stockPath });
 		const importedId = "1794385047180-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-		writeImportedSession(CWD, plan.contentHash, importedId);
+		const importedDir = writeImportedSession(sourceDir, plan.contentHash, importedId);
 
 		expect(
 			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
@@ -418,6 +429,87 @@ describe("durable-tui session guard", () => {
 			kind: "reuse",
 			targetPath: stockPath,
 			locationId: importedId,
+			cwd: normalizedCwd(sourceDir),
+			directory: importedDir,
+			sourcePath: stockPath,
+		});
+	});
+
+	test("resolves reuse against the source header cwd when it differs from ctx.cwd and ignores the sidecar id", async () => {
+		const handlers = register();
+		const currentDir = tempDir();
+		const sourceDir = tempDir();
+		const { ctx, notify, confirm } = context(currentDir, false);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const stockPath = writeStockSession({ cwd: sourceDir, dir: sourceDir });
+		const plan = planStockImport({ kind: "file", path: stockPath });
+		const importedId = "1794385047180-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		const importedDir = writeImportedSession(sourceDir, plan.contentHash, importedId, "sidecar-wrong-id");
+
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toEqual({
+			kind: "reuse",
+			targetPath: stockPath,
+			locationId: importedId,
+			cwd: normalizedCwd(sourceDir),
+			directory: importedDir,
+			sourcePath: stockPath,
+		});
+	});
+
+	test("does not reuse an import stored under the old current cwd when the source header cwd differs", async () => {
+		const handlers = register();
+		const currentDir = tempDir();
+		const sourceDir = tempDir();
+		const { ctx, notify, confirm } = context(currentDir, true);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const stockPath = writeStockSession({ cwd: sourceDir, dir: sourceDir });
+		const plan = planStockImport({ kind: "file", path: stockPath });
+		writeImportedSession(currentDir, plan.contentHash, "1794385047181-cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(notify).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toEqual({ kind: "resume", targetPath: stockPath, sourcePath: stockPath });
+	});
+
+	test("falls back to the current cwd root for reuse when the source cwd is missing", async () => {
+		const handlers = register();
+		const currentDir = tempDir();
+		const { ctx, notify, confirm } = context(currentDir, false);
+		const handler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const missingCwd = join(tempDir(), "gone-project");
+		const stockPath = writeStockSession({ cwd: missingCwd, dir: currentDir });
+		const plan = planStockImport({ kind: "file", path: stockPath });
+		const importedId = "1794385047182-dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+		const importedDir = writeImportedSession(currentDir, plan.contentHash, importedId);
+
+		// First event defers to upstream's missing-cwd prompt.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toBeUndefined();
+
+		// Continue retry re-emits the event; the effective cwd is the current cwd.
+		expect(
+			await handler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toEqual({
+			kind: "reuse",
+			targetPath: stockPath,
+			locationId: importedId,
+			cwd: normalizedCwd(currentDir),
+			directory: importedDir,
 			sourcePath: stockPath,
 		});
 	});
@@ -537,6 +629,7 @@ const STARTUP_CWD = "/tmp/pi-durable-tui-main-test/startup";
 const PREVIOUS_ID = "1700000000000-11111111-1111-4111-8111-111111111111";
 const NEXT_ID = "1700000000001-22222222-2222-4222-8222-222222222222";
 const REUSED_ID = "1700000000002-33333333-3333-4333-8333-333333333333";
+const EFFECTIVE_CWD = "/tmp/pi-durable-tui-main-test/effective";
 
 function makeFakeSession() {
 	return {
@@ -722,14 +815,21 @@ describe("durable-tui main runtime factory wiring", () => {
 		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => facade);
 		const factory = createMainRuntimeFactory({ createDurableTuiSession: create, baseOptions });
 		const stockPath = "/tmp/pi-durable-tui-main-test/stock.jsonl";
-		setPendingSwitch({ kind: "reuse", targetPath: stockPath, locationId: REUSED_ID, sourcePath: stockPath });
+		setPendingSwitch({
+			kind: "reuse",
+			targetPath: stockPath,
+			locationId: REUSED_ID,
+			cwd: EFFECTIVE_CWD,
+			directory: join(tuiSessionsRoot(EFFECTIVE_CWD), REUSED_ID),
+			sourcePath: stockPath,
+		});
 
 		await factory(emptyManagerOptions({ reason: "resume", sessionFile: stockPath }));
 
 		expect(create).toHaveBeenCalledTimes(1);
 		const options = create.mock.calls[0]![0];
 		expect(options.sessionId).toBe(REUSED_ID);
-		expect(options.cwd).toBe(STARTUP_CWD);
+		expect(options.cwd).toBe(EFFECTIVE_CWD);
 		expect(options.continueSession).toBe(false);
 		expect("importPlan" in options).toBe(false);
 		expect("sidecar" in options).toBe(false);

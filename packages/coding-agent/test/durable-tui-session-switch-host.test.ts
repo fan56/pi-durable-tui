@@ -264,7 +264,13 @@ describe("durable-tui session switch host", () => {
 		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
 		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "reuse", targetPath: "/other/stock.jsonl", locationId: ID_C });
+		seamInfo.setPending({
+			kind: "reuse",
+			targetPath: "/other/stock.jsonl",
+			locationId: ID_C,
+			cwd: EFFECTIVE_CWD,
+			directory: join(sessionsRoot(EFFECTIVE_CWD), ID_C),
+		});
 
 		await factory(
 			makeRuntimeOptions({
@@ -619,7 +625,13 @@ describe("durable-tui session switch host", () => {
 			planImport: planImport as unknown as PlanImportFn,
 		});
 		const factory = createRuntimeFactory(deps);
-		seamInfo.setPending({ kind: "reuse", targetPath: "/stock/source.jsonl", locationId: ID_C });
+		seamInfo.setPending({
+			kind: "reuse",
+			targetPath: "/stock/source.jsonl",
+			locationId: ID_C,
+			cwd: EFFECTIVE_CWD,
+			directory: join(sessionsRoot(EFFECTIVE_CWD), ID_C),
+		});
 
 		const result = await factory(
 			makeRuntimeOptions({
@@ -637,6 +649,37 @@ describe("durable-tui session switch host", () => {
 		expect(options.sessionId).toBe(ID_C);
 		expect(options.continueSession).toBe(false);
 		expect(result.session).toBe(nextFacade.session);
+	});
+
+	test("reuse token opens the frozen cwd and directory basename instead of the runtime cwd", async () => {
+		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD });
+		const seamInfo = makeSeam({ current: previous });
+		const nextFacade = makeFacade({ locationId: ID_C, cwd: EFFECTIVE_CWD });
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create });
+		const factory = createRuntimeFactory(deps);
+		seamInfo.setPending({
+			kind: "reuse",
+			targetPath: "/stock/source.jsonl",
+			locationId: "stale-sidecar-id",
+			cwd: EFFECTIVE_CWD,
+			directory: join(sessionsRoot(EFFECTIVE_CWD), ID_C),
+		});
+
+		await factory(
+			makeRuntimeOptions({
+				cwd: STARTUP_CWD,
+				sessionFile: "/stock/source.jsonl",
+				reason: "resume",
+				previousSessionFile: carrierPath(PREVIOUS_CWD, ID_A),
+			}),
+		);
+
+		expect(create).toHaveBeenCalledTimes(1);
+		const options = create.mock.calls[0]![0];
+		expect(options.cwd).toBe(EFFECTIVE_CWD);
+		expect(options.sessionId).toBe(ID_C);
+		expect(options.continueSession).toBe(false);
 	});
 
 	test("updates the seam session and current after a switch and replays applied extensions", async () => {
