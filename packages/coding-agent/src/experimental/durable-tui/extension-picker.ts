@@ -1,106 +1,245 @@
-// Startup extension selection: which of the global settings packages a
-// clean-mode (-ne) boot should load. The choice is persisted by the /ext
-// command (see extensions-manager.ts) and applied silently on later boots.
-// The durable sessions extension and the builtin MCP are not part of the
-// choice — the launcher/main always wires those.
+// Durable TUI extension manifest: /extensions records which global
+// settings.json packages are DISABLED instead of allowing a selected subset.
+//
+// Startup wiring (main.ts): call loadEnabledPackages() to get the boot set —
+// `all` is every global settings package, `enabled` is that list minus the
+// disabled keys in the manifest. With no saved manifest every package is
+// enabled, matching upstream pi. Local directory candidates carry the resolved
+// `path`; npm candidates carry only `source` and are resolved by the upstream
+// package loader (core/package-manager.ts resolvePackageSources).
+//
+// Manifest: ~/.pi/agent/durable-tui-extensions.json (PI_DURABLE_EXT_CONFIG
+// overrides the path), schema 2:
+//   { "schema": 2, "disabled": string[], "savedAt": string }
+// Disabled keys are the package source strings exactly as written in
+// settings.json (e.g. "/Users/x/pi-foo" or "npm:awesome-pi-themes").
+// A legacy v1 file ({ selected }) is copied to <manifest>.v1.bak and replaced
+// with schema 2 with an empty disabled list; its allow-list only applied to
+// the retired clean-mode boot, so it is not converted.
+//
+// All filesystem and clock side effects are parameters so tests can inject
+// fakes; production callers rely on the defaults.
 
 import { readFile, stat, writeFile } from "node:fs/promises";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "../../config.ts";
 
-export interface PackageEntry {
-	/** basename of the package directory, stable across reinstalls */
-	name: string;
-	/** absolute path, global-settings relative paths resolved */
-	path: string;
+/** Filesystem operations used by the picker; tests inject fakes. */
+export interface ExtensionPickerFs {
+	readFile(path: string): Promise<string>;
+	writeFile(path: string, content: string): Promise<void>;
+	stat(path: string): Promise<{ isDirectory(): boolean }>;
 }
 
-export function extensionSelectionPath(): string {
+/** One global settings package the manifest can disable. */
+export interface PackageCandidate {
+	/** Directory basename for local packages, or npm package name without scope/version. */
+	name: string;
+	/** Source string as written in settings.json; the key stored in `disabled`. */
+	source: string;
+	/** Resolved absolute directory for existing local directory sources; unset for npm specs. */
+	path?: string;
+}
+
+/** Result of subtracting the manifest's disabled keys from the settings packages. */
+export interface EnabledPackages {
+	/** Every global settings package, in settings order. */
+	all: readonly PackageCandidate[];
+	/** Packages whose source is not disabled. */
+	enabled: readonly PackageCandidate[];
+	/** Disabled keys with no matching settings package; ignored, dropped on next save. */
+	stale: readonly string[];
+}
+
+const defaultFs: ExtensionPickerFs = {
+	readFile: (path) => readFile(path, "utf8"),
+	writeFile: (path, content) => writeFile(path, content, "utf8"),
+	stat: (path) => stat(path),
+};
+
+/** Manifest location: PI_DURABLE_EXT_CONFIG override, else the agent dir. */
+export function extensionManifestPath(): string {
 	const override = process.env.PI_DURABLE_EXT_CONFIG;
 	if (override !== undefined && override !== "") return override;
 	return join(getAgentDir(), "durable-tui-extensions.json");
 }
 
-const LEGACY_EXTENSION_SELECTION_PATH = () => join(getAgentDir(), "durable-p1-extensions.json");
+type ParsedManifest = { kind: "v1" } | { kind: "v2"; disabled: string[] } | { kind: "invalid" };
 
-/** String package sources from the GLOBAL settings file, resolved + existing. */
-export async function readGlobalPackages(): Promise<PackageEntry[]> {
-	const settingsPath = join(getAgentDir(), "settings.json");
-	let settings: unknown;
+// The manifest is a stored file format, so its shape is checked at runtime.
+function parseManifest(raw: string): ParsedManifest {
+	let parsed: unknown;
 	try {
-		settings = JSON.parse(await readFile(settingsPath, "utf8"));
+		parsed = JSON.parse(raw);
+	} catch {
+		return { kind: "invalid" };
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { kind: "invalid" };
+	const record = parsed as { schema?: unknown; disabled?: unknown; selected?: unknown };
+	if (record.schema === 2) {
+		if (!Array.isArray(record.disabled)) return { kind: "invalid" };
+		const disabled = record.disabled.filter((entry): entry is string => typeof entry === "string");
+		return { kind: "v2", disabled };
+	}
+	if ((record.schema === undefined || record.schema === 1) && Array.isArray(record.selected)) return { kind: "v1" };
+	return { kind: "invalid" };
+}
+
+function formatManifest(disabled: readonly string[], now: Date): string {
+	return `${JSON.stringify({ schema: 2, disabled: [...disabled], savedAt: now.toISOString() }, null, "\t")}\n`;
+}
+
+async function rewriteLegacyManifest(
+	manifestPath: string,
+	originalRaw: string,
+	fs: ExtensionPickerFs,
+	now: () => Date,
+): Promise<void> {
+	const backupPath = `${manifestPath}.v1.bak`;
+	// Keep the original backup if an earlier attempt already wrote one.
+	const existing = await fs.readFile(backupPath).catch(() => undefined);
+	if (existing === undefined) await fs.writeFile(backupPath, originalRaw);
+	await fs.writeFile(manifestPath, formatManifest([], now()));
+}
+
+/**
+ * Migrates a legacy v1 manifest in place: copies the original to
+ * `<manifest>.v1.bak` and writes schema 2 with an empty disabled list.
+ * Returns true only on the call that performed the migration.
+ */
+export async function migrateLegacyManifest(
+	manifestPath: string = extensionManifestPath(),
+	fs: ExtensionPickerFs = defaultFs,
+	now: () => Date = () => new Date(),
+): Promise<boolean> {
+	const raw = await fs.readFile(manifestPath).catch(() => undefined);
+	if (raw === undefined || parseManifest(raw).kind !== "v1") return false;
+	await rewriteLegacyManifest(manifestPath, raw, fs, now);
+	return true;
+}
+
+/** Reads the disabled source keys; a missing or unreadable manifest means none. */
+export async function readDisabledList(
+	manifestPath: string = extensionManifestPath(),
+	fs: ExtensionPickerFs = defaultFs,
+	now: () => Date = () => new Date(),
+): Promise<string[]> {
+	const raw = await fs.readFile(manifestPath).catch(() => undefined);
+	if (raw === undefined) return [];
+	const manifest = parseManifest(raw);
+	if (manifest.kind === "v1") {
+		// v1's allow-list only applied to the clean-mode boot that no longer exists;
+		// the new default loads every package, so the migrated list starts empty.
+		try {
+			await rewriteLegacyManifest(manifestPath, raw, fs, now);
+		} catch (error) {
+			console.error("[durable-tui] failed to migrate v1 extensions manifest:", error);
+		}
+		return [];
+	}
+	return manifest.kind === "v2" ? manifest.disabled : [];
+}
+
+/** Writes the schema 2 manifest with the given disabled source keys. */
+export async function writeDisabledList(
+	disabled: readonly string[],
+	manifestPath: string = extensionManifestPath(),
+	fs: ExtensionPickerFs = defaultFs,
+	now: () => Date = () => new Date(),
+): Promise<void> {
+	await fs.writeFile(manifestPath, formatManifest(disabled, now()));
+}
+
+/** Parses global settings.json `packages` into selectable candidates. */
+export async function readGlobalPackages(
+	settingsPath: string = join(getAgentDir(), "settings.json"),
+	fs: ExtensionPickerFs = defaultFs,
+): Promise<PackageCandidate[]> {
+	const raw = await fs.readFile(settingsPath).catch(() => undefined);
+	if (raw === undefined) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
 	} catch {
 		return [];
 	}
-	const sources = (settings as { packages?: unknown }).packages;
-	if (!Array.isArray(sources)) return [];
-	const agentDir = getAgentDir();
-	const entries: PackageEntry[] = [];
-	for (const source of sources) {
-		// Object-form package sources (npm specs with filters) are not
-		// selectable here: we only broker local directory packages, which is
-		// what this setup uses.
-		if (typeof source !== "string") continue;
-		const path = isAbsolute(source) ? source : resolve(agentDir, source);
-		if (
-			!(await stat(path)
-				.then((s) => s.isDirectory())
-				.catch(() => false))
-		)
-			continue;
-		const name = basename(path);
-		if (entries.some((e) => e.name === name)) continue;
-		entries.push({ name, path });
+	if (typeof parsed !== "object" || parsed === null) return [];
+	const packages = (parsed as { packages?: unknown }).packages;
+	if (!Array.isArray(packages)) return [];
+	const baseDir = dirname(settingsPath);
+	const candidates: PackageCandidate[] = [];
+	const seenSources = new Set<string>();
+	for (const entry of packages) {
+		const source = readPackageSource(entry);
+		if (source === undefined || source === "" || seenSources.has(source)) continue;
+		seenSources.add(source);
+		const candidate = await readCandidate(source, baseDir, fs);
+		if (candidate !== undefined) candidates.push(candidate);
 	}
-	return entries;
+	return candidates;
 }
 
-export async function loadSelection(): Promise<string[] | undefined> {
-	// An explicit PI_DURABLE_EXT_CONFIG is authoritative isolation (e2e labs):
-	// a missing file there means "no selection" — never fall through to the
-	// global paths, or the developer's real selection leaks into every lab.
-	const overridden = process.env.PI_DURABLE_EXT_CONFIG !== undefined && process.env.PI_DURABLE_EXT_CONFIG !== "";
-	let raw = await readFile(extensionSelectionPath(), "utf8").catch(() => undefined);
-	if (raw === undefined && !overridden) {
-		// Pre-rename file → carry the choice over once, then read the new path.
-		const legacy = await readFile(LEGACY_EXTENSION_SELECTION_PATH(), "utf8").catch(() => undefined);
-		if (legacy !== undefined) {
-			raw = legacy;
-			await writeFile(extensionSelectionPath(), legacy).catch(() => {});
-		}
-	}
-	if (raw === undefined) return undefined;
-	try {
-		const parsed = JSON.parse(raw) as { selected?: unknown };
-		return Array.isArray(parsed.selected)
-			? parsed.selected.filter((n): n is string => typeof n === "string")
-			: undefined;
-	} catch {
-		return undefined;
-	}
+// settings.json is stored input: string sources and { source, filter? } objects.
+function readPackageSource(entry: unknown): string | undefined {
+	if (typeof entry === "string") return entry;
+	if (typeof entry !== "object" || entry === null) return undefined;
+	const source = (entry as { source?: unknown }).source;
+	return typeof source === "string" ? source : undefined;
 }
 
-export async function saveSelection(names: readonly string[]): Promise<void> {
-	await writeFile(
-		extensionSelectionPath(),
-		`${JSON.stringify({ selected: [...names], savedAt: new Date().toISOString() }, null, "\t")}\n`,
-		"utf8",
+async function readCandidate(
+	source: string,
+	baseDir: string,
+	fs: ExtensionPickerFs,
+): Promise<PackageCandidate | undefined> {
+	if (source.startsWith("npm:")) {
+		return { name: npmDisplayName(source.slice("npm:".length)), source };
+	}
+	const path = isAbsolute(source) ? source : resolve(baseDir, source);
+	const isDirectory = await fs.stat(path).then(
+		(info) => info.isDirectory(),
+		() => false,
 	);
+	if (!isDirectory) return undefined;
+	return { name: basename(path), source, path };
 }
 
-/** Resolve saved names against the CURRENT package list; drops stale names. */
-export function resolveSelection(
-	names: readonly string[],
-	packages: readonly PackageEntry[],
-): {
-	path: string;
-	name: string;
-}[] {
-	const byName = new Map(packages.map((p) => [p.name, p]));
-	const out: { path: string; name: string }[] = [];
-	for (const name of names) {
-		const entry = byName.get(name);
-		if (entry !== undefined) out.push(entry);
+function npmDisplayName(spec: string): string {
+	const trimmed = spec.trim();
+	const versionAt = trimmed.startsWith("@") ? trimmed.indexOf("@", trimmed.indexOf("/") + 1) : trimmed.indexOf("@");
+	const name = versionAt === -1 ? trimmed : trimmed.slice(0, versionAt);
+	const slash = name.indexOf("/");
+	return slash === -1 ? name : name.slice(slash + 1);
+}
+
+/** Subtracts disabled source keys from the settings candidates. */
+export function computeEnabledPackages(
+	candidates: readonly PackageCandidate[],
+	disabled: readonly string[],
+): EnabledPackages {
+	const known = new Set(candidates.map((candidate) => candidate.source));
+	const disabledSet = new Set<string>();
+	const stale: string[] = [];
+	for (const source of disabled) {
+		if (disabledSet.has(source)) continue;
+		disabledSet.add(source);
+		if (!known.has(source)) stale.push(source);
 	}
-	return out;
+	return {
+		all: candidates,
+		enabled: candidates.filter((candidate) => !disabledSet.has(candidate.source)),
+		stale,
+	};
+}
+
+/** Reads the manifest and global settings, returning the enabled boot set. */
+export async function loadEnabledPackages(
+	manifestPath: string = extensionManifestPath(),
+	settingsPath: string = join(getAgentDir(), "settings.json"),
+	fs: ExtensionPickerFs = defaultFs,
+	now: () => Date = () => new Date(),
+): Promise<EnabledPackages> {
+	const disabled = await readDisabledList(manifestPath, fs, now);
+	const candidates = await readGlobalPackages(settingsPath, fs);
+	return computeEnabledPackages(candidates, disabled);
 }
