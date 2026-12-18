@@ -25,8 +25,16 @@ Highlights since 0.12.1:
   `/skill:name`, `sendUserMessage` / `sendMessage`, `appendEntry` persistence,
   `session_compact` / `agent_before_settle` / `context` events, and degraded
   `direct` mirroring of non-direct MCP tools.
+- Stabilized durable session identity (session id = session directory id, a
+  carrier session file, so non-subagent gates such as pi-topic-memory's work),
+  added `--version`, and pointed the startup update check at
+  `@aiwayds/pi-durable-tui` (24-hour throttle, silent when unpublished/offline).
 - Fixes: parked tool slots no longer end early; thinking has one display owner
-  (the activity panel yields to pi-think-panel and native thinking).
+  (the activity panel yields to pi-think-panel and native thinking); default
+  startup no longer loads `npm:` packages twice; bridged extension tools get
+  the full tool context (`createToolContext`); release archives and the npm
+  package ship the 6-platform native prebuilds; the update notice no longer
+  says `Run pi update`.
 
 Known gaps: `/fork`, `/tree`, `/import`, `/resume` over JSONL sessions, RPC
 mode, and `before_agent_start` `systemPrompt` overrides are not wired. See the

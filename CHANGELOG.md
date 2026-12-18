@@ -69,6 +69,23 @@ each release archive as `UPSTREAM-CHANGELOG.md`.
 - MCP and other non-`direct` exposure tools are mirrored into the tool bridge
   as `direct` (degraded mapping); `hidden` tools are skipped.
 
+### Added
+
+- **Durable sessions now have a stable session identity.** The session id is
+  the durable session directory id, and the session file points at
+  `<session-dir>/carrier.jsonl` without ever writing JSONL (the transcript
+  stays in SQLite). Plugins that tell subagents apart by checking for a session
+  file — pi-topic-memory's automatic injection — now work under durable-tui
+  (`cf641bf5a`).
+- **`--version` / `-v`** prints `pi-durable-tui <version>` and exits without
+  touching sessions, extensions, or the network (`efaa6c5cf`).
+- **The update check compares against the fork's own npm package.** The
+  interactive startup notice checks the latest `@aiwayds/pi-durable-tui` on
+  npm, throttled to once per 24 hours via
+  `~/.pi/agent/durable-tui-update-check.json`; the upstream check is disabled
+  with `PI_SKIP_VERSION_CHECK=1`. The check stays silent while the package is
+  unpublished or the network fails (`efaa6c5cf`).
+
 ### Fixed
 
 - **Parked tool slots no longer end early.** A tool slot in `sleeping` /
@@ -116,6 +133,24 @@ each release archive as `UPSTREAM-CHANGELOG.md`.
 - **Fast tool calls no longer show truncated arguments in the live audit row.**
   Streamed tool blocks are closed with the full arguments from the committed
   entry (`d810c12c3`).
+- **Default startup no longer loads `npm:` packages twice.** Duplicate resource
+  registration filled the startup screen with theme-conflict diagnostics. With
+  an empty disabled list the entry now keeps upstream settings discovery on
+  (plain upstream loading); with a non-empty disabled list the enabled npm
+  packages resolve to their installed
+  `~/.pi/agent/npm/node_modules/<name>` directory, falling back to the raw
+  `npm:` spec only when not installed. Re-enabling an npm package in
+  `/extensions` resolves the same way (`8a61529f4`, `efaa6c5cf`).
+- **Bridged extension tools now receive the complete execution context.** The
+  minimal context lacked `modelRegistry` (and the rest of the stable context),
+  so orchestrator's `handoff` always failed; the bridge now reuses upstream's
+  `session.extensionRunner.createToolContext(toolCallId, signal)` (`e5186ee36`).
+- **Release archives and the npm package now ship the native prebuilds.**
+  Without the precompiled `.node` files, features such as image paste failed
+  silently; `bundle/native/` now carries the 6-platform prebuilds from
+  upstream `pi-tui`'s `native/` tree (`b0e2f6bc9`).
+- **The update panel no longer suggests `Run pi update`** (which would
+  reinstall upstream pi) (`efaa6c5cf`).
 
 ### Known differences and not in this release
 

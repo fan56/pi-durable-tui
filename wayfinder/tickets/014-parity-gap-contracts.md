@@ -1,6 +1,6 @@
 # 014 — 差距修复并行开工：DurableRuntimeSeam 契约与全量加载共存规则
 
-日期：2026-12-18（第三轮修订：2026-12-19）。状态：已按 oldfox 三轮评审修订，并与已落地提交及修复后的实际行为对齐（见 §7；本文只含契约与排期，不含实现代码）。
+日期：2026-12-18（第四轮修订：2026-12-19，补入定版修复 F11–F16 的实际行为）。状态：已按 oldfox 三轮评审修订，并与已落地提交及修复后的实际行为对齐（见 §7；本文只含契约与排期，不含实现代码）。
 
 ## 1. 背景
 
@@ -243,6 +243,23 @@ interface DurableRuntimeSeam {
 
 - `session_before_tree` 现在会被取消并提示 `TREE_UNSUPPORTED_NOTICE`（「tree navigation is not supported — branch with /sessions or /new instead (staying in the current session)」），与 fork 守卫（`session_before_fork` 的 `FORK_UNSUPPORTED_NOTICE`）同风格；`/tree` 不再有机会在 durable 上下文上失步。
 
+**会话身份（cf641bf5a）**
+
+- 会话 id 统一为 durable 会话目录 id（`location.id`，`session-location.ts`）：与 `session.json` sidecar 的 `id`、`PI_DURABLE_SESSION_ID` 环境变量、`/sessions` 列表使用的 id 相同。
+- 会话文件是目录内的 carrier 路径 `<session-dir>/carrier.jsonl`（与 `/sessions` 切换时传给 `SessionManager.open` 的载体约定一致；`SESSION_CARRIER_NAME = "carrier.jsonl"`）。`attachSessionFileIdentity(sessionManager, path)` 把上游 `SessionManager` 私有的 `sessionFile` 字段设到 in-memory manager 上——不落盘、不写 JSONL，转录仍只进 SQLite。
+- 恢复路径（非 `created`）用 `withRebuiltSessionId(entries, location.id)` 把重建转录头的 `id` 重标为本 durable 会话的目录 id，避免旧 durable 记录 id（`root.id`）与目录 id 不一致。
+- 三种入口的结论：
+  - `/new`：`location.created === true`，`SessionManager.inMemory(cwd, { id: location.id })`，随后附加 carrier 路径。
+  - `--session <id>`：`selectTuiSessionById` 定位已有目录（`created === false`），重建转录并重标头 id，再附加同一 carrier 路径。
+  - `/sessions`：选择器把目标目录的 carrier 路径交给 `switchSession`，runtime factory 经 `durableIdFromCarrierPath` 解析出目录 id 后走与 `--session` 相同的创建路径。
+  - 结论：三个入口都暴露相同的会话 id（目录 id）与已定义的 `getSessionFile()`（`<session-dir>/carrier.jsonl`）。依赖 `getSessionFile() === undefined` 判定「子代理」的插件（pi-topic-memory 的自动注入）因此把 durable facade 会话当作正常会话。
+
+**工具桥的扩展工具上下文（e5186ee36）**
+
+- 桥接工具 `execute()` 拿到的 `ExtensionToolContext` 改由 `session.extensionRunner.createToolContext(api.callId, context.abortSignal)` 构造（一次性替换此前手工拼的最小对象），与上游稳定 session 给扩展工具构造上下文的方式一致。
+- 字段共 20 个：`ExtensionContext` 的 18 个（`ui`、`mode`、`hasUI`、`cwd`、`sessionManager`、`modelRegistry`、`model`、`scopedModels`、`thinkingLevel`、`isIdle`、`isProjectTrusted`、`signal`、`abort`、`hasPendingMessages`、`shutdown`、`getContextUsage`、`compact`、`getSystemPrompt`）加 `ExtensionToolContext` 追加的 `tools` 与 `executeTool`。
+- 此前的最小上下文缺 `modelRegistry` 等字段，orchestrator 的 `handoff` 工具必然报错；现在 `createToolContext` 直接复用上游实现（`core/extensions/runner.ts:981-1008`、`:897-975`）。
+
 **`pi.appendEntry`（`tui.custom-entry`）**
 
 - 顺序写死：先同步 `sessionManager.appendCustomEntry` + 发 `entry_appended`，再异步写 durable（orchestrator 在 `pi.appendEntry` 之后同步读 `getBranch().at(-1)`，handoff.ts:185-186）；durable 写失败只走 `runner.emitError` 上报（headless-session.ts:157-168）。
@@ -298,9 +315,9 @@ interface DurableRuntimeSeam {
 | --- | --- |
 | 没保存过 | 全量加载，与原版 pi 一致 |
 | 用户关掉某些包 | 写入 `~/.pi/agent/durable-tui-extensions.json`：`{ "schema": 2, "disabled": string[], "savedAt": ... }`。键 = settings.json 里该源字符串的原样写法（如 `../../repo/pi-ext-fan`、`npm:awesome-pi-themes`），显示名取目录名或包名 |
-| 启动 | 读 settings 包源列表，减去 `disabled`，得到启用集；以「不加载扩展 + 显式启用路径集」的方式启动。`disabled` 里的键若已不在 settings 里则忽略（下次保存时清掉） |
+| 启动 | 读 settings 包源列表，减去 `disabled`，得到启用集。启用集等于全量（含禁用清单为空、或清单里只剩已失效键）时交给上游自行发现 settings 包（与 `--with-extensions` 同一路径，纯上游加载）；否则以「不加载扩展 + 显式启用路径集」的方式启动（本地目录给路径，已安装 npm 包解析到 `~/.pi/agent/npm/node_modules/<name>`，未安装才保留 `npm:` 源）。`disabled` 里的键若已不在 settings 里则忽略（下次保存时清掉） |
 | 关掉的包何时生效 | 下次启动（加载器没有移除通道，沿用现状） |
-| 重新打开的包 | 能解析出路径的，追加到运行中的加载器并 `/reload`（沿用现状）；`npm:` 源解析到 `~/.pi/agent/npm/node_modules/<name>` 下 `pi.extensions` 列出的路径 |
+| 重新打开的包 | 能解析出路径的，追加到运行中的加载器并 `/reload`（沿用现状）；`npm:` 源先解析到 `~/.pi/agent/npm/node_modules/<name>`（`resolveInstalledNpmPackageDir`）再追加，未安装才保留原始 `npm:` 源 |
 | 旧文件迁移（v1 清单） | 遇到 v1 清单（`{ selected: [...] }` 是允许清单）：只把原文件备份为 `durable-tui-extensions.json.v1.bak`（已有备份不覆盖），**不换算 `disabled`**，写入 schema 2 空 `disabled`，按全量处理（含 `selected: []`）。首次迁移的那次启动在 stderr 打一行可见提示（不静默）：`[durable-tui] legacy extension selection retired (backup: ...); loading all settings packages; re-disable via /extensions`。迁移幂等。 |
 | 与 `--no-extensions` / `-ne` 的关系 | 恢复上游语义：不加载任何 settings 包，**不读**禁用清单（`resolveExtensionBootMode` 中 `noExtensions` 优先于 `withExtensions`）。现有「`-ne` 时加载已选组」的行为删除 |
 | `--with-extensions` | 保留为逃生口：忽略禁用清单，全量加载 |
@@ -318,8 +335,38 @@ interface DurableRuntimeSeam {
 **未确认假设与风险**
 
 - 对象形态的包源（带过滤器的 `{ "npm:x": { ... } }`）：`readGlobalPackages` 支持字符串源与 `{ source }` 对象源，键按 `source` 原样记录；带 `filter` 的对象源不会在本层应用过滤语义，当前 settings.json 里没有这类源。
-- 包源解析：本地目录源由 `extension-picker.ts` 解析路径；`npm:` 源直接作为原始字符串交给上游 package loader 解析（`resolveExtensionSources`），不重复实现 npm 解析。
+- 包源解析：本地目录源由 `extension-picker.ts` 解析路径；`npm:` 源先经 `resolveInstalledNpmPackageDir` 探测已安装的 managed 目录（`<agentDir>/npm/node_modules/<name>`，不重复实现 npm 解析），已安装则以该目录作为额外路径加载，未安装才把原始 `npm:` 源交给上游 package loader（`resolveExtensionSources`）。
 - 键用「源字符串原样写法」：用户改写路径写法（相对 → 绝对）后该包会被重新启用。失败方向是「多加载」，与 parity 同向，可接受。
+
+### 5.3 启动模式解析与二次注册（8a61529f4 / efaa6c5cf）
+
+`resolveExtensionBootPlan`（`extension-picker.ts`）把启动模式与启用集映射为 session 的扩展接线（`noExtensions`、`additionalExtensionPaths`、`appliedSources`）：
+
+| 场景 | `noExtensions` | 加载来源 |
+| --- | --- | --- |
+| 默认（清单不存在、禁用清单为空、或 `disabled` 全部为已失效键） | `false` | `additionalExtensionPaths` 为 `undefined`：上游自行加载 settings 包（与 `--with-extensions` 相同，纯上游加载） |
+| 默认且禁用清单非空（减去失效键后启用集小于全量） | `true` | 启用集逐个解析：本地目录给路径；`npm:` 包经 `resolveInstalledNpmPackageDir` 解析到 `<agentDir>/npm/node_modules/<name>`（已安装时，与 settings 包解析到的目录一致，资源只注册一次）；未安装才回退原始 `npm:` 源 |
+| `--with-extensions` | `false` | 上游自行加载；`appliedSources` 仍记录全部 settings 源 |
+| `--no-extensions` / `-ne` | `true` | 无额外路径，也不读清单 |
+| 运行期 `/extensions` 重新开启包（`extensions-manager.ts`） | — | 与启动同一规则：本地目录给路径；已安装 npm 包解析到 managed 目录再追加并 `/reload`；未安装才回退 `npm:` 源 |
+
+- **修改动因**：旧实现在默认模式下也设 `noExtensions: true` 并把原始 `npm:` 源放进 `additionalExtensionPaths`，上游包加载器为 `npm:` 源另行解析/安装，导致 `npm:` 包与 settings 包被加载为两份，资源重复注册（主题冲突诊断刷满启动屏）。
+- **残留风险（本轮不修）**：未安装的 npm 包仍回退到原始 `npm:` 源，可能与上游 settings 解析路径二次注册；legacy 全局安装路径（如 Bun 全局 `~/.bun/install/global/node_modules` / npm 全局前缀的 `node_modules`，见 `package-manager.ts:2342` 的 `globalNpmRoot`）与自动发现的 `~/.pi/agent/extensions` 目录中的包，若同时出现在 settings 里，仍可能二次注册。待上游资源加载器提供 `disabledPackages` 或在同步时处理。
+
+### 5.4 发版产物（b0e2f6bc9）
+
+- `bundle/native/` 随归档与 npm 包发布：`scripts/build-durable-tui-release.sh` 把 `packages/tui/native` 整树复制到 `<stage>/pi-durable-tui/bundle/native`（与上游 `pi-tui` npm 包的 `native/` 目录同布局），使打包后的剪贴板/修饰键原生模块加载器 `getNativeModuleCandidates()` 按 `<moduleDir>/../native` 解析到它。`bundle/` 里的 loader 编译进 `bundle/chunks`，其 `../native` 候选即 `bundle/native`。
+- 内容为 6 个平台的 prebuilds：`darwin-arm64`、`darwin-x64`、`linux-arm64`、`linux-x64`、`win32-arm64`、`win32-x64`（`packages/tui/native/**/prebuilds/**/*.node`），来源与上游 `pi-tui` npm 包一致。
+- 构建脚本复制后断言目标数量与检出树一致（不一致即失败退出）；release workflow 的 npm tarball 门禁断言 `.node` 文件都在 `bundle/native/` 下且非空（检出树有 prebuild 时）；`scripts/durable-tui-package.json.template` 的 `files` 加入 `bundle/native`。
+- 此前缺少 `.node` 文件使粘贴图片等功能静默失效。
+
+### 5.5 更新检查（efaa6c5cf）
+
+- **上游检查关闭**：交互启动路径设 `PI_SKIP_VERSION_CHECK=1`（上游支持的开关），禁用上游「对比 pi.dev 发布线、提示 `Run pi update`」的检查——那会把用户装回上游 pi。用户自己设置 `PI_SKIP_VERSION_CHECK` 时，fork 的检查也一并跳过。
+- **fork 检查器** `update-check.ts`：`checkForDurableTuiUpdate(currentVersion, options)` 请求 `https://registry.npmjs.org/@aiwayds/pi-durable-tui/latest`（4 秒超时，`User-Agent: pi-durable-tui/<version>`），版本高于当前才返回提示 `New version <x> is available. Run: npm i -g @aiwayds/pi-durable-tui`。
+- **缓存与节流**：缓存文件 `<agentDir>/durable-tui-update-check.json`（`{ checkedAt, latestVersion? }`），24 小时内复用缓存不再请求；`PI_OFFLINE` 或 `skip` 时直接跳过。
+- **静默失败**：404（包未发布）、网络错误、超时、缓存读写失败一律返回 `undefined`，不影响启动；启动时在 `InteractiveMode.init()` 之后异步检查，有新版才 `showWarning`。
+- **`--version` / `-v`**：优先于所有模式（含 print），只打印 `pi-durable-tui <VERSION>` 并退出 0，不触碰会话、扩展或网络。
 
 ## 6. 上游文件改动登记：`scripts/generate-coding-agent-install-lock.mjs`
 
@@ -378,13 +425,18 @@ interface DurableRuntimeSeam {
 | F10 流式工具参数收尾 | 流式分片用已提交条目的完整参数收尾，修复快速工具调用时实时审计行参数被截断。 | `event-adapter.ts`、相关测试 | 无 | 单测覆盖快速工具调用的参数完整性 | 已完成：d810c12c3 |
 | e2e 时序修正 | 新增 `tui_wait_idle` 等回合真正结束再发 `/compact` / `/new` / `/sessions` 与思考档位切换；compact 改为断言模型产物记号，killu / abort / queue 匹配活动面板工具行。 | `e2e/durable-tui/run.sh`、`e2e/durable-tui/README.md` | 无 | e2e 脚本时序稳定 | 已完成：35acb7786 |
 | e2e lockloss 脚本修复 | `tui_dead` 使用传入的 tmux 名 `$1`，不再读取未设置的 `$name`，修复 lockloss 场景的存活检测。 | `e2e/durable-tui/run.sh` | e2e 时序修正 | lockloss 场景存活检测可用 | 已完成：dff678f27 |
+| F11 会话身份 | 会话 id 取 durable 会话目录 id，会话文件指向 `<session-dir>/carrier.jsonl`（不落盘）；恢复路径重标转录头 id，`/sessions`、`--session`、`/new` 三入口一致，依赖「非子代理」判定的插件生效。 | `durable-agent-session.ts`、相关测试 | 无 | 新建与恢复的 id/carrier 路径稳定，pi-topic-memory 子代理门通过 | 已完成：cf641bf5a |
+| F12 工具桥完整上下文 | 桥接扩展工具的 `ExtensionToolContext` 改用 `session.extensionRunner.createToolContext(toolCallId, signal)`，补全 `modelRegistry` 等 20 个字段，orchestrator `handoff` 不再必错。 | `tool-bridge.ts`、相关测试 | WP3 | 单测断言完整上下文来自稳定 runner | 已完成：e5186ee36 |
+| F13 发版原生预编译 | 归档与 npm 包携带 `bundle/native/`（6 平台 prebuilds，取自上游 `pi-tui` 的 `native/` 树）；构建脚本与 release 门禁断言数量与位置。 | `scripts/build-durable-tui-release.sh`、`scripts/durable-tui-package.json.template`、release workflow | F2/T3a | 归档与 npm 包均含 6 个 `.node` 且位于 `bundle/native/` | 已完成：b0e2f6bc9 |
+| F14 启动二次注册修复 | 禁用清单为空时走纯上游加载；非空时启用集的 npm 包解析到 managed 目录，未安装才回退 `npm:` 源，消除启动屏主题冲突诊断。 | `extension-picker.ts`、`main.ts`、相关测试 | WP5、WP6 | 启动计划单测覆盖空清单、非空清单、失效键、`--with-extensions` / `--no-extensions` | 已完成：8a61529f4 |
+| F15/F16/F14b 更新检查、`--version`、运行期 npm 解析 | 上游检查以 `PI_SKIP_VERSION_CHECK=1` 关闭；fork 检查器查 `@aiwayds/pi-durable-tui`（24 小时节流、缓存、静默失败）；新增 `--version`/`-v`；`/extensions` 重新启用已安装 npm 包解析到 managed 目录。 | `update-check.ts`（新）、`main.ts`、`extensions-manager.ts`、`print-mode-entry.ts`、相关测试 | F14 | 单测覆盖版本优先级、检查节流与重启启用解析 | 已完成：efaa6c5cf |
 | 上游同步相关 | merge v1.10.0 + 类型/事件适配修复 + 上游测试漂移修复 | 全仓 | 无 | 类型与上游测试通过 | 已完成：merge 67463a1c1、类型修复 c1c86ffd（park 槽位 in-flight 跟踪）、上游测试漂移修复 6df18d9fa |
 
 **依赖边补充**：WP2a ↔ WP3 之间有 `createStableToolBridge` 的 `hooks` options 接口边——已通过 `StableToolBridgeOptions.hooks?: Pick<DurableRuntimeSeam, "emitToolCall" | "emitToolResult">`（可选）+ facade 调用点接线解决；WP6 依赖 WP5（清单）与 WP8（print 入口分支），已按此执行。
 
 **执行状态**
 
-1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）→ 第三轮修复（066ad9ea1 / f53355574 / ae623fa2e / bd18b70b0 / a3297872d / 88cc02d39 / 801507821 / 361f0d858 / 914d6469f / 0daf54a5c / ac7371e97）→ 定版前修复（FA4 2d20a0905 / FA5 4c684d02f / F9 60993fbc7 / F10 d810c12c3）与 e2e 修正（35acb7786 / dff678f27）。
+1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）→ 第三轮修复（066ad9ea1 / f53355574 / ae623fa2e / bd18b70b0 / a3297872d / 88cc02d39 / 801507821 / 361f0d858 / 914d6469f / 0daf54a5c / ac7371e97）→ 定版前修复（FA4 2d20a0905 / FA5 4c684d02f / F9 60993fbc7 / F10 d810c12c3）与 e2e 修正（35acb7786 / dff678f27）→ 实跑验证修复（F11 cf641bf5a / F12 e5186ee36 / F13 b0e2f6bc9 / F14 8a61529f4 / F15、F16、F14b efaa6c5cf）。
 2. 进行中：无。
 
 **开工前的只读确认**（不混进实现包）：H2、H4、H5 已完成确认；H3 已在 WP9 确认：`AgentChange.tools` 是整表替换，`setActiveToolsByName` 用整表替换的 `{ remove }` 实现加回（cfe41c28f）。

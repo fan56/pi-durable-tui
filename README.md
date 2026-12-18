@@ -39,6 +39,7 @@ Requirements: **Node ≥ 24** on **macOS or Linux** (arm64 or x64).
 
 ```bash
 npm i -g @aiwayds/pi-durable-tui   # 命令名：pi-durable-tui
+pi-durable-tui --version           # 查看版本（等同 -v）
 ```
 
 也可以从 [Releases](https://github.com/fan56/pi-durable-tui/releases) 下载对应平台的归档：
@@ -72,11 +73,13 @@ Flags 与 `pi` 基本一致，缺少 RPC 模式。
 
 ### 启动时的扩展模式
 
-- **默认**：加载 `~/.pi/agent/settings.json` 里全部扩展包，减去 `/extensions` 记录的禁用清单；没有保存过清单时全量加载，与原版 `pi` 一致。
+- **默认**：加载 `~/.pi/agent/settings.json` 里全部扩展包，减去 `/extensions` 记录的禁用清单；没有保存过清单（或禁用清单为空）时全量加载，加载方式与原版 `pi` 完全一致（交给上游自行发现 settings 包）。禁用清单非空时，启用集的本地目录按路径加载，已安装的 `npm:` 包解析到 `~/.pi/agent/npm/node_modules/<name>`，未安装才回退 `npm:` 源。
 - **`--no-extensions` / `-ne`**：不加载任何 settings 扩展包，也不读取禁用清单（上游语义）。
 - **`--with-extensions`**：忽略禁用清单，全量加载（逃生口）。
 
-`/extensions` 是禁用勾选清单：被勾掉（`[ ]`）的包下次启动不再加载，重新开启的包立即追加并在本次会话生效；清单覆盖 settings 里的本地目录包与 `npm:` 包。旧版 v1 清单（`selected` 允许清单）首次迁移时原文件备份为 `.v1.bak`，按全量加载处理，并在 stderr 打一行提示，需要重新用 `/extensions` 禁用。禁用某个包不会屏蔽它提供的主题。
+`/extensions` 是禁用勾选清单：被勾掉（`[ ]`）的包下次启动不再加载，重新开启的包立即追加并在本次会话生效（已安装的 `npm:` 包同样解析到已安装目录）；清单覆盖 settings 里的本地目录包与 `npm:` 包。旧版 v1 清单（`selected` 允许清单）首次迁移时原文件备份为 `.v1.bak`，按全量加载处理，并在 stderr 打一行提示，需要重新用 `/extensions` 禁用。禁用某个包不会屏蔽它提供的主题。
+
+**更新检查**：启动时对比 npm 上 `@aiwayds/pi-durable-tui` 的最新版本，24 小时最多检查一次（缓存于 `~/.pi/agent/durable-tui-update-check.json`）；有新版时提示 `npm i -g @aiwayds/pi-durable-tui`。包未发布、离线（`PI_OFFLINE`）或网络失败时静默。上游 pi 的更新提示（`Run pi update`）已禁用，避免把用户装回上游 pi。
 
 ### 打印模式
 
@@ -143,6 +146,8 @@ Verified against a real model:
 - 忙时续跑回退会往上下文写入一条模型可见的 `Continue.`（隐藏条目）。
 - `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
 - 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
+- footer 等插件的消息计数口径可能与原版差 1（统计的事件面不同）。
+- 转录里的工具只保留一行审计（`✓/✗/⚡ 工具名 + 参数摘要`），完整输出在 activity 面板显示，模型开始输出回复后 1 秒自动隐藏（既有设计，不是工具输出丢失）。
 
 ## Relationship to upstream
 

@@ -14,11 +14,12 @@ node --import <repo>/packages/coding-agent/src/experimental/source-resolver.ts \
   <repo>/packages/coding-agent/src/experimental/durable-tui/main.ts [flags]
 ```
 
-Flags: `--continue|-c` (attach newest session for cwd) · `--provider P
---model M` · `--no-extensions|-ne` · `--with-extensions` · `-e PATH` (extra
-extension, repeatable) · `-p` / `--mode text|json` (print 模式) · `--list`
-(print recorded sessions) · `-h`. The local launcher (`pi-durable-tui`) runs
-this entry.
+Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
+`--provider P --model M` · `--no-extensions|-ne` · `--with-extensions` ·
+`-e PATH` (extra extension, repeatable) · `-p` / `--mode text|json` (print
+模式) · `--list` (print recorded sessions) · `--version|-v` (print
+`pi-durable-tui <version>` and exit) · `-h`. The local launcher
+(`pi-durable-tui`) runs this entry.
 
 **启动时的三种扩展模式**：默认加载 `~/.pi/agent/settings.json` 中全部扩展包，
 减去 `/extensions` 保存的禁用清单（没保存过清单 = 全量加载，与原版 pi 一致）；
@@ -44,22 +45,28 @@ self-contained mkdir lock — `proper-lockfile` is no longer used).
 
 | file | role |
 | --- | --- |
-| `main.ts` | entry: arg parsing, theme init, `AgentSessionRuntime`, `InteractiveMode` |
-| `durable-agent-session.ts` | the facade: real `AgentSession` (in-memory SessionManager, engine never runs) + durable reroutes; closes the six host-surface gaps (ticket 009 resolution 6) |
+| `main.ts` | entry: arg parsing, theme init, `AgentSessionRuntime`, `InteractiveMode` (wraps it to run the fork update check) |
+| `durable-agent-session.ts` | the facade: real `AgentSession` (in-memory SessionManager, engine never runs) + durable reroutes; closes the six host-surface gaps (ticket 009 resolution 6); attaches the carrier session file identity |
+| `durable-runtime-seam.ts` | 扩展 API 到 durable 引擎的 `DurableRuntimeSeam` 契约（仅类型） |
 | `headless-session.ts` | the externally-driven headless session contract: the single typed place reaching AgentSession private seams (ticket 009 resolution 7) |
+| `harness-setup.ts` | durable Harness wiring: coding registry, execution envs, model/settings resolution (moved from the removed upstream experimental durable dir) |
 | `event-adapter.ts` | durable `AgentEvent` → pi-agent-core `AgentEvent`; folds streamed deltas, buffers tool output, normalizes string user content, drops positional system messages |
 | `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified |
 | `transcript-rebuild.ts` | durable active entries → `SessionManager` entry chain, so `--continue` renders history |
 | `session-location.ts` | session directories + locks under the isolated p1 root |
+| `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
 | `session-meta.ts` | `session.json` sidecars: identity, `/name` persistence, `--list` |
+| `session-guard.ts` | cancels unsupported session switches / forks / tree navigation before the runtime tears the live session down |
 | `sessions-extension.ts` | v0.4: the `/sessions` picker — lists sidecars, excludes the current session, pre-validates the target's lock, switches through a carrier path the runtime factory resolves |
-| `extensions-manager.ts` | v0.5: the `/extensions` picker — toggle-and-save the startup extension set; appends new picks to the live loader and reloads |
+| `extensions-manager.ts` | v0.5: the `/extensions` picker — toggle-and-save the startup extension set; appends new picks to the live loader and reloads (installed npm packages resolve to their managed directory) |
 | `activity-panel.ts` | v0.7: the activity panel — one viewport above the editor alternating live model thinking (🧠) and live tool output (🔧 + elapsed), auto-hiding on settle; ships always-on with the entry |
-| `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions` |
-| `durable-runtime-seam.ts` | 扩展 API 到 durable 引擎的 `DurableRuntimeSeam` 契约（仅类型） |
+| `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions`; `resolveExtensionBootPlan` decides upstream discovery vs. explicit enabled paths |
+| `prompt.ts` | durable prompt extension: system prompt sections and context files (moved from the removed upstream experimental durable dir) |
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
+| `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
 | `print-mode-entry.ts` | print 模式参数解析与 `runPrintMode` 入口 |
+| `update-check.ts` | fork update check against `@aiwayds/pi-durable-tui` on npm (24h throttle, cache in the agent dir, silent failures) |
 
 Tests: `packages/coding-agent/test/durable-tui-*.test.ts` (vitest).
 Typecheck: 仓库根 `npx tsc --noEmit`。
