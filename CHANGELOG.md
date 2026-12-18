@@ -98,6 +98,24 @@ each release archive as `UPSTREAM-CHANGELOG.md`.
   submission identity.
 - **Aborted runs skip `agent_before_settle`** and settle directly, matching
   upstream behavior.
+- **`tool_result` handlers receive a mutable copy of the model arguments.**
+  The `input` handed to the extension event is deep-copied before dispatch, so
+  an extension can rewrite it in place without touching the deep-frozen
+  durable record (`914d6469f`).
+- **Prompts typed right after launch are no longer treated as history.** The
+  event adapter's baseline now comes from the transcript snapshot taken when
+  the session is created (`2d20a0905`), so a prompt committed before the first
+  watch frame renders in the UI, lands in the session branch as a user message,
+  and is included by `/compact` instead of reporting "Nothing to compact".
+- **A run that ends before the first watch frame is replayed.** Entries outside
+  the baseline are re-emitted as a complete finished turn (`4c684d02f`), so the
+  reply is not dropped and `prompt()` returns once the run settles instead of
+  waiting out the timeout.
+- **`/tree` is now refused with a notice** and stays in the current session,
+  pointing at `/sessions` or `/new` for branching (`60993fbc7`).
+- **Fast tool calls no longer show truncated arguments in the live audit row.**
+  Streamed tool blocks are closed with the full arguments from the committed
+  entry (`d810c12c3`).
 
 ### Known differences and not in this release
 

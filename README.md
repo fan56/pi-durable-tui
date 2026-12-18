@@ -125,7 +125,7 @@ Verified against a real model:
 
 ## Not wired（按当前阶段的设计）
 
-- `/fork` 与 `/tree` —— durable 没有会话内分支树；用 `/sessions` 切换已有会话、`/new` 开新会话代替。
+- `/fork` 与 `/tree` —— durable 没有会话内分支树；两者都会被守卫拒绝并提示，留在当前会话；用 `/sessions` 切换已有会话、`/new` 开新会话代替。
 - `/import` —— 尚未接线。
 - `/resume` 打开普通 JSONL 会话 —— 明确拒绝，改用 `/sessions` 选择 durable 会话。
 - `rpc` 模式。

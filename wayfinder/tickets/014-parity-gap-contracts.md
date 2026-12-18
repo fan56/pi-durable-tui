@@ -234,6 +234,15 @@ interface DurableRuntimeSeam {
 - 非引导（bootstrap 基线之后）的增量视图里，`pi.user` 用户条目即使早于 run 宣布也成对发 `message_start`/`message_end`（每条一次）；先到的用户消息暂存，run 在后续 view 宣布时并入本轮 `runMessages`（361f0d858、bd18b70b0、0daf54a5c）。
 - 对外消息、partial 与 custom-message payload 一律深拷贝（`cloneValue`）：durable 记录深冻结，直接交给 TUI 会在赋值（如 `/compact` 失败路径写 `errorMessage`）时崩溃（bd18b70b0）。
 
+**event-adapter 的基线与首帧补发（2d20a0905 / 4c684d02f）**
+
+- **基线来源**：`baselineEntryIds` 与水位线 `baselineThroughEntryId` 取自创建会话时的 `context().entries` 快照（facade 把快照的条目 id 列表与其数值最大 id 传给 `DurableEventAdapter`）；transcript rebuild 复用同一份快照。首帧里基线之外的条目一律按新条目处理——不再把首帧整体当历史——因此首帧到达前提交的 prompt 照样发出用户消息事件对、落到会话分支并能被 `/compact`。水位线覆盖快照里有、但活动转录视图因压缩而省略的历史条目。
+- **首帧到达时运行已结束**：若首帧里基线之外有条目携带 assistant / tool-result 消息，而 `pi.live.run` 已不存在，adapter 按完整已结束回合补发：一次 `agent_start`、各条目的成对 `message_start` / `message_end`（`pi.tool-result` 也成对发 `message_start` / `message_end`），以及一次 `agent_end`（回合在 `agent_end` 前经 `turn_end` 关闭，`turnMessage` 不残留）。facade 收到 `agent_end` 后立即结算运行状态，不再等 `waitForRunSettled` 的 5 秒超时。
+
+**会话守卫（session-guard.ts，60993fbc7）**
+
+- `session_before_tree` 现在会被取消并提示 `TREE_UNSUPPORTED_NOTICE`（「tree navigation is not supported — branch with /sessions or /new instead (staying in the current session)」），与 fork 守卫（`session_before_fork` 的 `FORK_UNSUPPORTED_NOTICE`）同风格；`/tree` 不再有机会在 durable 上下文上失步。
+
 **`pi.appendEntry`（`tui.custom-entry`）**
 
 - 顺序写死：先同步 `sessionManager.appendCustomEntry` + 发 `entry_appended`，再异步写 durable（orchestrator 在 `pi.appendEntry` 之后同步读 `getBranch().at(-1)`，handoff.ts:185-186）；durable 写失败只走 `runner.emitError` 上报（headless-session.ts:157-168）。
@@ -363,13 +372,19 @@ interface DurableRuntimeSeam {
 | R3-10 适配器只映射消息类条目 | 适配器只映射消息类条目，压缩摘要不再当用户消息，早到的用户消息并入本轮 `runMessages`。 | `event-adapter.ts`、相关测试 | R3-04 | 单测覆盖压缩摘要与早到用户消息 | 已完成：0daf54a5c |
 | R3-11 第三轮 facade 评审修复 | abort 跳过 `agent_before_settle`、空闲准备重入检测与 30s 超时、忙时 custom-message 不进文本镜像、模型未选择在 `before_agent_start` 前抛出。 | `durable-agent-session.ts`、相关测试 | R3-06 | 单测覆盖 abort 跳过边界、重入/超时、镜像与模型预检 | 已完成：ac7371e97 |
 | T3a npm 打包 | release workflow、打包脚本与 package 模板 | `.github/workflows/durable-tui-release.yml`、`scripts/build-durable-tui-release.sh`、`scripts/durable-tui-package.json.template` | 无 | release tarball 可构建 | 已完成：454c38cb1 |
+| FA4 基线时机 | 事件适配器基线 `baselineEntryIds` 与水位线 `baselineThroughEntryId` 取自创建会话时的 `context().entries` 快照（transcript rebuild 复用同一快照）；首帧里基线之外的条目按新条目处理，启动后立刻输入的 prompt 不再被当成历史。 | `event-adapter.ts`、`durable-agent-session.ts`、相关测试 | 无 | 单测覆盖延迟首帧的 prompt 显示、分支持久化与 `/compact` | 已完成：2d20a0905 |
+| FA5 首帧晚于运行结束 | 首帧到达时运行已结束：补发 `agent_start`、成对的 `message_start` / `message_end`（含 `pi.tool-result`）与一次 `agent_end`（回合经 `turn_end` 关闭，不残留 `turnMessage`）；facade 随 `agent_end` 立即结算，不再卡到 `waitForRunSettled` 超时。 | `event-adapter.ts`、相关测试 | FA4 | 单测覆盖已结束首帧补发与后续实时 run | 已完成：4c684d02f |
+| F9 `/tree` 守卫 | `session-guard.ts` 新增 `session_before_tree`：取消并提示 `TREE_UNSUPPORTED_NOTICE`，引导用 `/sessions` 或 `/new` 分支，与 fork 守卫同风格。 | `session-guard.ts`、`test/durable-tui-session-guard.test.ts` | 无 | 单测覆盖 `/tree` 取消与提示 | 已完成：60993fbc7 |
+| F10 流式工具参数收尾 | 流式分片用已提交条目的完整参数收尾，修复快速工具调用时实时审计行参数被截断。 | `event-adapter.ts`、相关测试 | 无 | 单测覆盖快速工具调用的参数完整性 | 已完成：d810c12c3 |
+| e2e 时序修正 | 新增 `tui_wait_idle` 等回合真正结束再发 `/compact` / `/new` / `/sessions` 与思考档位切换；compact 改为断言模型产物记号，killu / abort / queue 匹配活动面板工具行。 | `e2e/durable-tui/run.sh`、`e2e/durable-tui/README.md` | 无 | e2e 脚本时序稳定 | 已完成：35acb7786 |
+| e2e lockloss 脚本修复 | `tui_dead` 使用传入的 tmux 名 `$1`，不再读取未设置的 `$name`，修复 lockloss 场景的存活检测。 | `e2e/durable-tui/run.sh` | e2e 时序修正 | lockloss 场景存活检测可用 | 已完成：dff678f27 |
 | 上游同步相关 | merge v1.10.0 + 类型/事件适配修复 + 上游测试漂移修复 | 全仓 | 无 | 类型与上游测试通过 | 已完成：merge 67463a1c1、类型修复 c1c86ffd（park 槽位 in-flight 跟踪）、上游测试漂移修复 6df18d9fa |
 
 **依赖边补充**：WP2a ↔ WP3 之间有 `createStableToolBridge` 的 `hooks` options 接口边——已通过 `StableToolBridgeOptions.hooks?: Pick<DurableRuntimeSeam, "emitToolCall" | "emitToolResult">`（可选）+ facade 调用点接线解决；WP6 依赖 WP5（清单）与 WP8（print 入口分支），已按此执行。
 
 **执行状态**
 
-1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）→ 第三轮修复（066ad9ea1 / f53355574 / ae623fa2e / bd18b70b0 / a3297872d / 88cc02d39 / 801507821 / 361f0d858 / 914d6469f / 0daf54a5c / ac7371e97）。
+1. 已完成：WP1（5aed70f18）→ WP2a-1（f40a01cbf）/ WP2b（f9b881032）/ WP3（51027483f、46de46a44）/ WP4（7e47d9bab）/ WP5（651e706ae）/ WP7（13a14bcd9）/ WP8（feb1911f9）→ WP6（9df09df5e）/ WP6b（755a954c4）→ WP10a（695bc7b26）→ T3a（454c38cb1）→ WP2a-2（a656a4555 + b9f00cfc5）/ WP10b（a656a4555）/ WP9（12489bc22 + cfe41c28f）/ WP11（1d6483a4b + 037f68f70）→ 修复轮 F1a（b9f00cfc5）/ F1b（cfe41c28f）/ F1c（8bee7cb47）/ F2（364b653a4）/ F3（489ed9767）→ 第三轮修复（066ad9ea1 / f53355574 / ae623fa2e / bd18b70b0 / a3297872d / 88cc02d39 / 801507821 / 361f0d858 / 914d6469f / 0daf54a5c / ac7371e97）→ 定版前修复（FA4 2d20a0905 / FA5 4c684d02f / F9 60993fbc7 / F10 d810c12c3）与 e2e 修正（35acb7786 / dff678f27）。
 2. 进行中：无。
 
 **开工前的只读确认**（不混进实现包）：H2、H4、H5 已完成确认；H3 已在 WP9 确认：`AgentChange.tools` 是整表替换，`setActiveToolsByName` 用整表替换的 `{ remove }` 实现加回（cfe41c28f）。
@@ -378,7 +393,7 @@ interface DurableRuntimeSeam {
 
 | 项 | 理由 / 下一步 |
 | --- | --- |
-| `/fork`、`/tree`、import | durable 的 fork 是另一个 store 里的新会话，跨 store 映射要单独设计；下一步设计票 016 |
+| `/fork`、`/tree`、import | durable 的 fork 是另一个 store 里的新会话，跨 store 映射要单独设计；下一步设计票 016。`/fork` 与 `/tree` 目前由 `session-guard.ts` 的 `session_before_fork` / `session_before_tree` 守卫取消并提示（`/tree` 见 60993fbc7），留在当前会话 |
 | `/resume`（stable JSONL） | 同设计票 016；durable 会话的切换已由 `/sessions` 与 `--session` 覆盖 |
 | rpc 模式 | 需要先把 facade 的会话切换语义对齐 rpc 协议，范围大于一轮；下一步设计票 017 |
 | MCP 完整 codemode 语义 / 非 direct 曝光 | 依赖 durable 的 tool-search 与 codemode 命名空间；且本轮未复核原结论（未验证）；下一步设计票 018 |
