@@ -405,4 +405,35 @@ describe("tool bridge exposure handling", () => {
 			errorSpy.mockRestore();
 		}
 	});
+
+	test("does not mirror hidden-exposure tools", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge([
+				{
+					name: "mcp__server__hidden_tool",
+					description: "disabled/demoted tool",
+					parameters: { type: "object" },
+					exposure: "hidden",
+					execute: async () => ({ content: [] }),
+				},
+				{
+					name: "mcp__server__codemode_tool",
+					description: "codemode tool",
+					parameters: { type: "object" },
+					exposure: "codemode",
+					execute: async () => ({ content: [] }),
+				},
+			]);
+
+			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__server__codemode_tool"]);
+			expect(bridge.knownToolNames.has("mcp__server__hidden_tool")).toBe(false);
+			// The degraded-mapping count excludes hidden tools.
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			const line = errorSpy.mock.calls[0]?.map(String).join(" ") ?? "";
+			expect(line).toContain("1 non-direct");
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
 });

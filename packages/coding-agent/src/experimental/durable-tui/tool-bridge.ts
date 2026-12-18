@@ -8,15 +8,16 @@
 // unmodified on the durable backend — the user's v0.2 direction: reuse stable
 // MCP, support only pi-powerline-footer otherwise.
 //
-// Known difference / trade-off: tools with non-`direct` exposure (`codemode`,
-// `deferred`, `model-only`, `hidden`) are also mirrored and registered as
-// `direct`, because durable has no codemode/tool-search exposure model yet.
-// They reach the model directly instead of on demand, so prompts grow; full
-// exposure semantics are deferred. One degraded-mapping notice is printed to
-// stderr per bridge when such tools are mirrored.
+// Known difference / trade-off: tools with `codemode`, `deferred`, or
+// `model-only` exposure are also mirrored and registered as `direct`, because
+// durable has no codemode/tool-search exposure model yet. They reach the model
+// directly instead of on demand, so prompts grow; full exposure semantics are
+// deferred. `hidden` tools are skipped — hidden means disabled/demoted and
+// must stay unreachable in durable too. One degraded-mapping notice is printed
+// to stderr per bridge when non-direct tools are mirrored (hidden excluded).
 //
 // Mirrored surface: tools from `builtin:mcp` (however it was loaded) and
-// file-loaded extensions, regardless of exposure. Excluded: stable base tools
+// file-loaded extensions, except `hidden` exposure. Excluded: stable base tools
 // (their durable counterparts live in CodingTools; a same-name mirror would
 // shadow them because later installs win) and other builtin extensions
 // (codemode, tool-search, llama.cpp need the full stable ExtensionToolContext,
@@ -258,9 +259,10 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		},
 		sync(): void {
 			try {
-				// Mirror every configured tool, whatever its exposure: non-direct
+				// Mirror configured tools except hidden ones: codemode/deferred/model-only
 				// tools (MCP's codemode default, extension-declared codemode) are
-				// registered as direct as a documented degraded mapping.
+				// registered as direct as a documented degraded mapping. Hidden means
+				// disabled/demoted and must stay unreachable.
 				const infos = session.getAllTools();
 				// Never shadow a tool another durable extension already owns.
 				const occupied = new Set(
@@ -274,6 +276,7 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				knownToolNames = new Set();
 				let nonDirectCount = 0;
 				for (const info of infos) {
+					if (info.exposure === "hidden") continue;
 					const name = info.name;
 					knownToolNames.add(name);
 					if (!shouldBridge(name, info.sourceInfo.path)) continue;
