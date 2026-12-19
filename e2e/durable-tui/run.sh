@@ -1615,15 +1615,21 @@ imagepaste_clip_backup() {
 
 # imagepaste_clip_restore <dir> — put the saved flavors back (PNG preferred).
 # Returns non-zero when the restore failed so the caller can keep the backup.
-# An originally-empty clipboard is left empty: writing "" would leave a
-# zero-length string flavor behind, which the gate would then treat as
-# "other content" and SKIP the next run.
+# An originally-empty clipboard is restored to empty by really clearing the
+# pasteboard (NSPasteboard clearContents) — writing "" would leave a zero-length
+# string flavor behind, and writing nothing would leave the scenario's fixture
+# image in the clipboard. The pasteboard clear also erases a zero-length string
+# flavor an original clipboard might have carried (indistinguishable from empty
+# in the backup), which the gate's FULL verdict would have required E2E_CLIPBOARD
+# for anyway.
 imagepaste_clip_restore() {
 	local dir="$1" rc=0
 	if [ -s "$dir/clipboard.png" ]; then
 		osascript -e "set the clipboard to (read (POSIX file \"$dir/clipboard.png\") as «class PNGf»)" >/dev/null 2>&1 || rc=1
 	elif [ -s "$dir/clipboard-text.txt" ]; then
 		pbcopy <"$dir/clipboard-text.txt" 2>/dev/null || rc=1
+	else
+		osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.clearContents' >/dev/null 2>&1 || rc=1
 	fi
 	return "$rc"
 }
