@@ -20,12 +20,13 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "../../core/extensions/types.ts";
 import { clearPendingSwitch, setPendingSwitch } from "./session-import-seam.ts";
 import type { DurableTuiCurrentSession, DurableTuiSeam, ForkPlan, SeedAgentConfig } from "./session-import-types.ts";
 import { planStockImport } from "./session-import-wiring.ts";
 import { normalizeSessionCwd, tuiSessionsRoot } from "./session-location.ts";
 import { findImportedByHash } from "./session-meta.ts";
+import { FATAL_SWITCH_TEARDOWN_ERROR_CODE, reportFatalSwitchTeardown } from "./session-switch-host.ts";
 import { durableIdFromCarrierPath } from "./sessions-extension.ts";
 
 export const FORK_UNAVAILABLE_NOTICE =
@@ -42,6 +43,12 @@ export const TREE_FORK_ROLLED_BACK_NOTICE =
 	"durable-tui: tree navigation failed — staying in the current session (see the fork warning above)";
 export const TREE_ENTRY_NOT_FOUND_NOTICE =
 	"durable-tui: cannot navigate — that message is not in the current session; open /tree again and pick a listed message (staying in the current session)";
+// Upstream wording (AgentSession.navigateTree's in-flight guards), extended
+// with the staying note so the user knows the session is untouched.
+export const TREE_STREAMING_NOTICE =
+	"durable-tui: wait for the current response to finish before navigating the session tree (staying in the current session)";
+export const TREE_COMPACTING_NOTICE =
+	"durable-tui: wait for the current compaction or tree navigation to finish before navigating the session tree (staying in the current session)";
 export const RESUME_IMPORT_CONFIRM_TITLE = "Import stock session";
 export const RESUME_IMPORT_CONFIRM_MESSAGE =
 	"This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.";
@@ -91,32 +98,62 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("session_before_tree", async (event, ctx) => {
 		awaitingMissingCwdRetry = undefined;
-		const host = durableSeam()?.forkHost;
-		if (host?.forkAndSwitch === undefined || host?.treePositionFor === undefined) {
-			notify(ctx, TREE_UNSUPPORTED_NOTICE);
-			return { cancel: true };
-		}
-		// The durable log has no in-session branches, so the upstream in-place
-		// checkout is approximated by forking a new durable session at the
-		// selected entry and switching to it (§4.3). The fork reuses /fork's
-		// flow: the runtime emits session_before_fork, this extension registers
-		// the one-shot fork token there, and the factory consumes it on
-		// reason "fork" — failures roll back to the original session through
-		// the factory's fail-soft path.
+		// Capture the UI capabilities BEFORE any switch: forkAndSwitch tears the
+		// live session down (runtime teardownCurrent → dispose →
+		// extensionRunner.invalidate), after which every ctx getter throws
+		// stale-context — even `ctx.hasUI` would blow up this handler, the
+		// runner would swallow the error as extension_error, and navigateTree
+		// would keep running on the disposed session. The captured ui object
+		// keeps working across the switch: its methods close over the
+		// persistent TUI, which survives the session replacement.
+		const hasUI = ctx.hasUI;
+		const ui = hasUI ? ctx.ui : undefined;
 		try {
+			const host = durableSeam()?.forkHost;
+			if (host?.forkAndSwitch === undefined || host?.treePositionFor === undefined) {
+				deferredNotify(hasUI, ui, TREE_UNSUPPORTED_NOTICE);
+				return { cancel: true };
+			}
+			// The durable proxy binds navigateTree to the raw AgentSession, so
+			// navigateTree's own in-flight guards read the raw session's
+			// isStreaming/isCompacting and miss a durable runState run. Gate it
+			// here with upstream's wording instead of forking mid-run.
+			const session = durableSeam()?.session as { isStreaming?: unknown; isCompacting?: unknown } | undefined;
+			if (session?.isStreaming === true) {
+				deferredNotify(hasUI, ui, TREE_STREAMING_NOTICE);
+				return { cancel: true };
+			}
+			if (session?.isCompacting === true) {
+				deferredNotify(hasUI, ui, TREE_COMPACTING_NOTICE);
+				return { cancel: true };
+			}
+			// The durable log has no in-session branches, so the upstream in-place
+			// checkout is approximated by forking a new durable session at the
+			// selected entry and switching to it (§4.3). The fork reuses /fork's
+			// flow: the runtime emits session_before_fork, this extension registers
+			// the one-shot fork token there, and the factory consumes it on
+			// reason "fork" — failures roll back to the original session through
+			// the factory's fail-soft path.
 			const position = await host.treePositionFor(event.preparation.targetId);
 			const outcome = await host.forkAndSwitch(event.preparation.targetId, position);
 			if (outcome.switched) {
 				// Upstream /tree behavior: a selected user message prefills an empty
 				// editor with its text (the message itself stays out of the context).
-				if (ctx.hasUI && outcome.editorText !== undefined && ctx.ui.getEditorText().trim() === "") {
-					ctx.ui.setEditorText(outcome.editorText);
+				// Runs through the captured ui — the fresh ctx is already stale here.
+				// A failing prefill must not misreport the switch as failed: log it
+				// and keep the success notice.
+				try {
+					if (ui !== undefined && outcome.editorText !== undefined && ui.getEditorText().trim() === "") {
+						ui.setEditorText(outcome.editorText);
+					}
+				} catch (prefillError) {
+					console.error("[durable-tui] tree editor prefill failed:", prefillError);
 				}
 				// Approximation notice: upstream /tree truncates in place, here the
 				// user has entered a new session and the original is intact.
-				notify(ctx, TREE_FORKED_NOTICE, "info");
+				deferredNotify(hasUI, ui, TREE_FORKED_NOTICE, "info");
 			} else if (outcome.rolledBack === true) {
-				notify(ctx, TREE_FORK_ROLLED_BACK_NOTICE);
+				deferredNotify(hasUI, ui, TREE_FORK_ROLLED_BACK_NOTICE);
 			} else {
 				// The fork guard refused and already notified the reason; leave the
 				// seam empty so no token leaks into a later switch.
@@ -124,11 +161,22 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 			}
 		} catch (error) {
 			clearPendingSwitch();
-			notify(ctx, treeFailureNotice(error));
+			if (errorCode(error) === FATAL_SWITCH_TEARDOWN_ERROR_CODE) {
+				// Both the switch and the fallback restore failed: there is no live
+				// session left to stay in. Surface the fatal guidance through the
+				// entry's finisher (stops the TUI, prints recovery steps, exits
+				// non-zero); this handler still returns cancel below so the
+				// disposed session is never driven further.
+				reportFatalSwitchTeardown(error instanceof Error ? error.message : String(error));
+				return { cancel: true };
+			}
+			deferredNotify(hasUI, ui, treeFailureNotice(error));
 		}
-		// Cancel in every case: the default in-place checkout/reloadSession must
-		// not run on top of the durable log. Upstream shows "Navigation cancelled"
-		// for this — the known wart of the approximation (§4.3).
+		// Cancel in every case (the try/catch above keeps this reachable even
+		// when post-switch UI work throws): the default in-place
+		// checkout/reloadSession must not run on top of the durable log. Upstream
+		// shows "Navigation cancelled" for this — the known wart of the
+		// approximation (§4.3).
 		return { cancel: true };
 	});
 	pi.on("session_before_switch", async (event, ctx) => {
@@ -264,6 +312,41 @@ function effectiveCwdOf(sourceCwd: string, ctxCwd: string): string {
 function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {
 	if (ctx.hasUI) ctx.ui.notify(message, type);
 	else console.error(message);
+}
+
+/** UI capabilities captured from a ctx before the session it belongs to is torn down. */
+type CapturedUi = { hasUI: boolean; ui: ExtensionUIContext | undefined };
+
+function notifyUi(captured: CapturedUi, message: string, type: "info" | "warning" | "error" = "warning"): void {
+	if (captured.hasUI && captured.ui !== undefined) captured.ui.notify(message, type);
+	else console.error(message);
+}
+
+/**
+ * Send a tree-handler notice on the NEXT macrotask.
+ *
+ * navigateTree's caller writes "Navigation cancelled" into the status line
+ * right after this handler resolves ({ cancel: true }), which wipes a notice
+ * sent synchronously. Deferring lands our message after that overwrite, so
+ * the durable-tui notice is what stays on screen. Errors (the captured ui is
+ * the live TUI across the switch, but stay defensive) must not escape the
+ * handler — a thrown deferred callback would only surface as an unhandled
+ * rejection, never lose the cancel.
+ */
+function deferredNotify(
+	hasUI: boolean,
+	ui: ExtensionUIContext | undefined,
+	message: string,
+	type: "info" | "warning" | "error" = "warning",
+): void {
+	const captured: CapturedUi = { hasUI, ui };
+	setTimeout(() => {
+		try {
+			notifyUi(captured, message, type);
+		} catch (error) {
+			console.error("[durable-tui] tree notice failed:", error);
+		}
+	}, 0);
 }
 
 function durableSeam(): Partial<DurableTuiSeam> | undefined {
