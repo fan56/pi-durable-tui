@@ -82,6 +82,49 @@ function setupForkHost(
 	return { current, forkHost };
 }
 
+const TREE_NEW_SESSION_ID = "1794385047178-29d86d9f-d724-4a65-9307-b397f4446938";
+
+/** Mount a fork host with the /tree switch deps and a movable location id. */
+function setupTreeHost(
+	entries: EntryRecord[],
+	sessionIds: ReadonlyMap<string, EntryId>,
+	options: {
+		fork?: (entryId: string, position: "before" | "at") => Promise<{ cancelled: boolean; selectedText?: string }>;
+		switchTo?: (entryId: string, position: "before" | "at") => void;
+		session?: AgentSession;
+	} = {},
+) {
+	let currentLocationId = SESSION_ID;
+	const current: DurableTuiCurrentSession = {
+		locationId: SESSION_ID,
+		cwd: CWD,
+		session: options.session ?? ({} as AgentSession),
+		close: vi.fn(async () => undefined),
+		activeEntries: vi.fn(async () => entries),
+		durableEntryIdFor: vi.fn((sessionEntryId: string) => sessionIds.get(sessionEntryId)),
+		agentConfig: vi.fn(async () => FORK_SEED_AGENT),
+	};
+	const fork = options.fork ?? (async () => ({ cancelled: false as boolean }));
+	const forkHost = createDurableForkHost(() => currentLocationId, {
+		fork: async (entryId, position) => {
+			const result = await fork(entryId, position);
+			if (!result.cancelled) {
+				if (options.switchTo !== undefined) options.switchTo(entryId, position);
+				else currentLocationId = TREE_NEW_SESSION_ID;
+			}
+			return result;
+		},
+	});
+	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
+	return {
+		current,
+		forkHost,
+		setLocationId: (locationId: string) => {
+			currentLocationId = locationId;
+		},
+	};
+}
+
 function sessionWithBranch(branch: readonly { id: string; parentId?: string }[]): AgentSession {
 	const byId = new Map(branch.map((entry) => [entry.id, entry]));
 	return {
@@ -248,5 +291,100 @@ describe("durable-tui fork host entry id translation", () => {
 
 		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "before" });
 		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user"]);
+	});
+});
+
+describe("durable-tui fork host /tree approximation", () => {
+	test("treePositionFor resolves user entries to a before cut", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		const { forkHost } = setupTreeHost(view(), sessionIds);
+
+		await expect(forkHost.treePositionFor?.("session-11")).resolves.toBe("before");
+	});
+
+	test("treePositionFor resolves assistant and unknown entries to an at cut", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-12", 12 as EntryId]]);
+		const { forkHost } = setupTreeHost(view(), sessionIds);
+
+		await expect(forkHost.treePositionFor?.("session-12")).resolves.toBe("at");
+		// Unmapped id: the forkAndSwitch pre-validation surfaces entryNotFound;
+		// the position default stays "at".
+		await expect(forkHost.treePositionFor?.("session-unknown")).resolves.toBe("at");
+	});
+
+	test("treePositionFor resolves an unmapped leaf through its nearest user ancestor to at", async () => {
+		const sessionIds = new Map<string, EntryId>([
+			["session-8", 8 as EntryId],
+			["session-11", 11 as EntryId],
+		]);
+		const session = sessionWithBranch([
+			{ id: "session-8", parentId: "session-root" },
+			{ id: "session-11", parentId: "session-8" },
+			{ id: "session-model", parentId: "session-11" },
+		]);
+		const { forkHost } = setupTreeHost(view(), sessionIds, { session });
+
+		// Upstream treats model/thinking selections as plain cut points: the
+		// context keeps the user ancestor, so only a DIRECTLY selected user
+		// message takes "before"; the ancestor walk cuts "at".
+		await expect(forkHost.treePositionFor?.("session-model")).resolves.toBe("at");
+	});
+
+	test("forkAndSwitch forks before a user message and returns the editor prefill text", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		const fork = vi.fn(async () => ({ cancelled: false, selectedText: "third question" }));
+		const { forkHost } = setupTreeHost(view(), sessionIds, { fork });
+
+		const outcome = await forkHost.forkAndSwitch?.("session-11", "before");
+
+		expect(fork).toHaveBeenCalledTimes(1);
+		expect(fork).toHaveBeenCalledWith("session-11", "before");
+		expect(outcome).toEqual({ switched: true, editorText: "third question" });
+	});
+
+	test("forkAndSwitch reports a rollback when the location does not change", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		const fork = vi.fn(async () => ({ cancelled: false, selectedText: "third question" }));
+		// No-op switchTo: the factory restored the previous session after a
+		// post-teardown failure.
+		const { forkHost } = setupTreeHost(view(), sessionIds, { fork, switchTo: () => {} });
+
+		const outcome = await forkHost.forkAndSwitch?.("session-11", "before");
+
+		expect(fork).toHaveBeenCalledTimes(1);
+		expect(outcome).toEqual({ switched: false, rolledBack: true });
+	});
+
+	test("forkAndSwitch reports a refused fork without a rollback flag", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		const fork = vi.fn(async () => ({ cancelled: true }));
+		const { forkHost } = setupTreeHost(view(), sessionIds, { fork });
+
+		const outcome = await forkHost.forkAndSwitch?.("session-11", "before");
+
+		expect(fork).toHaveBeenCalledTimes(1);
+		expect(outcome).toEqual({ switched: false });
+	});
+
+	test("forkAndSwitch refuses an unknown entry before calling the runtime fork", async () => {
+		const sessionIds = new Map<string, EntryId>();
+		const fork = vi.fn(async () => ({ cancelled: false }));
+		const { forkHost } = setupTreeHost(view(), sessionIds, { fork });
+
+		await expect(forkHost.forkAndSwitch?.("session-unknown", "at")).rejects.toMatchObject({
+			code: "entryNotFound",
+		});
+		expect(fork).not.toHaveBeenCalled();
+	});
+
+	test("forkAndSwitch refuses before the runtime exists", async () => {
+		const sessionIds = new Map<string, EntryId>([["session-11", 11 as EntryId]]);
+		// setupForkHost mounts the host without /tree switch deps — the state
+		// before main() assigns the runtime fork.
+		const { forkHost } = setupForkHost(view(), sessionIds);
+
+		await expect(forkHost.forkAndSwitch?.("session-11", "before")).rejects.toMatchObject({
+			code: "currentUnavailable",
+		});
 	});
 });

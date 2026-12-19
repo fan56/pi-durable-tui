@@ -215,14 +215,44 @@ export type PendingSwitch =
 	  }
 	| { kind: "fork"; plan: ForkPlan; seedAgent?: SeedAgentConfig };
 
+/**
+ * Outcome of the /tree fork-and-switch approximation (§4.3). `switched` is
+ * decided by the location id actually installed after the fork: the runtime
+ * factory's fail-soft rollback restores the previous location, so a soft
+ * failure reports `switched: false, rolledBack: true` instead of a throw.
+ */
+export interface TreeForkSwitchResult {
+	switched: boolean;
+	/** The fork failed after teardown and the previous session was restored. */
+	rolledBack?: boolean;
+	/** Prefill text for the editor (upstream /tree behavior for user messages). */
+	editorText?: string;
+}
+
+/** Dependencies main.ts injects for /tree's fork-and-switch (§4.3). */
+export interface TreeForkSwitchDeps {
+	/**
+	 * Upstream runtime fork. Reusing /fork's flow means the one-shot fork token
+	 * is registered by the `session_before_fork` guard and consumed by the
+	 * runtime factory on `reason: "fork"` — the same path as /fork (§4.0.1).
+	 */
+	fork?(entryId: string, position: ForkPosition): Promise<{ cancelled: boolean; selectedText?: string }>;
+}
+
 /** Fork host mounted on the seam (§4.0.2). */
 export interface DurableTuiForkHost {
 	/** Build a fork plan before teardown; throws on any failure. */
 	planFork(entryId: string, position: ForkPosition): Promise<ForkPlan>;
 	/** Current session directory id, recorded as the fork's parent id. */
 	readonly currentLocationId: string;
-	/** /tree approximation phase 2: fork and switch. derived: not spelled out in ticket 016. */
-	forkAndSwitch?(entryId: string, position: ForkPosition): Promise<void>;
+	/**
+	 * /tree approximation: resolve the fork position from the durable entry
+	 * kind — user messages fork before themselves (upstream moves the leaf to
+	 * the parent and prefills the editor), every other entry becomes the cut.
+	 */
+	treePositionFor?(entryId: string): Promise<ForkPosition>;
+	/** /tree approximation phase 2: fork at the entry and switch (§4.3). */
+	forkAndSwitch?(entryId: string, position: ForkPosition): Promise<TreeForkSwitchResult>;
 }
 
 /** Token store on the seam, backed by session-import-seam.ts (WP6a). */

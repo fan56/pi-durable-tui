@@ -10,7 +10,13 @@
 //   - a missing target path is an /import copy (upstream creates it after the
 //     event), registered as an import token;
 //   - /fork and /clone build a plan through the mounted fork host, then
-//     register a fork token.
+//     register a fork token;
+//   - /tree is approximated (§4.3 phase 2): the handler resolves the fork
+//     position from the durable entry kind and drives forkAndSwitch, which
+//     runs the upstream runtime fork — the session_before_fork token path —
+//     so the switch consumes the one-shot token on the same factory branch as
+//     /fork. The event is always cancelled to block the upstream in-place
+//     checkout, which cannot work on the append-only durable log.
 
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -30,6 +36,12 @@ export const FORK_BEFORE_NOT_USER_NOTICE =
 	"durable-tui: cannot fork before that entry — /fork only branches before user messages; pick a user message, or use /clone to branch at the current leaf (staying in the current session)";
 export const TREE_UNSUPPORTED_NOTICE =
 	"durable-tui: tree navigation is not supported — use /fork to branch from a message, or /new for a fresh session (staying in the current session)";
+export const TREE_FORKED_NOTICE =
+	"durable-tui: tree navigation forked a new session at the selected message and switched to it (the original session is preserved)";
+export const TREE_FORK_ROLLED_BACK_NOTICE =
+	"durable-tui: tree navigation failed — staying in the current session (see the fork warning above)";
+export const TREE_ENTRY_NOT_FOUND_NOTICE =
+	"durable-tui: cannot navigate — that message is not in the current session; open /tree again and pick a listed message (staying in the current session)";
 export const RESUME_IMPORT_CONFIRM_TITLE = "Import stock session";
 export const RESUME_IMPORT_CONFIRM_MESSAGE =
 	"This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.";
@@ -77,9 +89,46 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 		setPendingSwitch({ kind: "fork", plan, ...(seedAgent === undefined ? {} : { seedAgent }) });
 		return undefined;
 	});
-	pi.on("session_before_tree", (_event, ctx) => {
+	pi.on("session_before_tree", async (event, ctx) => {
 		awaitingMissingCwdRetry = undefined;
-		notify(ctx, TREE_UNSUPPORTED_NOTICE);
+		const host = durableSeam()?.forkHost;
+		if (host?.forkAndSwitch === undefined || host?.treePositionFor === undefined) {
+			notify(ctx, TREE_UNSUPPORTED_NOTICE);
+			return { cancel: true };
+		}
+		// The durable log has no in-session branches, so the upstream in-place
+		// checkout is approximated by forking a new durable session at the
+		// selected entry and switching to it (§4.3). The fork reuses /fork's
+		// flow: the runtime emits session_before_fork, this extension registers
+		// the one-shot fork token there, and the factory consumes it on
+		// reason "fork" — failures roll back to the original session through
+		// the factory's fail-soft path.
+		try {
+			const position = await host.treePositionFor(event.preparation.targetId);
+			const outcome = await host.forkAndSwitch(event.preparation.targetId, position);
+			if (outcome.switched) {
+				// Upstream /tree behavior: a selected user message prefills an empty
+				// editor with its text (the message itself stays out of the context).
+				if (ctx.hasUI && outcome.editorText !== undefined && ctx.ui.getEditorText().trim() === "") {
+					ctx.ui.setEditorText(outcome.editorText);
+				}
+				// Approximation notice: upstream /tree truncates in place, here the
+				// user has entered a new session and the original is intact.
+				notify(ctx, TREE_FORKED_NOTICE, "info");
+			} else if (outcome.rolledBack === true) {
+				notify(ctx, TREE_FORK_ROLLED_BACK_NOTICE);
+			} else {
+				// The fork guard refused and already notified the reason; leave the
+				// seam empty so no token leaks into a later switch.
+				clearPendingSwitch();
+			}
+		} catch (error) {
+			clearPendingSwitch();
+			notify(ctx, treeFailureNotice(error));
+		}
+		// Cancel in every case: the default in-place checkout/reloadSession must
+		// not run on top of the durable log. Upstream shows "Navigation cancelled"
+		// for this — the known wart of the approximation (§4.3).
 		return { cancel: true };
 	});
 	pi.on("session_before_switch", async (event, ctx) => {
@@ -233,6 +282,12 @@ function forkFailureNotice(error: unknown): string {
 	if (code === "beforeNotUserMessage") return FORK_BEFORE_NOT_USER_NOTICE;
 	const detail = error instanceof Error ? error.message : String(error);
 	return `durable-tui: could not fork (${detail}) — staying in the current session`;
+}
+
+function treeFailureNotice(error: unknown): string {
+	if (errorCode(error) === "entryNotFound") return TREE_ENTRY_NOT_FOUND_NOTICE;
+	const detail = error instanceof Error ? error.message : String(error);
+	return `durable-tui: could not fork at the selected message (${detail}) — staying in the current session`;
 }
 
 function errorCode(error: unknown): unknown {

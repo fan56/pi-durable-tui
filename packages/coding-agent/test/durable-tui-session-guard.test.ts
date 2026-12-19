@@ -23,6 +23,9 @@ import sessionGuardExtension, {
 	RESUME_IMPORT_CANCELLED_NOTICE,
 	RESUME_IMPORT_CONFIRM_MESSAGE,
 	RESUME_IMPORT_CONFIRM_TITLE,
+	TREE_ENTRY_NOT_FOUND_NOTICE,
+	TREE_FORK_ROLLED_BACK_NOTICE,
+	TREE_FORKED_NOTICE,
 	TREE_UNSUPPORTED_NOTICE,
 } from "../src/experimental/durable-tui/session-guard.ts";
 import { setPendingSwitch, takePendingSwitch } from "../src/experimental/durable-tui/session-import-seam.ts";
@@ -195,6 +198,79 @@ function setupForkSeam(entries: EntryRecord[], config: SeedAgentConfig = FORK_SE
 	return { current, forkHost };
 }
 
+const TREE_NEW_SESSION_ID = "1794385047178-19d86d9f-d724-4a65-9307-b397f4446937";
+
+function treeEvent(targetId: string): SessionBeforeTreeEvent {
+	return {
+		type: "session_before_tree",
+		preparation: {
+			targetId,
+			oldLeafId: "leaf",
+			commonAncestorId: null,
+			entriesToSummarize: [],
+			userWantsSummary: false,
+		},
+		signal: new AbortController().signal,
+	};
+}
+
+/** Context with the editor text access the /tree prefill path uses. */
+function treeContext(cwd: string, editorText = "") {
+	const { ctx, notify, confirm } = context(cwd);
+	const setEditorText = vi.fn();
+	const getEditorText = vi.fn(() => editorText);
+	const ui = ctx.ui as unknown as Record<string, unknown>;
+	ui.getEditorText = getEditorText;
+	ui.setEditorText = setEditorText;
+	return { ctx, notify, confirm, setEditorText, getEditorText };
+}
+
+/**
+ * Mount a fork host wired like main() boots it: `fork` stands in for the
+ * upstream runtime fork (which would emit session_before_fork and run the
+ * factory). A non-cancelled fork installs the new location id the way the
+ * factory's fork branch activates the new facade, unless `switchTo` says
+ * otherwise (a no-op switchTo models the factory's rollback).
+ */
+function setupTreeSeam(
+	entries: EntryRecord[],
+	options: {
+		fork?: (entryId: string, position: "before" | "at") => Promise<{ cancelled: boolean; selectedText?: string }>;
+		switchTo?: (entryId: string, position: "before" | "at") => void;
+		config?: SeedAgentConfig;
+	} = {},
+) {
+	let currentLocationId = SESSION_ID;
+	const current: DurableTuiCurrentSession = {
+		locationId: SESSION_ID,
+		cwd: CWD,
+		session: {} as AgentSession,
+		close: vi.fn(async () => {}),
+		activeEntries: vi.fn(async () => entries),
+		durableEntryIdFor: () => undefined,
+		agentConfig: vi.fn(async () => options.config ?? FORK_SEED_AGENT),
+	};
+	const fork = options.fork ?? (async () => ({ cancelled: false as boolean }));
+	const forkHost = createDurableForkHost(() => currentLocationId, {
+		fork: async (entryId, position) => {
+			const result = await fork(entryId, position);
+			if (!result.cancelled) {
+				if (options.switchTo !== undefined) options.switchTo(entryId, position);
+				else currentLocationId = TREE_NEW_SESSION_ID;
+			}
+			return result;
+		},
+	});
+	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
+	return {
+		current,
+		forkHost,
+		setLocationId: (locationId: string) => {
+			currentLocationId = locationId;
+		},
+	};
+}
+
 beforeEach(() => {
 	agentDir = tempDir("durable-tui-guard-agent-");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -331,31 +407,141 @@ describe("durable-tui session guard", () => {
 		expect(takePendingSwitch()).toBeUndefined();
 	});
 
-	test("refuses tree navigation with a notice pointing to /fork", () => {
+	test("refuses tree navigation with a notice pointing to /fork when no fork host is mounted", async () => {
 		const handlers = register();
 		const { ctx, notify } = context(CWD);
 		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
 
-		expect(
-			handler(
-				{
-					type: "session_before_tree",
-					preparation: {
-						targetId: "e1",
-						oldLeafId: "e2",
-						commonAncestorId: null,
-						entriesToSummarize: [],
-						userWantsSummary: false,
-					},
-					signal: new AbortController().signal,
-				},
-				ctx,
-			),
-		).toEqual({ cancel: true });
+		expect(await handler(treeEvent("e1"), ctx)).toEqual({ cancel: true });
 		expect(notify).toHaveBeenCalledWith(TREE_UNSUPPORTED_NOTICE, "warning");
 		expect(TREE_UNSUPPORTED_NOTICE).toBe(
 			"durable-tui: tree navigation is not supported — use /fork to branch from a message, or /new for a fresh session (staying in the current session)",
 		);
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("tree selection on a user message forks before it, prefills the editor and reports the switch", async () => {
+		const handlers = register();
+		const { ctx, notify, setEditorText, getEditorText } = treeContext(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID, { title: "Parent title" });
+		const fork = vi.fn(async () => ({ cancelled: false, selectedText: "third question" }));
+		setupTreeSeam(compactedView(), { fork });
+
+		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
+		// Upstream tree semantics for a user message: the leaf moves to the
+		// parent, so the fork cuts before the message.
+		expect(fork).toHaveBeenCalledWith("11", "before");
+		expect(notify).toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(getEditorText).toHaveBeenCalledTimes(1);
+		expect(setEditorText).toHaveBeenCalledTimes(1);
+		expect(setEditorText).toHaveBeenCalledWith("third question");
+		// The /tree handler itself registers no token; the fork token lives only
+		// on the session_before_fork path inside the real runtime fork.
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("keeps the editor untouched when it already has text or the cut is not a user message", async () => {
+		const handlers = register();
+		const { ctx, notify, setEditorText, getEditorText } = treeContext(CWD, "draft in progress");
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID);
+		const fork = vi.fn(async (_entryId: string, position: "before" | "at") =>
+			position === "before"
+				? { cancelled: false, selectedText: "third question" }
+				: { cancelled: false, selectedText: undefined },
+		);
+		setupTreeSeam(compactedView(), { fork });
+
+		await handler(treeEvent("11"), ctx);
+		// Non-empty editor: the fork still succeeds, but upstream does not
+		// overwrite the draft.
+		expect(fork).toHaveBeenCalledWith("11", "before");
+		expect(notify).toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(getEditorText).toHaveBeenCalledTimes(1);
+		expect(setEditorText).not.toHaveBeenCalled();
+
+		// Assistant message: the entry becomes the cut ("at"), no editor text.
+		const { ctx: ctx2, notify: notify2, getEditorText: getEditorText2 } = treeContext(CWD);
+		setupTreeSeam(compactedView(), { fork });
+		await handler(treeEvent("12"), ctx2);
+		expect(fork).toHaveBeenCalledWith("12", "at");
+		expect(notify2).toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(getEditorText2).not.toHaveBeenCalled();
+		expect(setEditorText).not.toHaveBeenCalled();
+	});
+
+	test("a refused fork (cancelled) leaves the seam empty and stays in the session", async () => {
+		const handlers = register();
+		const { ctx, notify, setEditorText } = treeContext(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID);
+		const fork = vi.fn(async () => ({ cancelled: true }));
+		setupTreeSeam(compactedView(), { fork });
+
+		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
+		expect(fork).toHaveBeenCalledWith("11", "before");
+		expect(notify).not.toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(setEditorText).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("an entry outside the active view refuses with the tree notice and no token", async () => {
+		const handlers = register();
+		const { ctx, notify } = treeContext(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID);
+		const fork = vi.fn(async () => ({ cancelled: false }));
+		setupTreeSeam(compactedView(), { fork });
+
+		expect(await handler(treeEvent("missing"), ctx)).toEqual({ cancel: true });
+		expect(fork).not.toHaveBeenCalled();
+		expect(notify).toHaveBeenCalledWith(TREE_ENTRY_NOT_FOUND_NOTICE, "warning");
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("a rollback after teardown reports the restored session instead of success", async () => {
+		const handlers = register();
+		const { ctx, notify, setEditorText } = treeContext(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID);
+		// The factory's fail-soft path restores the previous session: cancelled is
+		// false but the mounted location id never changes (no-op switchTo).
+		const fork = vi.fn(async () => ({ cancelled: false, selectedText: "third question" }));
+		setupTreeSeam(compactedView(), { fork, switchTo: () => {} });
+
+		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
+		expect(fork).toHaveBeenCalledWith("11", "before");
+		expect(notify).toHaveBeenCalledWith(TREE_FORK_ROLLED_BACK_NOTICE, "warning");
+		expect(notify).not.toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(setEditorText).not.toHaveBeenCalled();
+		expect(takePendingSwitch()).toBeUndefined();
+	});
+
+	test("the fork token registered during the tree-driven fork is consumed exactly once", async () => {
+		const handlers = register();
+		const { ctx, notify } = treeContext(CWD);
+		const forkHandler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		const treeHandler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID, { title: "Parent title" });
+		// Stand-in for runtime.fork: emit session_before_fork — the real guard
+		// registers the one-shot token there — and the wrapper below installs the
+		// new location the way the factory's fork branch activates the facade.
+		const fork = async (entryId: string, position: "before" | "at") => {
+			await forkHandler({ type: "session_before_fork", entryId, position }, ctx);
+			return { cancelled: false, selectedText: "third question" };
+		};
+		setupTreeSeam(compactedView(), { fork });
+
+		expect(await treeHandler(treeEvent("11"), ctx)).toEqual({ cancel: true });
+		// Same path as /fork: the token is registered by session_before_fork and
+		// consumed once by the factory on reason "fork".
+		const token = takePendingSwitch();
+		if (token?.kind !== "fork") throw new Error("expected a fork token from the tree-driven fork");
+		expect(token.plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "before" });
+		expect(token.seedAgent).toEqual(FORK_SEED_AGENT);
+		expect(takePendingSwitch()).toBeUndefined();
+		expect(notify).toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
 	});
 
 	test("allows a switch through a durable carrier path without confirming", async () => {

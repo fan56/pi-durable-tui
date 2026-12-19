@@ -55,6 +55,8 @@ import type {
 	ForkPlan,
 	ForkPosition,
 	ImportSourceMeta,
+	TreeForkSwitchDeps,
+	TreeForkSwitchResult,
 } from "./session-import-types.ts";
 import { createForkPlanDeps, planStockImport } from "./session-import-wiring.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
@@ -114,7 +116,10 @@ export function createMainRuntimeFactory(input: MainRuntimeFactoryInput): Create
 }
 
 /** Build the fork host mounted on `__durableTui.forkHost` (ticket 016 §4.0.2, WP7b). */
-export function createDurableForkHost(getCurrentLocationId: () => string): DurableTuiForkHost {
+export function createDurableForkHost(
+	getCurrentLocationId: () => string,
+	switchDeps: TreeForkSwitchDeps = {},
+): DurableTuiForkHost {
 	return {
 		get currentLocationId(): string {
 			return getCurrentLocationId();
@@ -141,6 +146,53 @@ export function createDurableForkHost(getCurrentLocationId: () => string): Durab
 			const result = planFork(entries, cutEntryId, position, createForkPlanDeps(source, meta?.title));
 			if (!result.ok) throw forkHostError(result.error.code, result.error.message);
 			return result.plan;
+		},
+		async treePositionFor(entryId: string): Promise<ForkPosition> {
+			const current = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui?.current;
+			// No live session: let forkAndSwitch surface currentUnavailable.
+			if (current === undefined) return "at";
+			const entries = await current.activeEntries();
+			// Upstream tree semantics (resolveTreeNavigationTarget): a DIRECTLY
+			// selected user message moves the leaf to its parent and prefills the
+			// editor, so the fork cuts before it; every other selection — metadata
+			// leaves resolved through the ancestor walk included — becomes the cut
+			// point ("at"). Custom messages cannot take "before" either: upstream
+			// runtime.fork rejects non-user entries there (core, unchangeable);
+			// documented divergence from the ticket's sketch.
+			const isActive = (id: string): boolean => entries.some((entry) => String(entry.id) === id);
+			const durable = current.durableEntryIdFor?.(entryId);
+			const directId =
+				durable !== undefined && isActive(String(durable))
+					? String(durable)
+					: isActive(entryId)
+						? entryId
+						: undefined;
+			const cutEntry = directId === undefined ? undefined : entries.find((entry) => String(entry.id) === directId);
+			return cutEntry?.kind === "pi.user" ? "before" : "at";
+		},
+		async forkAndSwitch(entryId: string, position: ForkPosition): Promise<TreeForkSwitchResult> {
+			// Pre-validate through the same plan the guard's session_before_fork
+			// handler will rebuild, so entry/position problems refuse before the
+			// upstream fork flow tears anything down.
+			await this.planFork(entryId, position);
+			if (switchDeps.fork === undefined) {
+				throw forkHostError("currentUnavailable", "the session runtime is not ready for switching yet");
+			}
+			const beforeLocationId = getCurrentLocationId();
+			const result = await switchDeps.fork(entryId, position);
+			if (result.cancelled) return { switched: false };
+			// A factory failure after teardown rolls back to the previous session
+			// (same location id); report that as not switched so the caller does not
+			// claim success over a restored session.
+			const switched = getCurrentLocationId() !== beforeLocationId;
+			if (!switched) return { switched: false, rolledBack: true };
+			// The user-message prefill itself runs in the guard handler through
+			// ctx.ui.setEditorText (upstream prefills only an empty editor).
+			const editorText = result.selectedText;
+			return {
+				switched: true,
+				...(editorText === undefined || editorText === "" ? {} : { editorText }),
+			};
 		},
 	};
 }
@@ -399,6 +451,10 @@ export async function main(): Promise<void> {
 	// process.env. The switch host keeps `current` and `session` fresh after
 	// every switch or rollback; forkHost reads that live state through getters.
 	let currentLocationId = tui.locationId;
+	// /tree's fork-and-switch reuses the upstream runtime fork (the /fork flow).
+	// The runtime and the TUI editor exist only after boot completes, so the
+	// deps object is filled in below and the fork host resolves it lazily.
+	const forkSwitchDeps: TreeForkSwitchDeps = {};
 	const seam: Partial<DurableTuiSeam> = {
 		session: tui.session as unknown as DurableTuiSeam["session"],
 		appliedExtensionPaths: new Set(appliedExtensionSources),
@@ -411,7 +467,7 @@ export async function main(): Promise<void> {
 			durableEntryIdFor: (sessionEntryId) => tui.durableEntryIdFor?.(sessionEntryId),
 			agentConfig: () => tui.agentConfig(),
 		},
-		forkHost: createDurableForkHost(() => currentLocationId),
+		forkHost: createDurableForkHost(() => currentLocationId, forkSwitchDeps),
 	};
 	(globalThis as { __durableTui?: unknown }).__durableTui = seam;
 	setThemeJsonValidator(validateThemeJson);
@@ -442,6 +498,9 @@ export async function main(): Promise<void> {
 		},
 	});
 	const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
+	// /tree's fork-and-switch goes through the upstream runtime fork — the same
+	// session_before_fork token path as the /fork command (ticket 016 §4.3).
+	forkSwitchDeps.fork = (entryId, position) => runtime.fork(entryId, { position });
 	if (entry.path === "print") {
 		process.exitCode = await runDurablePrintMode(runtime, entry.printArgs.options);
 		await tui.close();
