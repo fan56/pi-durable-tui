@@ -298,7 +298,10 @@ restore_user_clipboard_if_written() {
 cleanup() {
 	restore_user_clipboard_if_written
 	kill_all_tuis
-	if [ -n "$SESSIONS_ROOT" ] && [ -d "$SESSIONS_ROOT" ]; then
+	# SESSIONS_ROOT holds the durable conversation transcripts — exactly the
+	# evidence a kept lab is for. Wipe it only when the whole root goes anyway;
+	# with --keep it must survive for forensics (session.json / sidecars).
+	if [ "$KEEP" != 1 ] && [ -n "$SESSIONS_ROOT" ] && [ -d "$SESSIONS_ROOT" ]; then
 		rm -rf "$SESSIONS_ROOT"
 	fi
 	if [ "$KEEP" = 1 ]; then
@@ -1319,10 +1322,13 @@ s_tree() {
 	tui_wait_idle tree 150 || return 1
 	# whole-pane assertion AFTER the probe: the child transcript must contain
 	# round 1 only — a leaked marker anywhere on screen is a failure, no matter
-	# how the lines wrap. The DONE-A line itself must still name round 1.
+	# how the lines wrap. The reply must still name round 1: match anywhere in
+	# the block from the probe echo ("...DONE-A.") onward, so a reply that
+	# puts TREE-ONE and the DONE-A tail on separate lines (blank line between)
+	# doesn't false-fail.
 	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
-	reply_line="$(pane_logical tree | grep -F "DONE-A" | tail -1)"
-	printf '%s' "$reply_line" | grep -F "TREE-ONE" >/dev/null || return 1
+	reply_block="$(pane_logical tree | sed -n '/DONE-A\./,$p')"
+	printf '%s' "$reply_block" | grep -F "TREE-ONE" >/dev/null || return 1
 	check_fork_sidecar "$LAB_REAL" at || return 1
 
 	# --- back to the original session (it must be preserved) ---
@@ -1357,10 +1363,13 @@ s_tree() {
 	tui_wait_idle tree 150 || return 1
 	# whole-pane assertion AFTER the probe: child B cuts before round 2, so
 	# TREE-TWO/TREE-THREE must not appear anywhere on screen (the editor was
-	# cleared of the prefill before the probe was sent)
+	# cleared of the prefill before the probe was sent). The reply must name
+	# round 1: match anywhere in the block from the probe echo ("...DONE-B.")
+	# onward, tolerating the reply split across lines (blank line between
+	# TREE-ONE and the DONE-B tail).
 	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
-	reply_line="$(pane_logical tree | grep -F "DONE-B" | tail -1)"
-	printf '%s' "$reply_line" | grep -F "TREE-ONE" >/dev/null || return 1
+	reply_block="$(pane_logical tree | sed -n '/DONE-B\./,$p')"
+	printf '%s' "$reply_block" | grep -F "TREE-ONE" >/dev/null || return 1
 	check_fork_sidecar "$LAB_REAL" before || return 1
 
 	# --- subcase C: Esc in the tree selector cancels and stays in the session ---
