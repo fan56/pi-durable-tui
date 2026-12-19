@@ -85,6 +85,14 @@ Flags 与 `pi` 基本一致，缺少 RPC 模式。
 
 `-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 不支持。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
 
+### 导入与分叉
+
+- `/resume`：用原版选择器选中普通 pi JSONL 会话后，先只读预检；该内容在生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根下已导入过则直接切到已导入的 durable 会话，否则首次弹一次确认（`Import stock session`），确认后复制成一个新的 durable 会话并切换。本功能不改写源文件（上游打开旧版本或末行缺换行的会话文件时的既有迁移/补换行行为不变）。同一份会话再次 `/resume` 不再确认；源内容变了会再导入一份新会话（不合并、不覆盖）。成功提示 `Imported N messages into a durable session`，有丢弃项时追加 `Not imported: …`。
+- `/import <path.jsonl>`：原版确认后把文件复制到会话目录再切换；成功后（以及失败回退时）删除上游留下的副本（仅当副本在事件前不存在、且直接位于该 cwd 的原版默认会话目录内；登记时冻结解析后的目标路径，源文件不会被删），源文件保留。源文件已在默认目录且同名时不复制，也不会被清理。
+- `/fork` 与 `/clone`：`/fork` 在所选用户消息之前分叉，`/clone` 在当前叶子处分叉（当前叶子是元数据条目时，克隆到最近一条消息）；都创建一个新目录的 durable 会话并切换过去（`Forked to new session` / `Cloned to new session`）。`/fork` 选择器只列当前活动转录里的用户消息，不列已被压缩掉的历史和其它分支。
+- 导入丢弃/降级的内容（按 `importedFrom.skipped` 计数）：compaction 之前的历史、不在当前路径的分支、保留段里的 system 消息与旧 compaction、compaction 的 `tokensBefore`/`details`/`usage`/`fromHook`/`systemMessage`、`excludeFromContext` 的 bash 命令、无对应调用的 toolResult、被 `replacement: null` 省略的 `context_edit` 目标、`label`、`usage` 与未知类型。模型切换与思考档记录不写条目，改为新会话的初始模型/思考档（思考档缺省 `off`）；`context_edit` 在写入前预应用，会改变界面显示的原始消息内容。
+- 切换失败时回退到切换前的会话并显示 warning 诊断；工厂新建的空目录会被删除。
+
 ### In the TUI
 
 | Command | What it does |
@@ -128,11 +136,10 @@ Verified against a real model:
 
 ## Not wired（按当前阶段的设计）
 
-- `/fork` 与 `/tree` —— durable 没有会话内分支树；两者都会被守卫拒绝并提示，留在当前会话；用 `/sessions` 切换已有会话、`/new` 开新会话代替。
-- `/import` —— 尚未接线。
-- `/resume` 打开普通 JSONL 会话 —— 明确拒绝，改用 `/sessions` 选择 durable 会话。
+- `/tree` —— durable 没有会话内分支树，仍只拒绝并提示，文案指向 `/fork`（分支用 `/fork`，或 `/new` 开新会话）。
 - `rpc` 模式。
 - `before_agent_start` 的 `systemPrompt` 覆盖 —— 不应用，只向用户提示该项不生效。
+- MCP 的完整 codemode 语义 —— 非 `direct` 曝光的工具按 `direct` 镜像进模型工具面，`codemode` / `deferred` / `model-only` 没有原版隔离语义（降级映射）。
 
 ## 已知差异
 
@@ -147,7 +154,21 @@ Verified against a real model:
 - `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
 - 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
 - footer 等插件的消息计数口径可能与原版差 1（统计的事件面不同）。
+- `/quit` 退出时会同步释放会话锁；`/sessions` 预检只把在孤儿阈值内刷新过的锁当作被占用，残留的孤儿锁不再误报「被另一个进程打开」，由切换时的取锁流程自愈。
 - 转录里的工具只保留一行审计（`✓/✗/⚡ 工具名 + 参数摘要`），完整输出在 activity 面板显示，模型开始输出回复后 1 秒自动隐藏（既有设计，不是工具输出丢失）。
+- 导入/分叉相关：
+  - 分叉点当时的模型与思考档不保留，新会话取父会话当前值。
+  - `/fork` 选择器只列当前活动转录里的用户消息（不含被压缩掉的历史与其它分支）；在保留段第一条用户消息前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档（`store()/load()`）、任务、compaction 之前的历史与累计用量。
+  - 导入不带 compaction 之前的历史、累计用量与扩展会话文档；导入会话的条目时间戳全部等于导入时刻，`createdAt` 也是导入时刻。
+  - 导入会话里 `branch_summary` 与 `bashExecution` 显示为普通用户消息；`context_edit` 预应用会改变界面显示的原消息内容；保留段里的 system 消息、compaction 的细节字段与孤儿 toolResult 被丢弃；`aborted` / `error` / `deferred` 的 assistant 仍保留在条目里但不进模型上下文；思考档缺省为 `off`（而非设置默认值）；模型不可用或思考档不支持时回落默认并提示。
+  - `/resume` 与 `/sessions` 是两个选择器：`/resume` 是原版普通会话选择器（现可导入），`/sessions` 列出 durable 会话。复用按生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的会话根查找：源 cwd 存在时同一源文件从另一 cwd 导入也会复用同一会话；只有源 cwd 不存在且从不同当前 cwd 继续导入时才会各得一个会话。
+  - `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
+  - 切换失败回退时，上游仍会显示成功文案（`Forked to new session`、`Cloned to new session`、`Resumed session`、`Session imported from: <path>`），用户会先看到回退 warning 再看到成功状态。
+  - 诊断按「类型 + 文案」去重，同一进程里两次相同文案的导入提示第二次不显示。
+  - `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径）；源文件已在默认会话目录且同名时按 `/resume` 流程处理（命中内容哈希则复用，否则可能再弹一次导入确认，源文件不删）；副本清理在切换成功或回退时执行，进程在复制后清理前崩溃会残留一个副本。
+  - `/clone` 在当前叶子是元数据条目（模型切换、会话改名等）时，沿内存父链回落到最近一条已映射的活动条目处克隆。
+  - `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件按普通会话导入，该派生文件不清理。
+  - `/tree` 仍只拒绝并提示指向 `/fork`。
 
 ## Relationship to upstream
 

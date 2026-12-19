@@ -4,11 +4,10 @@
 // (wayfinder ticket 009, resolution 6, gap 1).
 //
 // Mapping (durable entries.ts → session-manager.ts entry types):
-//   pi.user / pi.assistant / pi.tool-result → { type: "message", message }
+//   pi.user / pi.assistant / pi.tool-result / pi.system → { type: "message", message }
+//     (pi.system keeps its system message so tool loadouts restore from the branch)
 //   pi.compaction → { type: "compaction", summary, firstKeptEntryId, tokensBefore }
 //   pi.reset with a handoff user message → { type: "message" }; without → skipped
-//   pi.system (positional prompt) → skipped: stable has no transcript
-//     counterpart, so rebuilt context estimates run slightly low.
 //   tui.custom-entry (display-only write with data { customType, data? })
 //     → { type: "custom", customType, data } (pi.appendEntry parity)
 //   tui.custom-message (extension custom message: data { customType, display },
@@ -21,7 +20,13 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { CustomMessageEntry, FileEntry, SessionEntry, SessionHeader } from "../../core/session-manager.ts";
+import {
+	CURRENT_SESSION_VERSION,
+	type CustomMessageEntry,
+	type FileEntry,
+	type SessionEntry,
+	type SessionHeader,
+} from "../../core/session-manager.ts";
 import { cloneValue, normalizeUserMessage } from "./event-adapter.ts";
 
 const SUMMARY_OPEN = "<summary>";
@@ -60,8 +65,10 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			};
 		}
 		case "pi.assistant":
-		case "pi.tool-result": {
+		case "pi.tool-result":
+		case "pi.system": {
 			if (message === undefined) return undefined;
+			if (entry.kind === "pi.system" && message.role !== "system") return undefined;
 			return {
 				type: "message",
 				message: cloneValue(message) as AgentMessage,
@@ -122,7 +129,7 @@ export function entryToSessionEntry(entry: EntryRecord, timestamp: string): Sess
 			};
 		}
 		default:
-			// pi.system and unknown/future kinds: display-only here.
+			// Unknown/future kinds: display-only here.
 			return undefined;
 	}
 }
@@ -163,8 +170,12 @@ export function rebuildTranscript(
 	entries: readonly EntryRecord[],
 ): RebuiltTranscript {
 	const timestamp = new Date().toISOString();
+	// Current version: an unversioned header makes SessionManager.inMemory run
+	// v1->v2 migration, which reissues every entry id and leaves compaction
+	// firstKeptEntryId dangling.
 	const header: SessionHeader = {
 		type: "session",
+		version: CURRENT_SESSION_VERSION,
 		id: conversationId,
 		timestamp,
 		cwd,
@@ -180,6 +191,19 @@ export function rebuildTranscript(
 		}
 		mapped.push(sessionEntry);
 		idMap.set(String(entry.id), sessionEntry.id);
+	}
+	// A compaction head naming an entry that did not survive mapping (a bare
+	// reset, say) falls back to the next mapped entry, keeping the retained
+	// segment start resolvable on the rebuilt chain.
+	const mappedIds = new Set(mapped.map((item) => item.id));
+	for (let i = 0; i < mapped.length; i++) {
+		const item = mapped[i]!;
+		if (item.type !== "compaction") continue;
+		if (item.firstKeptEntryId === "" || mappedIds.has(item.firstKeptEntryId)) continue;
+		const next = mapped.slice(i + 1).find((candidate) => candidate.type !== "compaction");
+		const firstKeptEntryId = next?.id ?? "";
+		mapped[i] = { ...item, firstKeptEntryId };
+		if (firstKeptEntryId !== "") mappedIds.add(firstKeptEntryId);
 	}
 	// Linearize: each entry's parent is the previous mapped entry (mirrors the
 	// durable active-transcript order; ids may be reused but parentage is what

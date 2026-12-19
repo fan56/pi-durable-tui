@@ -2,9 +2,9 @@
 // Same shape as ../durable/sessions.ts, but rooted at durable-tui-sessions.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, renameSync, statSync } from "node:fs";
-import { mkdir, readdir, realpath, stat } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { existsSync, realpathSync, renameSync, statSync } from "node:fs";
+import { mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { lockSessionDirectory } from "./lock.ts";
 
@@ -16,6 +16,18 @@ export interface TuiSessionLocation {
 	cwd: string;
 	created: boolean;
 	release(): Promise<void>;
+	/** Synchronous lock release for exit paths that cannot await close(). */
+	releaseSync?(): void;
+}
+
+/** Canonical cwd used for session lookup: realpath(resolve(cwd)), tolerating missing paths. */
+export function normalizeSessionCwd(cwd: string): string {
+	const resolved = resolve(cwd);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
 }
 
 /** The per-cwd sessions root directory (hash-partitioned, prototype-isolated). */
@@ -24,7 +36,7 @@ export function tuiSessionsRoot(cwd: string): string {
 		getAgentDir(),
 		"experimental",
 		"durable-tui-sessions",
-		createHash("sha256").update(cwd).digest("hex").slice(0, 24),
+		createHash("sha256").update(normalizeSessionCwd(cwd)).digest("hex").slice(0, 24),
 	);
 }
 
@@ -92,12 +104,43 @@ export async function selectTuiSessionById(cwdInput: string, sessionId: string):
 	return lockLocation(cwd, directory, false);
 }
 
+const SESSION_DIRECTORY_ID = /^\d{13}-[0-9a-f-]{36}$/u;
+const SESSION_PARTITION_ID = /^[0-9a-f]{24}$/u;
+
+/**
+ * Delete a session directory this process created, after its lock is released
+ * (ticket 016 §4.0). Refuses anything outside the durable-tui-sessions root,
+ * any directory whose name is not a session id, and any existing location.
+ */
+export async function discardCreatedLocation(location: TuiSessionLocation): Promise<void> {
+	if (!location.created) return;
+	const root = join(getAgentDir(), "experimental", "durable-tui-sessions");
+	const directory = resolve(location.directory);
+	const relativePath = relative(root, directory);
+	const segments = relativePath.split(sep);
+	if (
+		relativePath.length === 0 ||
+		relativePath === ".." ||
+		relativePath.startsWith(`..${sep}`) ||
+		isAbsolute(relativePath) ||
+		segments.length !== 2 ||
+		!SESSION_PARTITION_ID.test(segments[0] ?? "") ||
+		!SESSION_DIRECTORY_ID.test(segments[1] ?? "") ||
+		segments[1] !== location.id
+	) {
+		throw new Error(
+			`durable-tui: refusing to discard session directory outside the sessions root: ${location.directory}`,
+		);
+	}
+	await rm(directory, { recursive: true, force: true });
+}
+
 async function lockLocation(cwd: string, directory: string, created: boolean): Promise<TuiSessionLocation> {
-	let release: () => Promise<void>;
+	let lock: Awaited<ReturnType<typeof lockSessionDirectory>>;
 	try {
 		// 12 x 1s keeps the historical double-boot pacing; the lock itself is
 		// our mkdir-based one (see ./lock.ts for why proper-lockfile is out).
-		release = await lockSessionDirectory(directory, 12).then((lock) => lock.release.bind(lock));
+		lock = await lockSessionDirectory(directory, 12);
 	} catch (error) {
 		throw new Error(`Session is already open in another process: ${directory}`, { cause: error });
 	}
@@ -107,6 +150,7 @@ async function lockLocation(cwd: string, directory: string, created: boolean): P
 		database: join(directory, "session.sqlite"),
 		cwd,
 		created,
-		release,
+		release: lock.release,
+		releaseSync: lock.releaseSync,
 	};
 }

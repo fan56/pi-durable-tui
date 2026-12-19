@@ -294,16 +294,16 @@ chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
 //
 // The launcher uses dynamic import() rather than createRequire: durable-tui's
 // graph contains top-level await, which require() rejects with
-// ERR_REQUIRE_ASYNC_MODULE. The import is deliberately not awaited — the
-// runtime module drives its own lifecycle (it awaits InteractiveMode at module
-// scope), and awaiting here would only emit an unsettled-top-level-await
-// warning once the TUI exits.
+// ERR_REQUIRE_ASYNC_MODULE. It then calls the runtime's exported main():
+// argv[1] is this launcher (or pi-durable-tui), never the runtime file, so the
+// runtime's direct-execution guard cannot fire in the bundle shape.
 if (existsSync(durableTuiEntry)) {
 	const durableTuiLauncher = `#!/usr/bin/env node
 import { enableCompileCache } from "node:module";
 
 enableCompileCache();
-import("./durable-tui-runtime.js");
+const { main } = await import("./durable-tui-runtime.js");
+await main();
 `;
 	writeFileSync(join(bundleDir, "durable-tui.js"), durableTuiLauncher);
 	chmodSync(join(bundleDir, "durable-tui.js"), 0o755);

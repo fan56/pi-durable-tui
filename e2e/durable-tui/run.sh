@@ -20,10 +20,16 @@ RESOLVER="$REPO_ROOT/packages/coding-agent/src/experimental/source-resolver.ts"
 MCP_BUILTIN="$REPO_ROOT/packages/coding-agent/src/extensions/mcp/index.ts"
 MCP_FIXTURE="$REPO_ROOT/e2e/durable-tui/fixtures/mcp-server.mjs"
 PROBE_EXT="$REPO_ROOT/e2e/durable-tui/fixtures/probe-extension.ts"
+STOCK_PLAIN="$REPO_ROOT/e2e/durable-tui/fixtures/stock-plain.jsonl"
+STOCK_COMPACTED="$REPO_ROOT/e2e/durable-tui/fixtures/stock-compacted.jsonl"
+STOCK_BAD="$REPO_ROOT/e2e/durable-tui/fixtures/stock-bad-noheader.jsonl"
 [ -f "$SOURCE_ENTRY" ] || { echo "FATAL: entry not found at $SOURCE_ENTRY" >&2; exit 2; }
 [ -f "$ENTRY" ] || { echo "FATAL: entry not found at $ENTRY" >&2; exit 2; }
 [ -f "$MCP_FIXTURE" ] || { echo "FATAL: MCP fixture missing" >&2; exit 2; }
 [ -f "$PROBE_EXT" ] || { echo "FATAL: probe extension fixture missing" >&2; exit 2; }
+[ -f "$STOCK_PLAIN" ] || { echo "FATAL: stock session fixture missing at $STOCK_PLAIN" >&2; exit 2; }
+[ -f "$STOCK_COMPACTED" ] || { echo "FATAL: stock session fixture missing at $STOCK_COMPACTED" >&2; exit 2; }
+[ -f "$STOCK_BAD" ] || { echo "FATAL: stock session fixture missing at $STOCK_BAD" >&2; exit 2; }
 
 case "$ENTRY" in
 	*.ts) ENTRY_KIND=resolver ;;
@@ -50,7 +56,11 @@ want() { # want <scenario>: true when no filter or selected
 	return 1
 }
 
-LAB="$(mktemp -d "${TMPDIR:-/tmp}/pi-durable-e2e.XXXXXX")"
+E2E_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pi-durable-e2e.XXXXXX")"
+LAB="$E2E_ROOT/lab"
+AGENT_DIR="$LAB/agent"
+mkdir -p "$LAB"
+LAB_REAL="$(cd "$LAB" && pwd -P)"
 SESSIONS_ROOT=""
 PASS=0
 FAIL=0
@@ -86,19 +96,25 @@ run_entry_limited() { # run_entry_limited <seconds> [args...]
 	esac
 }
 
-tui_start() { # tui_start <name> [entry args...]
-	local name="$1"; shift
+tui_start_at() { # tui_start_at <cwd> <name> [entry args...]
+	local cwd="$1" name="$2"; shift 2
 	local quoted="" arg
 	for arg in "$@"; do quoted="${quoted} $(printf '%q' "$arg")"; done
 	local envassign=""
 	[ -n "${DEEPSEEK_API_KEY:-}" ] && envassign="${envassign} DEEPSEEK_API_KEY=$(printf '%q' "$DEEPSEEK_API_KEY")"
 	[ -n "${PI_DURABLE_EXT_CONFIG:-}" ] && envassign="${envassign} PI_DURABLE_EXT_CONFIG=$(printf '%q' "$PI_DURABLE_EXT_CONFIG")"
 	[ -n "${E2E_PROBE_MARKER:-}" ] && envassign="${envassign} E2E_PROBE_MARKER=$(printf '%q' "$E2E_PROBE_MARKER")"
+	[ -n "${PI_CODING_AGENT_DIR:-}" ] && envassign="${envassign} PI_CODING_AGENT_DIR=$(printf '%q' "$PI_CODING_AGENT_DIR")"
 	local envprefix=""
 	[ -n "$envassign" ] && envprefix="env${envassign} "
 	t kill-session -t "$name" 2>/dev/null || true
 	t new-session -d -s "$name" -x 200 -y 50 \
-		"cd $(printf '%q' "$LAB") && ${envprefix}$(entry_shell_prefix)${quoted} 2>$(printf '%q' "$LAB/$name.err"); echo EXITED >>$(printf '%q' "$LAB/$name.err"); sleep 300"
+		"cd $(printf '%q' "$cwd") && ${envprefix}$(entry_shell_prefix)${quoted} 2>$(printf '%q' "$LAB/$name.err"); echo EXITED >>$(printf '%q' "$LAB/$name.err"); sleep 300"
+}
+
+tui_start() { # tui_start <name> [entry args...]
+	local name="$1"; shift
+	tui_start_at "$LAB" "$name" "$@"
 }
 
 tui_keys() { t send-keys -t "$1" "${@:2}"; }
@@ -155,6 +171,27 @@ tui_wait_idle() {
 
 tui_dead() { grep -q "^EXITED$" "$LAB/$1.err" 2>/dev/null; }
 
+wait_tui_exited() { # wait_tui_exited <name> <timeout-sec>
+	local name="$1" timeout="$2" waited=0
+	while [ "$waited" -lt "$timeout" ]; do
+		tui_dead "$name" && return 0
+		sleep 1; waited=$((waited + 1))
+	done
+	return 1
+}
+
+slash_cmd() { # slash_cmd <tui> <command-and-args>
+	tui_keys "$1" "$2"; sleep 1; tui_keys "$1" Escape; sleep 1; tui_keys "$1" Enter
+}
+
+quit_tui() { # quit_tui <name> — graceful /quit so the session directory lock is released
+	slash_cmd "$1" "/quit"
+	wait_tui_exited "$1" 30 || return 1
+	tui_kill "$1"
+	sleep 1
+	return 0
+}
+
 # tui_expect_err <name> <timeout-sec> <egrep-pattern> — poll the TUI's stderr
 tui_expect_err() {
 	local name="$1" timeout="$2" pattern="$3" waited=0
@@ -186,7 +223,7 @@ wait_file_contains() { # wait_file_contains <path> <fixed-substring> <timeout-se
 
 tui_kill() { t kill-session -t "$1" 2>/dev/null || true; }
 
-TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt"
+TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr"
 
 kill_all_tuis() {
 	local name
@@ -225,7 +262,7 @@ cleanup() {
 	if [ "$KEEP" = 1 ]; then
 		echo "lab kept at $LAB"
 	else
-		rm -rf "$LAB"
+		rm -rf "$E2E_ROOT"
 	fi
 }
 trap cleanup EXIT
@@ -234,6 +271,52 @@ trap cleanup EXIT
 
 PI_DURABLE_EXT_CONFIG="$LAB/ext-selection.json"
 export PI_DURABLE_EXT_CONFIG
+
+# Isolated agent dir: credentials and settings are copied (never printed), the
+# reusable read-only trees are symlinked, and PI_CODING_AGENT_DIR points every
+# TUI/session store at the lab so the user's real ~/.pi/agent is never written.
+mkdir -p "$AGENT_DIR"
+if [ -f "$HOME/.pi/agent/auth.json" ]; then
+	cp -p "$HOME/.pi/agent/auth.json" "$AGENT_DIR/auth.json"
+	chmod 600 "$AGENT_DIR/auth.json"
+fi
+if [ -f "$HOME/.pi/agent/settings.json" ]; then
+	cp -p "$HOME/.pi/agent/settings.json" "$AGENT_DIR/settings.json"
+else
+	printf '{}\n' >"$AGENT_DIR/settings.json"
+fi
+for f in models.json models-store.json trust.json; do
+	[ -f "$HOME/.pi/agent/$f" ] && cp -p "$HOME/.pi/agent/$f" "$AGENT_DIR/$f"
+done
+for d in bin skills npm; do
+	[ -d "$HOME/.pi/agent/$d" ] && ln -s "$HOME/.pi/agent/$d" "$AGENT_DIR/$d"
+done
+# Relative local package sources in settings resolve from the agent dir; mirror
+# the same targets under the lab parent so the copied settings keep working.
+node - "$HOME/.pi/agent/settings.json" "$AGENT_DIR" "$E2E_ROOT" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const [realSettings, agentDir, root] = process.argv.slice(2);
+let settings;
+try { settings = JSON.parse(fs.readFileSync(realSettings, "utf8")); } catch { process.exit(0); }
+const base = path.resolve(path.dirname(realSettings));
+const rootAbs = path.resolve(root);
+const agentAbs = path.resolve(agentDir);
+for (const entry of Array.isArray(settings.packages) ? settings.packages : []) {
+	const source = typeof entry === "string" ? entry : entry && typeof entry.source === "string" ? entry.source : undefined;
+	if (!source || source.startsWith("npm:") || source.startsWith("~") || path.isAbsolute(source)) continue;
+	const realPath = path.resolve(base, source);
+	const labPath = path.resolve(agentAbs, source);
+	if (labPath !== rootAbs && !labPath.startsWith(rootAbs + path.sep)) continue;
+	if (!fs.existsSync(realPath) || fs.existsSync(labPath)) continue;
+	try {
+		fs.mkdirSync(path.dirname(labPath), { recursive: true });
+		fs.symlinkSync(realPath, labPath);
+	} catch {}
+}
+NODE
+export PI_CODING_AGENT_DIR="$AGENT_DIR"
+
 mkdir -p "$LAB/.pi/skills/e2e-probe-skill"
 cat >"$LAB/.pi/settings.json" <<EOF
 {
@@ -263,10 +346,98 @@ cat >"$LAB/.pi/mcp.json" <<EOF
 }
 EOF
 # The per-cwd durable sessions root, matching product realpath + sha256 prefix
-# (no trailing newline; session-location.ts tuiSessionsRoot). Removed on exit.
-SESSIONS_ROOT="$HOME/.pi/agent/experimental/durable-tui-sessions/$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").realpathSync(process.argv[1])).digest("hex").slice(0,24))' "$LAB")"
+# (no trailing newline; session-location.ts tuiSessionsRoot). Inside the lab.
+SESSIONS_ROOT="$AGENT_DIR/experimental/durable-tui-sessions/$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").realpathSync(process.argv[1])).digest("hex").slice(0,24))' "$LAB")"
 
 BOOT_ARGS=(-ne -e "$MCP_BUILTIN")
+
+# --- stock session fixtures --------------------------------------------------
+
+stock_session_dir() { # stock_session_dir <cwd> -> prints (and creates) the upstream default session dir
+	local real encoded
+	real="$(cd "$1" && pwd -P)"
+	encoded="$(node -e 'const cwd=require("fs").realpathSync(process.argv[1]);process.stdout.write("--"+cwd.replace(/^[/\\]/,"").replace(/[/\\:]/g,"-")+"--")' "$1")"
+	mkdir -p "$AGENT_DIR/sessions/$encoded"
+	printf '%s' "$AGENT_DIR/sessions/$encoded"
+}
+
+make_fixture_variant() { # make_fixture_variant <src> <dest> <header-cwd> <tag>
+	node - "$1" "$2" "$3" "$4" <<'NODE'
+const fs = require("fs");
+const [src, dest, cwd, tag] = process.argv.slice(2);
+const lines = fs.readFileSync(src, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+const header = lines[0];
+if (!header || header.type !== "session") {
+	console.error("fixture has no session header: " + src);
+	process.exit(1);
+}
+header.cwd = cwd;
+if (typeof header.id === "string") header.id = header.id + "-" + tag;
+const entries = lines.slice(1);
+const leaf = entries.length > 0 ? entries[entries.length - 1].id : null;
+entries.push({
+	type: "session_info",
+	id: "si-" + tag,
+	parentId: leaf,
+	timestamp: new Date().toISOString(),
+	name: "e2e-stock-" + tag,
+});
+fs.writeFileSync(dest, [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf8");
+NODE
+}
+
+install_stock_variant() { # install_stock_variant <src> <name> <stock-cwd> <tag> [header-cwd] -> prints dest path
+	local dir dest
+	dir="$(stock_session_dir "$3")" || return 1
+	dest="$dir/$2"
+	make_fixture_variant "$1" "$dest" "${5:-$3}" "$4" || return 1
+	printf '%s' "$dest"
+}
+
+durable_root_of() { # durable_root_of <cwd>
+	local real
+	real="$(cd "$1" && pwd -P)"
+	printf '%s' "$AGENT_DIR/experimental/durable-tui-sessions/$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(process.argv[1]).digest("hex").slice(0,24))' "$real")"
+}
+
+count_imported_for() { # count_imported_for <cwd> <source-id>
+	node - "$(durable_root_of "$1")" "$2" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const [root, sourceId] = process.argv.slice(2);
+let count = 0;
+let names = [];
+try { names = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
+for (const name of names) {
+	try {
+		const meta = JSON.parse(fs.readFileSync(path.join(root, name, "session.json"), "utf8"));
+		if (meta.importedFrom && meta.importedFrom.sourceId === sourceId) count++;
+	} catch {}
+}
+process.stdout.write(String(count));
+NODE
+}
+
+check_fork_sidecar() { # check_fork_sidecar <cwd> <position: before|at>
+	node - "$(durable_root_of "$1")" "$2" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const [root, position] = process.argv.slice(2);
+let names = [];
+try { names = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
+const known = new Set(names);
+let found = false;
+for (const name of names) {
+	try {
+		const meta = JSON.parse(fs.readFileSync(path.join(root, name, "session.json"), "utf8"));
+		if (meta.parent && meta.parent.position === position && typeof meta.parent.id === "string" && known.has(meta.parent.id)) {
+			found = true;
+		}
+	} catch {}
+}
+process.exit(found ? 0 : 1);
+NODE
+}
 
 # --- scenarios ---------------------------------------------------------------
 
@@ -499,7 +670,7 @@ s_lockloss() {
 	# node (not python3): the e2e container image ships node only
 	root="$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(process.argv[1]).digest("hex").slice(0,24))' "$real")"
 	# newest session = this TUI's; earlier scenarios can leave orphan locks behind
-	lockdir="$(ls -d "$HOME/.pi/agent/experimental/durable-tui-sessions/$root"/*.lock 2>/dev/null | sort | tail -1)"
+	lockdir="$(ls -d "$AGENT_DIR/experimental/durable-tui-sessions/$root"/*.lock 2>/dev/null | sort | tail -1)"
 	[ -n "$lockdir" ] || return 1
 	rm -rf "$lockdir"
 	# the downgrade warning lands on stderr, not the pane
@@ -795,6 +966,265 @@ s_compactcont() {
 	tui_expect ccnt 60 "Compacted from" || return 1
 }
 
+
+open_resume_fixture() { # open_resume_fixture <tui> <tag>
+	local name="$1" tag="$2"
+	slash_cmd "$name" "/resume"
+	tui_expect "$name" 30 "Resume Session" || return 1
+	tui_keys "$name" "e2e-stock-$tag"; sleep 2
+	tui_expect2 "$name" 30 "e2e-stock-$tag" || return 1
+	return 0
+}
+
+s_import() {
+	local tag="import" stock
+	stock="$(install_stock_variant "$STOCK_PLAIN" "resume-plain-$tag.jsonl" "$LAB_REAL" "$tag")" || return 1
+	tui_start imp "${BOOT_ARGS[@]}"
+	tui_expect imp 60 "$MODEL" || return 1
+	tui_keys imp "Remember LOCAL-IMPORT-4411 for this session. Reply with exactly: local-ok"; sleep 1; tui_keys imp Enter
+	tui_expect2 imp 90 "local-ok" || return 1
+	tui_wait_idle imp 90 || return 1
+	open_resume_fixture imp "$tag" || return 1
+	tui_keys imp Enter
+	tui_expect imp 30 "Import stock session" || return 1
+	tui_expect imp 30 "Import a durable copy and switch to it" || return 1
+	tui_keys imp Enter
+	tui_expect imp 90 "Resumed session" || return 1
+	tui_expect imp 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle imp 60 || return 1
+	tui_keys imp 'Reply with only "ANSWER:" immediately followed by the secret codeword from earlier, and nothing else.'; sleep 1; tui_keys imp Enter
+	tui_expect imp 120 '[Aa][Nn][Ss][Ww][Ee][Rr][^A-Za-z0-9]{0,4}IMPORT-CANARY-5107' || return 1
+	tui_wait_idle imp 90 || return 1
+	quit_tui imp || return 1
+	tui_start imp2 "${BOOT_ARGS[@]}" -c
+	tui_expect imp2 60 "IMPORT-CANARY-5107" || return 1
+	tui_expect imp2 60 '[Aa][Nn][Ss][Ww][Ee][Rr][^A-Za-z0-9]{0,4}IMPORT-CANARY-5107' || return 1
+	return 0
+}
+
+s_importidem() {
+	local tag="idem" stock sourceId
+	stock="$(install_stock_variant "$STOCK_PLAIN" "resume-plain-$tag.jsonl" "$LAB_REAL" "$tag")" || return 1
+	sourceId="stock-import-plain-0001-$tag"
+	tui_start iid "${BOOT_ARGS[@]}"
+	tui_expect iid 60 "$MODEL" || return 1
+	open_resume_fixture iid "$tag" || return 1
+	tui_keys iid Enter
+	tui_expect iid 30 "Import stock session" || return 1
+	tui_keys iid Enter
+	tui_expect iid 90 "Resumed session" || return 1
+	tui_expect iid 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle iid 60 || return 1
+	[ "$(count_imported_for "$LAB_REAL" "$sourceId")" = "1" ] || return 1
+	quit_tui iid || return 1
+	tui_start iid2 "${BOOT_ARGS[@]}"
+	tui_expect iid2 60 "$MODEL" || return 1
+	open_resume_fixture iid2 "$tag" || return 1
+	tui_keys iid2 Enter
+	sleep 2
+	if pane iid2 | grep -q "Import stock session"; then return 1; fi
+	tui_expect iid2 60 "Resumed session" || return 1
+	tui_expect iid2 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle iid2 60 || return 1
+	if pane iid2 | grep -q "Import stock session"; then return 1; fi
+	[ "$(count_imported_for "$LAB_REAL" "$sourceId")" = "1" ] || return 1
+	return 0
+}
+
+s_importcopy() {
+	local tag="copy" src="$LAB/import-src/copy-plain-copy.jsonl" stockdir
+	mkdir -p "$LAB/import-src"
+	make_fixture_variant "$STOCK_PLAIN" "$src" "$LAB_REAL" "$tag" || return 1
+	tui_start icp "${BOOT_ARGS[@]}"
+	tui_expect icp 60 "$MODEL" || return 1
+	slash_cmd icp "/import $src"
+	tui_expect icp 30 "Import session" || return 1
+	tui_expect icp 30 "Replace current session with" || return 1
+	tui_keys icp Enter
+	tui_expect icp 90 "Session imported from:" || return 1
+	tui_expect icp 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle icp 60 || return 1
+	stockdir="$(stock_session_dir "$LAB_REAL")"
+	if [ -e "$stockdir/copy-plain-$tag.jsonl" ]; then return 1; fi
+	if ls "$stockdir"/copy-plain-"$tag"-*.jsonl >/dev/null 2>&1; then return 1; fi
+	[ -f "$src" ] || return 1
+	# Repeat /import in a fresh session: reused by content hash, no -1/-2 copy left.
+	quit_tui icp || return 1
+	tui_start icp2 "${BOOT_ARGS[@]}"
+	tui_expect icp2 60 "$MODEL" || return 1
+	slash_cmd icp2 "/import $src"
+	tui_expect icp2 30 "Import session" || return 1
+	tui_keys icp2 Enter
+	tui_expect icp2 90 "Session imported from:" || return 1
+	tui_expect icp2 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle icp2 60 || return 1
+	if [ -e "$stockdir/copy-plain-$tag.jsonl" ]; then return 1; fi
+	if ls "$stockdir"/copy-plain-"$tag"-*.jsonl >/dev/null 2>&1; then return 1; fi
+	[ -f "$src" ] || return 1
+	[ "$(count_imported_for "$LAB_REAL" "stock-import-plain-0001-$tag")" = "1" ] || return 1
+	return 0
+}
+
+s_importbad() {
+	local tag="bad" stockpath
+	stockpath="$(install_stock_variant "$STOCK_PLAIN" "resume-bad-$tag.jsonl" "$LAB_REAL" "$tag")" || return 1
+	tui_start ibd "${BOOT_ARGS[@]}"
+	tui_expect ibd 60 "$MODEL" || return 1
+	tui_keys ibd "Remember BAD-SESSION-9301. Reply with exactly: bad-ok"; sleep 1; tui_keys ibd Enter
+	tui_expect2 ibd 90 "bad-ok" || return 1
+	tui_wait_idle ibd 90 || return 1
+	open_resume_fixture ibd "$tag" || return 1
+	node -e 'require("fs").copyFileSync(process.argv[1], process.argv[2])' "$STOCK_BAD" "$stockpath" || return 1
+	tui_keys ibd Enter
+	tui_expect ibd 30 "not a valid pi session file" || return 1
+	tui_keys ibd "Reply with exactly: bad-still-here-ok"; sleep 1; tui_keys ibd Enter
+	tui_expect2 ibd 90 "bad-still-here-ok" || return 1
+	tui_wait_idle ibd 90 || return 1
+	return 0
+}
+
+s_importcomp() {
+	local tag="comp" stock
+	stock="$(install_stock_variant "$STOCK_COMPACTED" "resume-comp-$tag.jsonl" "$LAB_REAL" "$tag")" || return 1
+	tui_start icmp "${BOOT_ARGS[@]}"
+	tui_expect icmp 60 "$MODEL" || return 1
+	open_resume_fixture icmp "$tag" || return 1
+	tui_keys icmp Enter
+	tui_expect icmp 30 "Import stock session" || return 1
+	tui_keys icmp Enter
+	tui_expect icmp 90 "Resumed session" || return 1
+	tui_expect icmp 30 "IMPORT-CANARY-6208" || return 1
+	tui_wait_idle icmp 60 || return 1
+	if pane icmp | grep -q "OLD-PRE-6208"; then return 1; fi
+	tui_keys icmp 'Reply with only "ANSWER:" immediately followed by the secret codeword from the summary, and nothing else.'; sleep 1; tui_keys icmp Enter
+	tui_expect icmp 120 '[Aa][Nn][Ss][Ww][Ee][Rr][^A-Za-z0-9]{0,4}IMPORT-CANARY-6208' || return 1
+	tui_wait_idle icmp 90 || return 1
+	return 0
+}
+
+s_crosscwd() {
+	local tag="cross" other="$LAB/other-cwd" other_real stockdir stockpath
+	mkdir -p "$other"
+	other_real="$(cd "$other" && pwd -P)"
+	stockdir="$(stock_session_dir "$LAB_REAL")"
+	stockpath="$stockdir/resume-cross-$tag.jsonl"
+	make_fixture_variant "$STOCK_PLAIN" "$stockpath" "$other_real" "$tag" || return 1
+	tui_start cross "${BOOT_ARGS[@]}"
+	tui_expect cross 60 "$MODEL" || return 1
+	open_resume_fixture cross "$tag" || return 1
+	tui_keys cross Enter
+	tui_expect cross 30 "Import stock session" || return 1
+	tui_keys cross Enter
+	tui_expect cross 90 "Resumed session" || return 1
+	tui_expect cross 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle cross 60 || return 1
+	# Imported session lands under the header cwd's durable root, not the lab's.
+	[ "$(count_imported_for "$other_real" "stock-import-plain-0001-$tag")" = "1" ] || return 1
+	[ "$(count_imported_for "$LAB_REAL" "stock-import-plain-0001-$tag")" = "0" ] || return 1
+	# New session in the other cwd; its /sessions picker lists the imported one.
+	slash_cmd cross "/new"
+	tui_expect cross 30 "New session started" || return 1
+	tui_expect cross 60 "$MODEL" || return 1
+	slash_cmd cross "/sessions"
+	tui_expect cross 30 "Switch to durable session" || return 1
+	tui_expect cross 20 "IMPORT-CANARY" || return 1
+	tui_keys cross Enter
+	tui_expect cross 60 "Resumed session" || return 1
+	tui_expect cross 30 "IMPORT-CANARY-5107" || return 1
+	tui_wait_idle cross 60 || return 1
+	# And /sessions from the imported session lists the new one (carrier under the other cwd).
+	slash_cmd cross "/sessions"
+	tui_expect cross 30 "Switch to durable session" || return 1
+	tui_keys cross Enter
+	local waited=0
+	while [ "$waited" -lt 60 ]; do
+		pane cross | grep -q "IMPORT-CANARY-5107" || break
+		sleep 2; waited=$((waited + 2))
+	done
+	if pane cross | grep -q "IMPORT-CANARY-5107"; then return 1; fi
+	return 0
+}
+
+s_fork() {
+	tui_start fork "${BOOT_ARGS[@]}"
+	tui_expect fork 60 "$MODEL" || return 1
+	tui_keys fork "Remember FORK-ROUND1-3201. Reply with just that token."; sleep 1; tui_keys fork Enter
+	tui_expect2 fork 90 "FORK-ROUND1-3201" || return 1
+	tui_wait_idle fork 90 || return 1
+	tui_keys fork "Remember FORK-ROUND2-3202. Reply with just that token."; sleep 1; tui_keys fork Enter
+	tui_expect2 fork 90 "FORK-ROUND2-3202" || return 1
+	tui_wait_idle fork 90 || return 1
+	slash_cmd fork "/fork"
+	tui_expect fork 30 "Fork from Message" || return 1
+	tui_expect fork 20 "FORK-ROUND1-3201" || return 1
+	tui_expect fork 20 "FORK-ROUND2-3202" || return 1
+	# default selection is the newest user message; Up picks the first one
+	tui_keys fork Up; sleep 1
+	tui_keys fork Enter
+	tui_expect fork 60 "Forked to new session" || return 1
+	tui_wait_idle fork 60 || return 1
+	sleep 1
+	if pane fork | grep -q "FORK-ROUND2-3202"; then return 1; fi
+	tui_expect fork 20 "FORK-ROUND1-3201" || return 1
+	# clear the prefilled selected text: the child transcript is empty
+	tui_keys fork C-c; sleep 1
+	if pane fork | grep -q "FORK-ROUND1-3201"; then return 1; fi
+	tui_keys fork "Reply with exactly: forked-child-ok"; sleep 1; tui_keys fork Enter
+	tui_expect2 fork 90 "forked-child-ok" || return 1
+	tui_wait_idle fork 90 || return 1
+	slash_cmd fork "/sessions"
+	tui_expect fork 30 "Switch to durable session" || return 1
+	tui_expect fork 20 "FORK-ROUND1-3201" || return 1
+	tui_keys fork Escape; sleep 1
+	check_fork_sidecar "$LAB_REAL" before || return 1
+	return 0
+}
+
+s_clone() {
+	tui_start cln "${BOOT_ARGS[@]}"
+	tui_expect cln 60 "$MODEL" || return 1
+	tui_keys cln "Remember CLONE-ONE-5501. Reply with just that token."; sleep 1; tui_keys cln Enter
+	tui_expect2 cln 90 "CLONE-ONE-5501" || return 1
+	tui_wait_idle cln 90 || return 1
+	tui_keys cln "Remember CLONE-TWO-5502. Reply with just that token."; sleep 1; tui_keys cln Enter
+	tui_expect2 cln 90 "CLONE-TWO-5502" || return 1
+	tui_wait_idle cln 90 || return 1
+	slash_cmd cln "/clone"
+	tui_expect cln 60 "Cloned to new session" || return 1
+	tui_wait_idle cln 60 || return 1
+	sleep 1
+	tui_expect cln 30 "CLONE-ONE-5501" || return 1
+	tui_expect cln 30 "CLONE-TWO-5502" || return 1
+	tui_keys cln "Reply with exactly: cloned-ok"; sleep 1; tui_keys cln Enter
+	tui_expect2 cln 90 "cloned-ok" || return 1
+	tui_wait_idle cln 90 || return 1
+	check_fork_sidecar "$LAB_REAL" at || return 1
+	return 0
+}
+
+s_switchregress() {
+	tui_start swr "${BOOT_ARGS[@]}"
+	tui_expect swr 60 "$MODEL" || return 1
+	tui_keys swr "Remember REGRESS-A-8801. Reply with just that token."; sleep 1; tui_keys swr Enter
+	tui_expect2 swr 90 "REGRESS-A-8801" || return 1
+	tui_wait_idle swr 90 || return 1
+	slash_cmd swr "/new"
+	tui_expect swr 30 "New session started" || return 1
+	tui_expect swr 60 "$MODEL" || return 1
+	slash_cmd swr "/sessions"
+	tui_expect swr 30 "Switch to durable session" || return 1
+	tui_expect swr 20 "REGRESS-A-8801" || return 1
+	tui_keys swr Enter
+	tui_expect swr 60 "Resumed session" || return 1
+	tui_expect swr 30 "REGRESS-A-8801" || return 1
+	tui_wait_idle swr 60 || return 1
+	slash_cmd swr "/extensions"
+	tui_expect swr 30 "启动加载的扩展" || return 1
+	tui_expect swr 20 "完成：保存并重载|取消：不保存退出" || return 1
+	tui_keys swr Escape
+	return 0
+}
+
 # --- run ----------------------------------------------------------------------
 
 echo "lab: $LAB"
@@ -851,6 +1281,15 @@ want hiddenmsg && scenario hiddenmsg s_hiddenmsg hmsg
 want toolresult && scenario toolresult s_toolresult tresult
 want skill && scenario skill s_skill skill
 want print && scenario print s_print prnt
+want import && scenario import s_import imp
+want importidem && scenario importidem s_importidem iid
+want importcopy && scenario importcopy s_importcopy icp
+want importbad && scenario importbad s_importbad ibd
+want importcomp && scenario importcomp s_importcomp icmp
+want crosscwd && scenario crosscwd s_crosscwd cross
+want fork && scenario fork s_fork fork
+want clone && scenario clone s_clone cln
+want switchregress && scenario switchregress s_switchregress swr
 
 echo
 echo "════ e2e summary: $PASS passed, $FAIL failed"

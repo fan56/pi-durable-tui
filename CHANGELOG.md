@@ -6,6 +6,103 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
+## [0.14.0] — 2026-12-19
+
+### Added
+
+- **Stock pi JSONL sessions import into durable sessions through `/resume` and `/import`.**
+  `/resume` pre-flights the selected session before teardown, confirms once
+  (`Import stock session`) on first import, then creates a new durable session
+  under the effective cwd and switches; the source file is not modified.
+  Re-running `/resume` on the same content reuses the already imported session
+  without a confirmation, while changed content imports as a new session.
+  `/import <path.jsonl>` imports the copy upstream makes and removes it after a
+  successful switch or rollback (the source file is never deleted).
+  Imported diagnostics report `Imported N messages into a durable session` and
+  `Not imported: …` for counted drops; provenance is stored in
+  `session.json.importedFrom` (`8d112acbe`).
+- **`/fork` and `/clone` branch into a new durable session directory.** `/fork`
+  slices the active view before the selected user message and `/clone` at the
+  current leaf (when the leaf is a metadata entry, it clones from the nearest
+  message); the new sidecar records `parent` and inherits the parent title, and
+  the new session is seeded with the parent's current model and thinking level
+  (`4ebbdf4d5`, `8900bb37e`).
+- **`session_start` reasons are passed through to the durable session.** The
+  facade forwards `sessionStartEvent` to `createAgentSessionFromServices`, so
+  `resume` / `fork` reasons reach `AgentSession` (`8e8946754`).
+
+### Fixed
+
+- **The bundled entry point now runs `main()`.** Release bundles import
+  `durable-tui-runtime.js` behind the `durable-tui.js` launcher, so the
+  direct-execution guard never matches there; the launcher now calls the
+  exported `main()`, while source runs still use the guard (`a908e5f5d`).
+- **Rebuilt transcripts keep entry ids stable and imported compaction heads no
+  longer drop the retained segment.** The rebuilt header carries
+  `CURRENT_SESSION_VERSION` (an unversioned header triggered v1→v2 migration,
+  which reissued every entry id), and imported/forked compaction markers anchor
+  their `head` at the first written entry of the retained segment — an entry
+  dropped by mapping no longer pushes the anchor past the retained segment,
+  which used to make the whole retained segment disappear from context — or at
+  the post-compaction segment, else `"self"` (`8e8946754`, `41e59a91e`).
+- **Session locks are released on `/quit`, and orphan locks no longer block
+  `/sessions`.** `dispose()` now calls the lock's synchronous release on the
+  quit path, and the `/sessions` precheck only treats a lock directory as active
+  when it was refreshed within the 10-second orphan threshold; older orphan
+  locks are healed by the factory's lock acquisition. This fixes a defect
+  present since 0.13.0: quitting a session left its lock behind, and `/sessions`
+  permanently reported that session as "open in another process", so a session
+  the user had exited could not be switched back to through `/sessions`
+  (`8a710546f`).
+- **Failed switches no longer turn a rollback into process exit, and discard the
+  created directory while its lock is still held.** Facade `close()` returns its
+  in-flight promise and is idempotent; only a failed lock release rejects
+  `close()` (other cleanup-step failures are logged instead of aborting the
+  rollback), and a failed switch deletes the newly created directory before
+  releasing its lock so a concurrent `-c` cannot attach to it, then rolls back
+  to the previous session with a warning diagnostic (`ef62b3e5d`, `cbc2cfb51`,
+  `44e40f220`).
+- **Cross-directory idempotent lookups use the effective cwd, normalized, and
+  stop repeating the import confirmation.** The precheck and the factory look up
+  imported sessions under the effective cwd (the source header cwd when it
+  exists, otherwise the current cwd), `tuiSessionsRoot` hashes
+  `realpath(resolve(cwd))`, reuse takes the directory name as the location id,
+  and carrier resolution and rollback use the same normalized cwd — so an
+  already imported session is found and switched to instead of prompting again
+  (`a9d592f43`, `98e2b8dda`).
+- **`/extensions` targets the current session after a switch, and runtime-added
+  extensions carry into switched sessions.** The `__durableTui.session`
+  reference is refreshed after every successful switch, rollback and startup;
+  extension paths enabled at runtime are tracked as resolved load sources and
+  passed as extra extensions to every new facade instead of being replayed onto
+  the old session (`8d112acbe`, `2f7b6074e`).
+- **`/import` copy cleanup uses real guards without directory side effects.**
+  Cleanup removes a copy only when it did not exist before the event and lives
+  directly inside the cwd's stock default session directory (the resolved path
+  is frozen at registration, and the default directory path is computed without
+  the mkdir side effect of `getDefaultSessionDir`), so it never deletes files
+  outside that directory; the missing-cwd retry flag is also reset on each
+  terminal path (`fc186d4d9`, `e6a44ca94`).
+- **`/fork` and `/clone` translate session entry ids to durable entry ids.** The
+  stock fork selector passes in-memory session entry ids while `planFork`
+  matches durable numeric ids; the facade now keeps both directions (also on
+  switched sessions) and the fork host translates the cut point, so `/fork` and
+  `/clone` no longer fail with entry-not-found (`59ad4f414`, `33e824cc8`,
+  `3a4c29e62`).
+- **`/clone` works after metadata entries such as model changes or session
+  renames.** When the current leaf has no durable id, the fork host walks the
+  in-memory parent chain to the nearest mapped active entry and clones there
+  (`8900bb37e`).
+- **Fork and tree handlers reset the missing-cwd retry flag.** A stale retry
+  flag from a previous `/resume` event can no longer affect the next fork or
+  tree command (`001b0263d`).
+
+### Changed
+
+- **`/tree` notice now points at `/fork`**: `durable-tui: tree navigation is not
+  supported — use /fork to branch from a message, or /new for a fresh session
+  (staying in the current session)` (`4ebbdf4d5`).
+
 ## [0.13.0] — 2026-12-19
 
 ### Upstream sync

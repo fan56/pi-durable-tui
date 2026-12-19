@@ -10,6 +10,7 @@
 // from an older boot still reads as held, then heals as an orphan), but all
 // timers are ours and guarded.
 
+import { rmSync } from "node:fs";
 import { mkdir, rm, stat, utimes } from "node:fs/promises";
 import { sleep } from "../../utils/sleep.ts";
 
@@ -19,6 +20,8 @@ const LOCK_ORPHAN_MS = 10_000;
 export interface DirectoryLock {
 	/** Stop the refresher and remove the lock directory. Idempotent. */
 	release(): Promise<void>;
+	/** Synchronous variant for process exit paths that cannot await. Idempotent. */
+	releaseSync(): void;
 }
 
 function lockDirOf(directory: string): string {
@@ -89,19 +92,31 @@ export async function lockSessionDirectory(directory: string, retries = 0): Prom
 	}, LOCK_REFRESHER_MS);
 	refresher.unref();
 
+	const releaseSync = (): void => {
+		if (released) return;
+		released = true;
+		clearInterval(refresher);
+		try {
+			rmSync(lockDir, { recursive: true, force: true });
+		} catch {
+			// Best-effort: an already-gone or busy lock directory is left to orphan healing.
+		}
+	};
+
 	return {
 		release: async () => {
-			if (released) return;
-			released = true;
-			clearInterval(refresher);
-			await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+			releaseSync();
 		},
+		releaseSync,
 	};
 }
 
-/** Probe without any acquisition side effect: held = lock dir exists. */
-export async function isSessionDirectoryLocked(directory: string): Promise<boolean> {
-	return stat(lockDirOf(directory))
-		.then(() => true)
-		.catch(() => false);
+/**
+ * Probe without any acquisition side effect: held = lock dir exists and was
+ * refreshed within LOCK_ORPHAN_MS. Uses the same orphan threshold as
+ * lockSessionDirectory so an orphan heals instead of reading as held.
+ */
+export async function isSessionDirectoryLockActive(directory: string): Promise<boolean> {
+	const lockStat = await stat(lockDirOf(directory)).catch(() => null);
+	return lockStat !== null && Date.now() - lockStat.mtimeMs < LOCK_ORPHAN_MS;
 }

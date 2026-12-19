@@ -1,4 +1,4 @@
-# durable-tui (v0.13.0)
+# durable-tui (v0.14.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -38,7 +38,10 @@ over env). Sessions live under
 `~/.pi/agent/experimental/durable-tui-sessions/<cwd-hash>/`, one directory per
 session (`session.sqlite` + `session.json` sidecar), locked by an atomic
 `<session-dir>.lock` directory with an orphan-healing refresher (`lock.ts`,
-self-contained mkdir lock — `proper-lockfile` is no longer used).
+self-contained mkdir lock — `proper-lockfile` is no longer used). `/quit`
+releases the lock synchronously on dispose; the `/sessions` precheck only
+treats a lock refreshed within the orphan threshold as active, and older
+orphan locks are healed when the factory acquires the lock.
 `~/.pi/agent` otherwise stays untouched.
 
 ## Layout
@@ -56,8 +59,17 @@ self-contained mkdir lock — `proper-lockfile` is no longer used).
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
 | `session-meta.ts` | `session.json` sidecars: identity, `/name` persistence, `--list` |
-| `session-guard.ts` | cancels unsupported session switches / forks / tree navigation before the runtime tears the live session down |
-| `sessions-extension.ts` | v0.4: the `/sessions` picker — lists sidecars, excludes the current session, pre-validates the target's lock, switches through a carrier path the runtime factory resolves |
+| `session-guard.ts` | gates session switches / forks / tree navigation before teardown: passes carrier paths through, pre-flights stock JSONL `/resume`/`/import` targets (confirm once on first import), registers a one-shot switch token, and refuses `/tree` pointing at `/fork` |
+| `sessions-extension.ts` | v0.4: the `/sessions` picker — lists durable sidecars, excludes the current session, pre-validates the target's lock, switches through a carrier path the runtime factory resolves |
+| `session-switch-host.ts` | runtime factory for `/sessions`, `/resume`, `/import`, `/fork`, `/clone` and `/new`: resolves the switch branch from the one-shot token, reuses imported sessions by content hash, writes imports/forks into new directories, cleans `/import` copies, rolls back to the previous session on failure, and keeps `current` / `__durableTui.session` fresh |
+| `session-import-types.ts` | contract types only: `ImportPlan`, `ForkPlan`, `PendingSwitch`, `DurableTuiSeam`, sidecar seed and facade additions |
+| `session-import-mapping.ts` | stock session entry → durable import draft (message roles, branch summary, bash execution, custom entries, compaction, system), `context_edit` pre-application, `seedAgent` / `title` / `name` extraction |
+| `session-import-plan.ts` | pure plan of one stock session import: active-segment selection (retained segment + post-compaction), mapping, skip counts, metadata |
+| `session-import-hash.ts` | canonical content hash (idempotency key) for import plans |
+| `session-import-write.ts` | writes an `ImportPlan` in one durable commit (entries first, trailing compaction marker last) and verifies the projection |
+| `session-fork-plan.ts` | slices a parent's active entries by view index into a `ForkPlan` (rewrites `head` and `edits` targets; empty slice allowed) |
+| `session-import-seam.ts` | one-shot switch tokens on `globalThis.__durableTui` and `/import` copy cleanup with its guards |
+| `session-import-wiring.ts` | binds the mapping / plan / fork helpers into the switch host's `planImport` and `planFork` collaborators |
 | `extensions-manager.ts` | v0.5: the `/extensions` picker — toggle-and-save the startup extension set; appends new picks to the live loader and reloads (installed npm packages resolve to their managed directory) |
 | `activity-panel.ts` | v0.7: the activity panel — one viewport above the editor alternating live model thinking (🧠) and live tool output (🔧 + elapsed), auto-hiding on settle; ships always-on with the entry |
 | `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions`; `resolveExtensionBootPlan` decides upstream discovery vs. explicit enabled paths |
@@ -75,6 +87,78 @@ Typecheck: 仓库根 `npx tsc --noEmit`。
 
 - `tui.custom-entry`：data `{ customType, data? }`；只用于显示/状态，不进模型上下文（`pi.appendEntry`）。
 - `tui.custom-message`：data `{ customType, display }` 加 `model` 里的用户消息；`display: false` 时界面不显示（隐藏上下文消息），模型仍可见。
+
+## 导入与分叉（/resume、/import、/fork、/clone）
+
+durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → 一个新的 durable 会话目录 → 切换过去」。所有预检与确认在 `session_before_switch` / `session_before_fork` 里、teardown 之前完成；工厂拿到一次性切换令牌后只做机械步骤，任何失败都会回退到切换前的会话并给出 warning 诊断。
+
+### `/resume` — 导入普通 pi 会话
+
+- `/resume` 仍用原版选择器（列出普通 JSONL 会话）；durable 会话用 `/sessions` 选。
+- 选中普通会话后在 teardown 之前预检：文件不可读、缺少 `session` header、或活动段没有可导入内容时，提示 warning 并留在当前会话。源 cwd 不存在时交给原版 Continue / Fork / Cancel 提示；选 Continue 后按生效 cwd 重跑流程。
+- 幂等查找按**生效 cwd** 的 durable 会话根进行：源 header 的 cwd 存在时用它，否则用当前 cwd（按 `realpath(resolve(cwd))` 归一化）。该根下已有相同内容哈希的导入（`session.json.importedFrom.contentHash`）时，`/resume` 不再确认，直接切到已导入的那份；复用的 `locationId` 取目录名，不信任 sidecar 里的 `id`。
+- 首次导入弹一次确认：`Import stock session` / `This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.`。取消会提示 `durable-tui: import cancelled — staying in the current session` 并留在原会话；确认后按生效 cwd 新建 durable 会话目录、写入并校验计划、重建转录后切换。**本功能不改写源 JSONL 文件**；上游 `SessionManager.open` 打开旧版本或末行缺换行的会话文件时的既有迁移/补换行改写行为不变。
+- 源文件内容变了（内容哈希不同）会重新确认并再导入一份新会话，不合并、不覆盖。成功后诊断：`Imported N messages into a durable session`（info）；有丢弃时追加 `Not imported: <reason> <count>, ...`（warning）。
+- 没有 UI（`!ctx.hasUI`）时无法确认，取消切换并提示 warning。
+- 导入会话就是普通 durable 会话，出现在 `/sessions` 与 `--list`。`title` = 路径上第一条有文本的用户消息（截 120 字），`name` = 最后一条 `session_info`，来源记录在 `session.json.importedFrom`（`sourceId`、`sourceCwd`、`sourceCreatedAt`、`contentHash`、`skipped`）。
+
+### `/import <path.jsonl>`
+
+- 原版命令先确认 `Import session` / `Replace current session with <path>?`，再把源文件复制到当前会话目录（重名加 `-1`、`-2`……），并在复制前发 `session_before_switch("resume", <副本路径>)`。
+- 事件触发时上游副本尚不存在，守卫登记一次性 `import` 令牌，不再二次确认；工厂用上游已打开的 manager 重新计划，写入并切换到新 durable 会话。原版最终状态为 `Session imported from: <path>`。
+- 切换成功后（失败回退时也）删除上游留下的副本，守卫：事件前目标不存在（`destinationExistedBefore === false`）、目标直接位于该 cwd 的原版默认会话目录之内；守卫在事件登记时冻结解析后的目标路径（`resolvedTargetPath`），默认目录路径按原版规则计算且不触发建目录副作用。清理失败只记日志。若进程在「复制之后、清理之前」崩溃，会残留一个副本，该副本会出现在 `/resume` 列表里。
+- 源文件本来就在默认会话目录且同名（`sourceAlreadyStored`）时上游不复制；守卫把该已有路径按 `/resume` 目标处理（命中内容哈希则复用，否则弹导入确认），源文件保留。事件里拿不到源路径，所以这种情况下可能在上游确认之外再看到一次导入确认。
+- 源文件不存在时上游在发事件前就抛 `SessionImportFileNotFoundError`。内容为空/缺 header 等情况在工厂里失败，回退到原会话并显示 warning。
+
+### `/fork` 与 `/clone`
+
+- `/fork` 使用原版用户消息选择器，数据来自当前 facade 的内存转录，因此只列**当前活动转录**里的用户消息（原文件里已被压缩掉的历史和其它分支不在列表里）；`/clone` 在当前叶子处分叉，叶子是元数据条目（模型切换、会话改名等）时沿内存父链回落到最近一条已映射的活动条目。
+- `before` 要求所选条目是 `pi.user`，保留它之前的条目；`at` 保留到该条目（含）。切片按活动视图的数组下标（head 标记在前、其后是更早的保留条目），不按数值 id；`pi.compaction.head` 与 `edits[].target` 按位置重写到切片内。没有消息的空切片是合法空会话（等价 `/new` 加一条 `parent` 记录）。
+- 切换宿主在父会话的当前 cwd 下新建 durable 目录，`session.json` 记录 `parent: { id, entryId, position }`，继承父会话 `title`（不继承 `name`），并用父会话**当前**的模型与思考档初始化新会话。父会话本身不变。
+- 切换后原版 TUI 行为不变：`/fork` 回填所选消息文本并显示 `Forked to new session`，`/clone` 清空编辑器并显示 `Cloned to new session`。
+
+### 导入映射与丢弃项
+
+活动段对齐原版 `buildContextEntries`：有 compaction 时是「从 `firstKeptEntryId` 到最近一次 compaction 之前」的保留段 + compaction 之后的条目；`firstKeptEntryId` 悬挂时丢弃全部 compaction 之前的条目；没有 compaction 时是整条路径。
+
+计入 `skipped`（也出现在 `Not imported:` 提示里）：
+
+- `offBranch`：不在当前活动叶子路径上的条目。
+- `preCompaction`：最近一次 compaction 之前、且不属于保留段的条目。
+- `keptCompaction`：保留段里的旧 compaction 条目（fork 切片里非首条 compaction 也计这里）。
+- `keptSystem`：保留段里的 `role: "system"` 消息（原版活动段同样排除）。
+- `compactionDetails`：最近一次 compaction 的 `tokensBefore`、`details`、`usage`、`fromHook`、`systemMessage` 每项各计 1。
+- `excludedBash`：`excludeFromContext: true` 的 `bashExecution` 消息。
+- `orphanToolResult`：`toolCallId` 不在活动 assistant 工具调用里的 toolResult。
+- `contextEditOmitted`：被 `replacement: null` 的 `context_edit` 丢弃的目标消息。
+- `label`、`usage`：标签与用量记录（导入会话累计用量从 0 开始）。
+- `unknownKind`：未知条目类型或形状；永不因未知类型中断。
+
+映射与降级：
+
+- `message`：user → `pi.user`；assistant → `pi.assistant`（一条消息一条条目，`stopReason` 原样保留，但 durable 投影不把 `aborted` / `error` / `deferred` 的 assistant 送进模型上下文）；toolResult → `pi.tool-result`（`data: { diagnostics: [] }`）；system → `pi.system`（`content` 为 null 变空串）；`bashExecution` → `pi.user`（套 `bashExecutionToText`）；`role: "custom"` → `tui.custom-message`。`custom` 条目 → `tui.custom-entry`；`custom_message` → `tui.custom-message`（不写 `echoToken`）；`branch_summary` → 套分支摘要前缀/后缀的 `pi.user`；最近一次 compaction → 单独的 `plan.compaction`，最后写入 `pi.compaction`（摘要包装串、`data: { reason: "manual" }`，`head` 解析到保留段第一条已写条目，否则后续段第一条，否则 `"self"`）。
+- `model_change` / `thinking_level_change` 不写条目，进入 `seedAgent`：思考档取最后一条 `thinking_level_change`，缺省 `"off"`；模型取最后一条 `model_change` 与最后一条 assistant 消息的 provider/model 中靠后的那个。优先级：`seedAgent` > 启动 `--provider/--model` > 设置默认；模型不可用或思考档不受支持时回落默认并给 warning 诊断。
+- `session_info` 不写条目，最后一条成为 `session.json.name`。
+- `context_edit` 在写入前对活动段预应用（同一目标以活动段内最后一条为准；`replacement: null` 丢弃目标）。与原版差异：会改变 TUI 显示的原始消息内容，原版只改模型投影；`replacement` 替换对 `bashExecution` / `branch_summary` 目标不生效（它们映射为普通用户消息后按原角色无法替换，`replacement: null` 仍会丢弃目标）。
+- header 不写条目，只记录 `importedFrom`；导入会话归属**生效 cwd**，不是源 cwd。
+- 时间戳：durable 条目没有逐条时间；转录重建给每个导入条目同一个导入时刻，`createdAt` 也是导入时刻（源文件里的时间丢失）。
+- 不导入：compaction 之前的历史、累计用量、扩展会话文档（`store()/load()`）与任务；fork 同样不带这些，也不带分叉点当时的模型与思考档。
+- 显示差异：`branch_summary` 与 `bashExecution` 显示为普通用户消息，没有原版的摘要通知行或命令块样式。
+- 幂等键是计划内容的规范哈希（源 session id、seed agent、写入条目、保留段计数、compaction），不含源文件字节：换行修复、迁移改写、被丢弃的分支都不改变哈希，只有活动段内容变化才改变。
+
+### 已知差异与瑕疵
+
+- 分叉点当时的模型与思考档不保留，新会话取父会话当前值。
+- 工厂失败回退时，先显示回退的 warning 诊断，上游随后仍会显示成功文案（`Forked to new session`、`Cloned to new session`、`Resumed session`、`Session imported from: <path>`）。
+- `/tree` 仍然只拒绝并提示，文案指向 `/fork`（第二阶段 `forkAndSwitch` 未做）。
+- `/resume` 与 `/sessions` 是两个选择器：前者是原版普通会话选择器（现可导入），后者列出 durable 会话。
+- 诊断按「类型 + 文案」去重，同一进程里两次内容相同的导入提示，第二次不显示。
+- `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前目标不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径），`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
+- 空切片按票放行：`planFork` 允许空切片生成空 `ForkPlan`（等价 `/new` 加一条 `parent` 记录），不视为错误。
+- 幂等查找按生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根进行：源 cwd 存在时，同一源文件即使从另一个 cwd `/resume` 也会复用该根下的同一会话；只有源 cwd 不存在且从不同当前 cwd 继续导入时才会各得一个会话。
+- `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
+- `/fork` 选择器只列当前活动转录里的用户消息；在保留段第一条用户消息之前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档、任务、compaction 之前的历史与累计用量。
+- `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件会按普通会话导入，该派生文件不清理。
 
 ## Verified (2026-10-08, real model)
 
@@ -102,7 +186,6 @@ from the facade prompt path.
 
 ## Not wired（按当前阶段的设计）
 
-`/fork` 与 `/tree`（durable 无会话内分支树，用 `/sessions` + `/new` 代替）；
-`/import`；普通 JSONL 会话的 `/resume`（明确拒绝，用 `/sessions`）；rpc 模式；
-`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。已知差异见仓库根
-`README.md` 的「已知差异」小节。
+`/tree`（durable 没有会话内分支树，仍会拒绝并提示改用 `/fork` 或 `/new`）；
+`rpc` 模式；`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
+已知差异见仓库根 `README.md` 的「已知差异」小节。
