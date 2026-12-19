@@ -228,6 +228,7 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			activeEntries: () => facade.activeEntries(),
 			durableEntryIdFor: (sessionEntryId) => facade.durableEntryIdFor(sessionEntryId),
 			agentConfig: () => facade.agentConfig(),
+			runState: () => facade.runState(),
 		});
 		seam.setSession(facade.session);
 		deps.onLocationChange?.(facade.locationId);

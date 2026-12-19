@@ -66,10 +66,11 @@ npm install --omit=dev
 ./pi-durable-tui --provider P --model M
 ./pi-durable-tui -p "prompt"         # print 模式（一次输出）
 ./pi-durable-tui --mode json         # print 模式输出 JSON
+./pi-durable-tui --mode rpc          # RPC 模式（durable 会话上的 JSON-RPC stdin/stdout）
 ./pi-durable-tui --help
 ```
 
-Flags 与 `pi` 基本一致，缺少 RPC 模式。
+Flags 与 `pi` 基本一致，`--mode rpc` 在 durable 会话上运行上游 RPC 模式。
 
 ### 启动时的扩展模式
 
@@ -81,17 +82,18 @@ Flags 与 `pi` 基本一致，缺少 RPC 模式。
 
 **更新检查**：启动时对比 npm 上 `@aiwayds/pi-durable-tui` 的最新版本，24 小时最多检查一次（缓存于 `~/.pi/agent/durable-tui-update-check.json`）；有新版时提示 `npm i -g @aiwayds/pi-durable-tui`。包未发布、离线（`PI_OFFLINE`）或网络失败时静默。上游 pi 的更新提示（`Run pi update`）已禁用，避免把用户装回上游 pi。
 
-### 打印模式
+### 打印与 RPC 模式
 
-`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 不支持。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
+`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 运行上游 RPC 模式（JSONL 协议走 stdin/stdout），与 `-p` 同时给出时按上游优先级取 rpc。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
 
 ### 导入与分叉
 
 - `/resume`：用原版选择器选中普通 pi JSONL 会话后，先只读预检；该内容在生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根下已导入过则直接切到已导入的 durable 会话，否则首次弹一次确认（`Import stock session`），确认后复制成一个新的 durable 会话并切换。本功能不改写源文件（上游打开旧版本或末行缺换行的会话文件时的既有迁移/补换行行为不变）。同一份会话再次 `/resume` 不再确认；源内容变了会再导入一份新会话（不合并、不覆盖）。成功提示 `Imported N messages into a durable session`，有丢弃项时追加 `Not imported: …`。
 - `/import <path.jsonl>`：原版确认后把文件复制到会话目录再切换；成功后（以及失败回退时）删除上游留下的副本（仅当副本在事件前不存在、且直接位于该 cwd 的原版默认会话目录内；登记时冻结解析后的目标路径，源文件不会被删），源文件保留。源文件已在默认目录且同名时不复制，也不会被清理。
 - `/fork` 与 `/clone`：`/fork` 在所选用户消息之前分叉，`/clone` 在当前叶子处分叉（当前叶子是元数据条目时，克隆到最近一条消息）；都创建一个新目录的 durable 会话并切换过去（`Forked to new session` / `Cloned to new session`）。`/fork` 选择器只列当前活动转录里的用户消息，不列已被压缩掉的历史和其它分支。
+- `/tree`：近似实现 —— 在会话树里选中一条消息并确认后，在所选位置分叉出一个新的 durable 会话并切换过去，原会话完整保留。选 user 消息时新会话不含这条消息及之后的内容，编辑器预填原文（仅编辑器为空时）；选 assistant 消息时新会话包含到这条回复为止。与上游原地截断的已知差异：选 custom 消息时新会话保留该消息且不预填；「Summarize branch?」不会生成分支摘要；run 进行中触发会被拒绝并提示等待。
 - 导入丢弃/降级的内容（按 `importedFrom.skipped` 计数）：compaction 之前的历史、不在当前路径的分支、保留段里的 system 消息与旧 compaction、compaction 的 `tokensBefore`/`details`/`usage`/`fromHook`/`systemMessage`、`excludeFromContext` 的 bash 命令、无对应调用的 toolResult、被 `replacement: null` 省略的 `context_edit` 目标、`label`、`usage` 与未知类型。模型切换与思考档记录不写条目，改为新会话的初始模型/思考档（思考档缺省 `off`）；`context_edit` 在写入前预应用，会改变界面显示的原始消息内容。
-- 切换失败时回退到切换前的会话并显示 warning 诊断；工厂新建的空目录会被删除。
+- 切换失败时回退到切换前的会话并显示 warning 诊断；工厂新建的空目录会被删除。切换失败且回退也失败时，交互、print、RPC 三种模式都会打印恢复步骤（用 `--session <id>` 重新打开）并以非 0 退出码退出。
 
 ### In the TUI
 
@@ -134,17 +136,11 @@ Verified against a real model:
   `@aiwayds/pi-powerline-footer`.
 - Steering mid-run, `/compact`, `/model` switching.
 
-## Not wired（按当前阶段的设计）
-
-- `/tree` —— durable 没有会话内分支树，仍只拒绝并提示，文案指向 `/fork`（分支用 `/fork`，或 `/new` 开新会话）。
-- `rpc` 模式。
-- MCP 的完整 codemode 语义 —— 非 `direct` 曝光的工具按 `direct` 镜像进模型工具面，`codemode` / `deferred` / `model-only` 没有原版隔离语义（降级映射）。
-
 ## 已知差异
 
 - `before_agent_start` 的 `systemPrompt` 覆盖以请求期投影作用于本次 run（不写转录，`tools` 声明保留）；run 内 `ctx.getSystemPrompt()` 仍返回普通提示；进程重启后的续跑部分与排队输入转成的下一个 run 用普通提示（后者不再触发 `before_agent_start`）。
 - `tool_result` 事件里的 `input` 是模型原始参数，不反映扩展改写或参数校验后的结果。
-- 非 `direct` 曝光的工具（`codemode` / `deferred` / `model-only`）按 `direct` 镜像进模型工具面：提示词会变大；`hidden` 工具跳过。
+- 非 `direct` 曝光的工具按精确映射：`model-only` 只声明给模型（脚本不可见），`hidden` 不镜像；`codemode` / `deferred` 由门面安装的发现工具（durable `codemode` / `tool_search`）支撑、按原语义映射（callers / deferred + namespace），发现工具不可用时才降级为 `direct` 镜像（提示词会变大），降级 stderr 提示只对这两类打。
 - 禁用某个扩展包不会屏蔽它提供的主题。
 - 运行中 `triggerTurn: false` 的 `sendMessage` 不在当前轮立即生效，而是在下一个上下文边界落地。
 - idle 状态下 `deliverAs: "nextTurn"` 的 `sendMessage` 写入上下文但不触发 run。
@@ -152,7 +148,8 @@ Verified against a real model:
 - `--no-extensions` 与 `--with-extensions` 同时出现时以 `--no-extensions` 为准。
 - 忙时续跑回退会往上下文写入一条模型可见的 `Continue.`（隐藏条目）。
 - `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
-- 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。
+- 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。空闲时的 steer / followUp 在提交前与 `prompt()` 一样预检模型与鉴权；durable 下空闲时的 steer 会直接启动一个 run（上游只入队不启动）。
+- 配置了 `mcp.json` 时，内置 MCP 扩展默认加载（经 `extensionFactories`，与上游 main.ts 同通道），无需 `-e builtin:mcp`；settings 的 `-builtin:mcp` 仍可禁用它，显式 `--no-extensions` 时不加载。
 - footer 等插件的消息计数口径可能与原版差 1（统计的事件面不同）。
 - `/quit` 退出时会同步释放会话锁；`/sessions` 预检只把在孤儿阈值内刷新过的锁当作被占用，残留的孤儿锁不再误报「被另一个进程打开」，由切换时的取锁流程自愈。
 - 转录里的工具只保留一行审计（`✓/✗/⚡ 工具名 + 参数摘要`），完整输出在 activity 面板显示，模型开始输出回复后 1 秒自动隐藏（既有设计，不是工具输出丢失）。
@@ -168,7 +165,6 @@ Verified against a real model:
   - `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径）；源文件已在默认会话目录且同名时按 `/resume` 流程处理（命中内容哈希则复用，否则可能再弹一次导入确认，源文件不删）；副本清理在切换成功或回退时执行，进程在复制后清理前崩溃会残留一个副本。
   - `/clone` 在当前叶子是元数据条目（模型切换、会话改名等）时，沿内存父链回落到最近一条已映射的活动条目处克隆。
   - `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件按普通会话导入，该派生文件不清理。
-  - `/tree` 仍只拒绝并提示指向 `/fork`。
 
 ## Relationship to upstream
 

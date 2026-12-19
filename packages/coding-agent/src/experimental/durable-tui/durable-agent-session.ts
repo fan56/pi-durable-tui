@@ -1687,6 +1687,11 @@ export async function createDurableTuiSession(
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
+							// Mirror prompt(): a claimed idle steer starts a run, so the
+							// model/auth preflight must reject here — at admission — instead
+							// of admitting the input and failing after the caller saw
+							// success. Busy queueing never waits on this gate.
+							await assertModelAndAuth();
 							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
 							// Ticket 020 §4.2 rule 1: install before the messages are written.
 							ownOverrideToken = applySystemPromptOverride(outcome);
@@ -1781,6 +1786,11 @@ export async function createDurableTuiSession(
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
+							// Mirror prompt(): a claimed idle followUp starts a run, so the
+							// model/auth preflight must reject here — at admission — instead
+							// of admitting the input and failing after the caller saw
+							// success. Busy queueing never waits on this gate.
+							await assertModelAndAuth();
 							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
 							// Ticket 020 §4.2 rule 1: install before the messages are written.
 							ownOverrideToken = applySystemPromptOverride(outcome);
@@ -2214,6 +2224,7 @@ export async function createDurableTuiSession(
 			conversationId: Number(root.id),
 			activeEntries: async (): Promise<EntryRecord[]> => [...(await root.context(context)).entries],
 			durableEntryIdFor: (sessionEntryId: string): EntryId | undefined => sessionIdToDurableId.get(sessionEntryId),
+			runState: (): DurableFacadeRunState => runState,
 			agentConfig: async (): Promise<SeedAgentConfig> => {
 				const agent = await root.agent(context);
 				const thinkingLevel = agent.thinkingLevel as string | undefined;

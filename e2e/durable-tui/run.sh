@@ -65,6 +65,19 @@ LAB="$E2E_ROOT/lab"
 AGENT_DIR="$LAB/agent"
 mkdir -p "$LAB"
 LAB_REAL="$(cd "$LAB" && pwd -P)"
+# tmux isolation must be guaranteed by the harness itself: without TMUX_TMPDIR
+# tmux talks to the user's default server (which carries unrelated sessions we
+# must never touch), so default to a private dir under $E2E_ROOT.
+if [ -z "${TMUX_TMPDIR:-}" ]; then
+	TMUX_TMPDIR="$E2E_ROOT/tmux"
+	export TMUX_TMPDIR
+	mkdir -p "$TMUX_TMPDIR"
+fi
+# Clipboard backup lives OUTSIDE $E2E_ROOT so an interrupt (Ctrl-C/SIGTERM)
+# cannot destroy the only copy of the user's clipboard content before it is
+# restored. Cleanup removes it only after a successful restore.
+CLIP_BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-durable-e2e-clip.XXXXXX")"
+CLIP_WROTE_MARKER="$CLIP_BACKUP_DIR/wrote-clipboard"
 SESSIONS_ROOT=""
 PASS=0
 FAIL=0
@@ -124,6 +137,15 @@ tui_start() { # tui_start <name> [entry args...]
 tui_keys() { t send-keys -t "$1" "${@:2}"; }
 
 pane() { t capture-pane -t "$1" -p; }
+
+# pane_logical <name> — capture the pane and emit every pair of adjacent
+# physical lines joined with a space. Wrapping splits one logical line across
+# several screen lines; adjacent pairs re-join those while still containing
+# every single-line needle, so assertions match text without depending on
+# where the 200-column wrap happened.
+pane_logical() {
+	t capture-pane -t "$1" -p | awk 'NR > 1 { print prev " " $0 } { prev = $0 }'
+}
 
 # tui_expect <name> <timeout-sec> <egrep-pattern> — poll until matched
 tui_expect() {
@@ -227,7 +249,7 @@ wait_file_contains() { # wait_file_contains <path> <fixed-substring> <timeout-se
 
 tui_kill() { t kill-session -t "$1" 2>/dev/null || true; }
 
-TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr ipaste"
+TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr tree ipaste"
 
 kill_all_tuis() {
 	local name
@@ -258,9 +280,28 @@ skip_scenario() { # skip_scenario <name> <reason>
 	echo "SKIP  $1 ($2)"
 }
 
+restore_user_clipboard_if_written() {
+	# Only touch the clipboard when this run actually wrote to it (marker set
+	# by the imagepaste gate). Restore failure keeps the backup dir alive and
+	# prints its path — never destroy the only copy of the user's content.
+	if [ ! -f "$CLIP_WROTE_MARKER" ]; then
+		rm -rf "$CLIP_BACKUP_DIR"
+		return 0
+	fi
+	if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		rm -rf "$CLIP_BACKUP_DIR"
+	else
+		echo "WARNING: clipboard restore failed; backup kept at $CLIP_BACKUP_DIR (clipboard.png / clipboard-text.txt)"
+	fi
+}
+
 cleanup() {
+	restore_user_clipboard_if_written
 	kill_all_tuis
-	if [ -n "$SESSIONS_ROOT" ] && [ -d "$SESSIONS_ROOT" ]; then
+	# SESSIONS_ROOT holds the durable conversation transcripts — exactly the
+	# evidence a kept lab is for. Wipe it only when the whole root goes anyway;
+	# with --keep it must survive for forensics (session.json / sidecars).
+	if [ "$KEEP" != 1 ] && [ -n "$SESSIONS_ROOT" ] && [ -d "$SESSIONS_ROOT" ]; then
 		rm -rf "$SESSIONS_ROOT"
 	fi
 	if [ "$KEEP" = 1 ]; then
@@ -270,6 +311,9 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM
+trap 'cleanup; trap - EXIT; exit 129' HUP
 
 # --- lab setup ---------------------------------------------------------------
 
@@ -774,7 +818,12 @@ s_hiddenmsg() {
 	tui_keys hmsg "Reply with only the final whitespace-separated token of the hidden context note you received. Do not explain."; sleep 1; tui_keys hmsg Enter
 	tui_expect hmsg 120 "hiddenword-4821" || return 1
 	wait_file_contains "$E2E_PROBE_MARKER" '"event":"context_with_system"' 30 || return 1
-	if pane hmsg | grep -q "PROBE-CTX"; then return 1; fi
+	# The note's marker rides on customType, which the model never sees (only the
+	# rendered "[customType]" label of a visible custom message shows it). Thinking
+	# is rendered natively and may quote the note text verbatim, so the note text
+	# itself must not be asserted against; the label only appears on a display:false
+	# regression.
+	if pane hmsg | grep -qF "[e2e-probe-hidden-PROBE-CTX]"; then return 1; fi
 	return 0
 }
 
@@ -1232,6 +1281,116 @@ s_clone() {
 	return 0
 }
 
+s_tree() {
+	# /tree selects a message in the session tree. The durable approximation
+	# (session-guard.ts session_before_tree) forks a new session at the selected
+	# entry and switches to it; the original session is preserved. Selecting an
+	# assistant reply cuts "at" it (context ends with that reply); selecting a
+	# user message directly cuts "before" it and prefills the empty editor with
+	# the message text. Assertions use the TREE_* notice fragments from
+	# session-guard.ts and TREE-marker probes with a fixed tail marker
+	# (DONE-A/DONE-B) so a new reply never has to be told apart from the echo
+	# by screen counting.
+	local reply_line
+	tui_start tree "${BOOT_ARGS[@]}"
+	tui_expect tree 60 "$MODEL" || return 1
+	tui_keys tree "Reply with exactly TREE-ONE"; sleep 1; tui_keys tree Enter
+	tui_expect2 tree 90 "TREE-ONE" || return 1
+	tui_wait_idle tree 90 || return 1
+	tui_keys tree "Reply with exactly TREE-TWO"; sleep 1; tui_keys tree Enter
+	tui_expect2 tree 90 "TREE-TWO" || return 1
+	tui_wait_idle tree 90 || return 1
+	tui_keys tree "Reply with exactly TREE-THREE"; sleep 1; tui_keys tree Enter
+	tui_expect2 tree 90 "TREE-THREE" || return 1
+	tui_wait_idle tree 90 || return 1
+
+	# --- subcase A: select round 1's assistant reply -> fork "at" it ---
+	slash_cmd tree "/tree"
+	tui_expect tree 30 "Session Tree" || return 1
+	# lowercase filter text: uppercase letters would hit the shift+t/shift+l
+	# tree bindings instead of the search field. The filter narrows the list
+	# and the cursor (› row) walks to round 1's assistant reply.
+	tui_keys tree "tree-one"; sleep 1
+	pane tree | grep "›" | grep -q "assistant:.*TREE-ONE" || return 1
+	tui_keys tree Enter
+	tui_expect tree 30 "Summarize branch?" || return 1
+	tui_keys tree Enter   # first option is "No summary"
+	tui_expect tree 60 "tree navigation forked a new session" || return 1
+	# upstream's successful in-place checkout shows "Navigated to selected
+	# point"; the durable approximation must fork a new session instead
+	if pane_logical tree | grep -qF "Navigated to selected point"; then return 1; fi
+	tui_wait_idle tree 60 || return 1
+	# child context ends with round 1: later tokens are gone (session switched)
+	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
+	tui_keys tree "Reply with only the TREE- markers you have seen in this conversation, comma separated, and end your reply with the word DONE-A."; sleep 1; tui_keys tree Enter
+	tui_expect2 tree 150 "DONE-A" || return 1
+	tui_wait_idle tree 150 || return 1
+	# whole-pane assertion AFTER the probe: the child transcript must contain
+	# round 1 only — a leaked marker anywhere on screen is a failure, no matter
+	# how the lines wrap. The reply must still name round 1: match anywhere in
+	# the block from the probe echo ("...DONE-A.") onward, so a reply that
+	# puts TREE-ONE and the DONE-A tail on separate lines (blank line between)
+	# doesn't false-fail.
+	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
+	reply_block="$(pane_logical tree | sed -n '/DONE-A\./,$p')"
+	printf '%s' "$reply_block" | grep -F "TREE-ONE" >/dev/null || return 1
+	check_fork_sidecar "$LAB_REAL" at || return 1
+
+	# --- back to the original session (it must be preserved) ---
+	slash_cmd tree "/sessions"
+	tui_expect tree 30 "Switch to durable session" || return 1
+	tui_keys tree Enter   # the parent session is the only non-current row
+	tui_expect tree 60 "Resumed session" || return 1
+	tui_expect tree 30 "TREE-THREE" || return 1
+	tui_wait_idle tree 60 || return 1
+
+	# --- subcase B: select round 2's user message -> fork "before" it + prefill ---
+	slash_cmd tree "/tree"
+	tui_expect tree 30 "Session Tree" || return 1
+	tui_keys tree "tree-two"; sleep 1
+	pane tree | grep "›" | grep -q "assistant:.*TREE-TWO" || return 1
+	tui_keys tree Up; sleep 1
+	pane tree | grep "›" | grep -q "user:.*TREE-TWO" || return 1
+	tui_keys tree Enter
+	tui_expect tree 30 "Summarize branch?" || return 1
+	tui_keys tree Enter   # "No summary"
+	tui_expect tree 60 "tree navigation forked a new session" || return 1
+	if pane_logical tree | grep -qF "Navigated to selected point"; then return 1; fi
+	tui_wait_idle tree 60 || return 1
+	# child context cuts before round 2; the editor is prefilled with the
+	# selected user message text, so TREE-TWO shows up in the editor only
+	if pane_logical tree | grep -qF "TREE-THREE"; then return 1; fi
+	pane_logical tree | grep -F "TREE-TWO" >/dev/null || return 1
+	tui_keys tree C-c; sleep 1   # clear the prefill
+	if pane_logical tree | grep -qF "TREE-TWO"; then return 1; fi
+	tui_keys tree "Reply with only the TREE- markers you have seen in this conversation, comma separated, and end your reply with the word DONE-B."; sleep 1; tui_keys tree Enter
+	tui_expect2 tree 150 "DONE-B" || return 1
+	tui_wait_idle tree 150 || return 1
+	# whole-pane assertion AFTER the probe: child B cuts before round 2, so
+	# TREE-TWO/TREE-THREE must not appear anywhere on screen (the editor was
+	# cleared of the prefill before the probe was sent). The reply must name
+	# round 1: match anywhere in the block from the probe echo ("...DONE-B.")
+	# onward, tolerating the reply split across lines (blank line between
+	# TREE-ONE and the DONE-B tail).
+	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
+	reply_block="$(pane_logical tree | sed -n '/DONE-B\./,$p')"
+	printf '%s' "$reply_block" | grep -F "TREE-ONE" >/dev/null || return 1
+	check_fork_sidecar "$LAB_REAL" before || return 1
+
+	# --- subcase C: Esc in the tree selector cancels and stays in the session ---
+	local before_esc
+	before_esc=$(pane tree | grep -cF "tree navigation forked")
+	slash_cmd tree "/tree"
+	tui_expect tree 30 "Session Tree" || return 1
+	tui_keys tree Escape; sleep 2
+	if [ "$(pane tree | grep -cF 'tree navigation forked')" != "$before_esc" ]; then return 1; fi
+	tui_expect tree 20 "TREE-ONE" || return 1   # still in child B's transcript
+	# stderr must stay clean across all three subcases: no extension errors,
+	# no stale-context leaks, no error lines from the navigation flow
+	if grep -Eq 'Extension "|stale|[Ee]rror' "$LAB/tree.err" 2>/dev/null; then return 1; fi
+	return 0
+}
+
 s_switchregress() {
 	tui_start swr "${BOOT_ARGS[@]}"
 	tui_expect swr 60 "$MODEL" || return 1
@@ -1255,56 +1414,188 @@ s_switchregress() {
 	return 0
 }
 
+# --- imagepaste clipboard gate ------------------------------------------------
+
+# clipboard_png_bytes <file> — dump the clipboard's PNG flavor to <file> as
+# raw bytes; leaves no/empty file when the clipboard has no PNG flavor.
+# (osascript prints the flavor as «data PNGf<hex>»; the multi-line
+# `«class PNGf» of the clipboard` phrasing does not parse under -e, so the
+# coercion form + hex decode is used instead.)
+clipboard_png_bytes() {
+	local hex
+	hex="$(osascript -e 'return (get the clipboard as «class PNGf»)' 2>/dev/null | sed -n 's/^«data PNGf\([0-9A-Fa-f]*\)»[[:space:]]*$/\1/p')"
+	[ -n "$hex" ] || return 1
+	printf '%s' "$hex" | xxd -r -p >"$1" 2>/dev/null || return 1
+	[ -s "$1" ] || return 1
+	return 0
+}
+
+# imagepaste_clip_backup <dir> — save the current clipboard flavors (text via
+# pbpaste, PNG via «class PNGf») so they can be restored byte for byte. When
+# both flavors are present the PNG wins on restore (single-flavor restore).
+imagepaste_clip_backup() {
+	local dir="$1"
+	pbpaste >"$dir/clipboard-text.txt" 2>/dev/null || : >"$dir/clipboard-text.txt"
+	clipboard_png_bytes "$dir/clipboard.png" || rm -f "$dir/clipboard.png"
+	return 0
+}
+
+# imagepaste_clip_restore <dir> — put the saved flavors back (PNG preferred).
+# Returns non-zero when the restore failed so the caller can keep the backup.
+# An originally-empty clipboard is left empty: writing "" would leave a
+# zero-length string flavor behind, which the gate would then treat as
+# "other content" and SKIP the next run.
+imagepaste_clip_restore() {
+	local dir="$1" rc=0
+	if [ -s "$dir/clipboard.png" ]; then
+		osascript -e "set the clipboard to (read (POSIX file \"$dir/clipboard.png\") as «class PNGf»)" >/dev/null 2>&1 || rc=1
+	elif [ -s "$dir/clipboard-text.txt" ]; then
+		pbcopy <"$dir/clipboard-text.txt" 2>/dev/null || rc=1
+	fi
+	return "$rc"
+}
+
+# imagepaste_gate <dir> — decide whether imagepaste may run; prints a SKIP
+# reason, or nothing when it may. Read-only until the scenario is eligible:
+# the functional write probe only runs when the clipboard is empty, holds
+# exactly this scenario's fixture bytes, or the user set E2E_CLIPBOARD=1, so
+# other clipboard content is never overwritten. On success the original
+# flavors stay saved in <dir> for s_imagepaste to restore at the end.
+imagepaste_gate() {
+	local dir="$1"
+	command -v osascript >/dev/null 2>&1 || { echo "osascript not available"; return; }
+	command -v pbpaste >/dev/null 2>&1 || { echo "pbpaste not available"; return; }
+	command -v pbcopy >/dev/null 2>&1 || { echo "pbcopy not available"; return; }
+	local info
+	info="$(osascript -e 'try
+	if (count of (clipboard info)) is 0 then return "EMPTY"
+	return "FULL"
+on error errText number errNum
+	return "ERR " & errNum & ": " & errText
+end try' 2>/dev/null)"
+	if [ "$info" != "EMPTY" ] && [ "$info" != "FULL" ]; then
+		echo "system clipboard not readable (${info:-no answer})"
+		return
+	fi
+	local eligible=0
+	if [ "${E2E_CLIPBOARD:-}" = "1" ]; then
+		# Only the exact value "1" is an explicit opt-in to overwrite the
+		# clipboard; any other value (including 0) must NOT enable the scenario.
+		eligible=1
+	elif [ "$info" = "EMPTY" ]; then
+		eligible=1
+	else
+		# FULL: a functional read = dump the PNG flavor and compare it with the
+		# fixture byte for byte; any other content belongs to the user.
+		if clipboard_png_bytes "$dir/gate-dump.png" && cmp -s "$dir/gate-dump.png" "$IMAGE_FIXTURE"; then
+			eligible=1
+		fi
+		rm -f "$dir/gate-dump.png"
+		if [ "$eligible" -ne 1 ]; then
+			echo "clipboard holds other content — rerun with E2E_CLIPBOARD=1 to opt in"
+			return
+		fi
+	fi
+	# Eligible: prove the pasteboard really carries data (a headless desktop
+	# may answer plain osascript but fail the data calls), then put the saved
+	# content back. The probe never sees other user content: the clipboard is
+	# empty or holds the fixture bytes here. The backup lives in $CLIP_BACKUP_DIR
+	# (outside $E2E_ROOT) so an interrupt cannot destroy it; the marker file
+	# tells cleanup this run actually wrote the clipboard.
+	imagepaste_clip_backup "$CLIP_BACKUP_DIR"
+	touch "$CLIP_WROTE_MARKER"
+	osascript -e 'set the clipboard to "E2E-CLIP-PROBE-7734"' >/dev/null 2>&1 || true
+	if [ "$(pbpaste 2>/dev/null)" != "E2E-CLIP-PROBE-7734" ]; then
+		if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+			rm -f "$CLIP_WROTE_MARKER"
+		fi
+		echo "system clipboard is not writable/readable"
+		return
+	fi
+	# probe done; put the saved content back and keep the backup files for
+	# s_imagepaste's final restore
+	if ! imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		echo "WARNING: probe restore failed; cleanup will retry from $CLIP_BACKUP_DIR"
+	fi
+	return
+}
+
+collect_ipaste_paths() {  # collect_ipaste_paths <tui> — record every pi-clipboard temp path on screen for cleanup
+	pane_logical "$1" | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' 2>/dev/null | sort -u >>"$LAB/ipaste-tempfiles.txt" || true
+}
+
 s_imagepaste() {
 	# Ctrl+V in interactive mode reads a system-clipboard image through the
 	# bundled native clipboard module, saves it as a temp PNG and inserts that
-	# path into the editor; the model then reads the path to see the image.
-	# Back up the user's text clipboard first and restore it when the scenario
-	# ends, even on failure. An empty backup means the clipboard had no text
-	# (empty or non-text) and cannot be restored.
-	pbpaste >"$LAB/clipboard-backup.txt" 2>/dev/null || true
+	# path into the editor; the model answers in a fixed ANSWER=<bg>,<shape>
+	# format so assertions never depend on wrapping or whole-screen counting.
+	# imagepaste_gate already saved the pre-existing clipboard flavors in
+	# $CLIP_BACKUP_DIR: restore them and delete the pasted temp files no
+	# matter how the body ends.
 	local rc=0
 	if ! s_imagepaste_body; then rc=1; fi
-	if [ -s "$LAB/clipboard-backup.txt" ]; then
-		pbcopy <"$LAB/clipboard-backup.txt" 2>/dev/null || true
+	if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		rm -f "$CLIP_WROTE_MARKER"
+	else
+		echo "WARNING: clipboard restore failed; backup kept at $CLIP_BACKUP_DIR (cleanup will retry)"
+	fi
+	if [ -s "$LAB/ipaste-tempfiles.txt" ]; then
+		local os_tmpdir
+		os_tmpdir="$(node -e 'process.stdout.write(require("os").tmpdir())')"
+		while IFS= read -r f; do
+			# Only delete paths under the system temp dir, never anything the
+			# screen text may have tricked us into collecting.
+			[ -n "$f" ] || continue
+			case "$f" in
+				"$os_tmpdir"/*) rm -f "$f" ;;
+				*) echo "skip deleting non-temp path: $f" ;;
+			esac
+		done <"$LAB/ipaste-tempfiles.txt"
 	fi
 	return $rc
 }
 
 s_imagepaste_body() {
+	local answer_re='ANSWER=[[:space:]]*[Rr][Ee][Dd][[:space:]]*,[[:space:]]*[Cc][Ii][Rr][Cc][Ll][Ee]'
+	# 1) clean editor -> Ctrl+V -> temp path in editor -> fixed-format answer
 	osascript -e "set the clipboard to (read (POSIX file \"$IMAGE_FIXTURE\") as «class PNGf»)" >/dev/null 2>&1 || return 1
 	tui_start ipaste "${BOOT_ARGS[@]}"
 	tui_expect ipaste 60 "$MODEL" || return 1
-	# 1) clean editor -> Ctrl+V -> path in editor -> prompt -> model reply
 	tui_keys ipaste C-v
 	tui_expect ipaste 20 'pi-clipboard-[0-9a-f-]+\.png' || return 1
+	collect_ipaste_paths ipaste
 	local pasted
-	pasted="$(pane ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | head -1)"
+	pasted="$(pane_logical ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | head -1)"
 	[ -n "$pasted" ] && [ -f "$pasted" ] || return 1
-	tui_keys ipaste "描述这张图里有什么，一句话"; sleep 1; tui_keys ipaste Enter
-	tui_expect ipaste 120 '红|红底|红色|red|Red' || return 1
-	tui_expect ipaste 30 '白|white|White' || return 1
-	tui_expect ipaste 30 '圆|circle|Circle' || return 1
+	# fixed format + a decoy example so the prompt echo cannot satisfy the
+	# ANSWER=red,circle assertion — only the model's own reply can
+	tui_keys ipaste "描述这张图。只回复一行，格式为 ANSWER=<背景颜色英文小写>,<中心形状英文小写>，例如 ANSWER=blue,triangle，不要写其他内容"; sleep 1; tui_keys ipaste Enter
+	tui_expect ipaste 150 "$answer_re" || return 1
 	tui_wait_idle ipaste 90 || return 1
-	# 2) typed text before Ctrl+V, then text after it: insertion stays at the cursor
+	pane_logical ipaste | grep -iE "$answer_re" >/dev/null || return 1
+	# 2) typed text before Ctrl+V, then text after it: insertion stays at the
+	# cursor; a SECOND temp file appears; the reply is judged by the fixed
+	# ANSWER line plus the TAIL2-OK marker, never by screen counting
 	osascript -e "set the clipboard to (read (POSIX file \"$IMAGE_FIXTURE\") as «class PNGf»)" >/dev/null 2>&1 || return 1
 	tui_keys ipaste "请看这张图："; sleep 1
 	tui_keys ipaste C-v
-	tui_expect ipaste 20 '请看这张图：/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' || return 1
-	local before_red before_circle
-	before_red=$(pane ipaste | grep -o '红' | wc -l | tr -d ' ')
-	before_circle=$(pane ipaste | grep -o '圆' | wc -l | tr -d ' ')
-	tui_keys ipaste " 用一句话说明背景颜色和中心形状"; sleep 1; tui_keys ipaste Enter
-	tui_expect ipaste 30 '请看这张图：.*pi-clipboard-[0-9a-f-]+\.png .*背景颜色和中心形状' || return 1
-	local waited=0 after_red after_circle
-	while [ "$waited" -lt 120 ]; do
-		after_red=$(pane ipaste | grep -o '红' | wc -l | tr -d ' ')
-		after_circle=$(pane ipaste | grep -o '圆' | wc -l | tr -d ' ')
-		if [ "$after_red" -gt "$before_red" ] && [ "$after_circle" -gt "$before_circle" ]; then break; fi
-		sleep 2; waited=$((waited + 2))
+	# The second path is inserted asynchronously; the first paste's path is
+	# still on screen, so poll until a NEW path appears (or bail on timeout).
+	local pasted2="" pwaited=0
+	while [ "$pwaited" -lt 20 ]; do
+		pasted2="$(pane_logical ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | tail -1)"
+		[ -n "$pasted2" ] && [ "$pasted2" != "$pasted" ] && break
+		sleep 1; pwaited=$((pwaited + 1))
 	done
-	[ "$waited" -lt 120 ] || return 1
-	tui_wait_idle ipaste 90 || return 1
+	[ -n "$pasted2" ] || return 1
+	[ "$pasted2" != "$pasted" ] || return 1
+	[ -f "$pasted2" ] || return 1
+	collect_ipaste_paths ipaste
+	tui_keys ipaste " 只回复两行：第一行格式为 ANSWER=<背景颜色英文小写>,<中心形状英文小写>，第二行只有 TAIL2-OK"; sleep 1; tui_keys ipaste Enter
+	tui_expect2 ipaste 150 "TAIL2-OK" || return 1
+	tui_wait_idle ipaste 120 || return 1
+	# the ANSWER line that also carries TAIL2-OK can only be the second reply
+	pane_logical ipaste | grep -iE "$answer_re" | grep -qF "TAIL2-OK" || return 1
 	if grep -q "Failed to paste from clipboard" "$LAB/ipaste.err" 2>/dev/null; then return 1; fi
 	if tui_dead ipaste; then return 1; fi
 	return 0
@@ -1376,10 +1667,14 @@ want crosscwd && scenario crosscwd s_crosscwd cross
 want fork && scenario fork s_fork fork
 want clone && scenario clone s_clone cln
 want switchregress && scenario switchregress s_switchregress swr
-if command -v osascript >/dev/null 2>&1 && osascript -e 'return 1' >/dev/null 2>&1 && command -v pbpaste >/dev/null 2>&1 && command -v pbcopy >/dev/null 2>&1; then
-	want imagepaste && scenario imagepaste s_imagepaste ipaste
-else
-	want imagepaste && skip_scenario imagepaste "requires a macOS desktop session (osascript + system clipboard)"
+want tree && scenario tree s_tree tree
+if want imagepaste; then
+	ipaste_skip="$(imagepaste_gate "$CLIP_BACKUP_DIR")"
+	if [ -n "$ipaste_skip" ]; then
+		skip_scenario imagepaste "$ipaste_skip"
+	else
+		scenario imagepaste s_imagepaste ipaste
+	fi
 fi
 
 echo

@@ -31,10 +31,10 @@ import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
 import { getAgentDir, VERSION } from "../../config.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
 import { takeOverStdout } from "../../core/output-guard.ts";
+import type { FullscreenExitOutput } from "../../core/settings-manager.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
-import { flushStdout } from "../../utils/flush-stdout.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
 import {
 	isBuiltinMcpEnabledBySettings,
@@ -45,6 +45,12 @@ import {
 	shouldLoadBuiltInMcpViaCliPath,
 } from "./extension-picker.ts";
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
+import {
+	createFatalSwitchTeardownFinisher,
+	type FatalSwitchTeardownFinisher,
+	guardSessionSwitchMethods,
+	installFatalSwitchTeardownFinisher,
+} from "./fatal-switch-teardown.ts";
 import {
 	type DurableEntryFlags,
 	parsePrintArgs,
@@ -75,6 +81,7 @@ import {
 	createRuntimeFactory,
 	isFatalSwitchTeardownMessage,
 	type SwitchHostBaseOptions,
+	setFatalSwitchTeardownHandler,
 } from "./session-switch-host.ts";
 import { checkForDurableTuiUpdate } from "./update-check.ts";
 
@@ -342,12 +349,23 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 // Fork startup notice: check the fork's own npm release line, never upstream
 // pi's. Upstream's check is disabled in the interactive path through the
 // supported PI_SKIP_VERSION_CHECK env flag.
-class DurableTuiInteractiveMode extends InteractiveMode {
+export class DurableTuiInteractiveMode extends InteractiveMode {
 	private readonly skipUpdateCheck: boolean;
+	/** Shared one-shot fatal finisher (also guards the runtime's switch methods). */
+	private readonly fatalFinisher: FatalSwitchTeardownFinisher;
+	/** Unregisters the switch host's fatal handler; called from stop() to avoid a stale handler. */
+	private unregisterFatalTeardown: (() => void) | undefined;
 
-	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions, skipUpdateCheck: boolean) {
+	constructor(
+		runtimeHost: AgentSessionRuntime,
+		options: InteractiveModeOptions,
+		skipUpdateCheck: boolean,
+		fatalFinisher: FatalSwitchTeardownFinisher,
+	) {
 		super(runtimeHost, options);
 		this.skipUpdateCheck = skipUpdateCheck;
+		this.fatalFinisher = fatalFinisher;
+		this.unregisterFatalTeardown = installFatalSwitchTeardownFinisher(this.fatalFinisher.finish);
 	}
 
 	override async run(): Promise<void> {
@@ -362,30 +380,21 @@ class DurableTuiInteractiveMode extends InteractiveMode {
 
 	override showError(errorMessage: string): void {
 		if (isFatalSwitchTeardownMessage(errorMessage)) {
-			this.exitForFatalSwitchTeardown(errorMessage);
+			// Fatal switch teardown: finish synchronously (terminal restore, sync
+			// guidance write, exit(1)) BEFORE upstream's handleFatalRuntimeError
+			// continues past showError — its recordCrash would log this exit as a
+			// crash and its second stop/exit could truncate the guidance.
+			this.fatalFinisher.finish(errorMessage);
 			return;
 		}
 		super.showError(errorMessage);
 	}
 
-	/**
-	 * Finish the process on a fatal switch teardown (the switch failed AND the
-	 * previous session could not be restored): restore the terminal through the
-	 * TUI's normal stop path (no raw mode or alternate screen left behind),
-	 * print the recovery guidance on clean stdout, exit non-zero. The message
-	 * comes from the switch host and already says what happened, that no data
-	 * was lost, and how to reopen with --session <locationId>.
-	 */
-	private exitForFatalSwitchTeardown(message: string): void {
-		this.stop();
-		void flushStdout()
-			.then(() => {
-				process.stdout.write(`${message}\n`);
-				return flushStdout();
-			})
-			.then(() => {
-				process.exit(1);
-			});
+	override stop(fullscreenExitOutput?: FullscreenExitOutput): void {
+		this.unregisterFatalTeardown?.();
+		this.unregisterFatalTeardown = undefined;
+		// Undefined falls through to super's default (the settings' exit output).
+		super.stop(fullscreenExitOutput);
 	}
 }
 
@@ -543,6 +552,7 @@ export async function main(): Promise<void> {
 			activeEntries: () => tui.activeEntries(),
 			durableEntryIdFor: (sessionEntryId) => tui.durableEntryIdFor?.(sessionEntryId),
 			agentConfig: () => tui.agentConfig(),
+			runState: () => tui.runState(),
 		},
 		forkHost: createDurableForkHost(() => currentLocationId, forkSwitchDeps),
 	};
@@ -575,6 +585,24 @@ export async function main(): Promise<void> {
 		},
 	});
 	const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
+	// Fatal switch teardown: one shared synchronous finisher for every mode. The
+	// switch host's fatal error (a switch failed AND the fallback restore failed
+	// too) must end the process with the recovery guidance instead of surfacing
+	// as a "Navigation cancelled", a protocol error response, or a selector
+	// callback on a disposed session. Interactive writes to stdout; print/RPC
+	// write to stderr because the protocol owns stdout. The interactive mode
+	// re-registers the same finisher through its constructor and unregisters it
+	// in stop(); the print/RPC registration lives until the process ends.
+	let restoreInteractiveTerminal: (() => void) | undefined;
+	const fatalFinisher = createFatalSwitchTeardownFinisher({
+		fd: entry.path === "interactive" ? 1 : 2,
+		stop: () => restoreInteractiveTerminal?.(),
+		stopBackground: () => stopThemeWatcher(),
+	});
+	guardSessionSwitchMethods(runtime, fatalFinisher.finish);
+	if (entry.path !== "interactive") {
+		setFatalSwitchTeardownHandler(fatalFinisher.finish);
+	}
 	// /tree's fork-and-switch goes through the upstream runtime fork — the same
 	// session_before_fork token path as the /fork command (ticket 016 §4.3).
 	forkSwitchDeps.fork = (entryId, position) => runtime.fork(entryId, { position });
@@ -598,7 +626,11 @@ export async function main(): Promise<void> {
 				runtime,
 				{ modelFallbackMessage: tui.modelFallbackMessage },
 				skipDurableUpdateCheck,
+				fatalFinisher,
 			);
+			// The finisher's terminal restore targets the live TUI stop path (set
+			// only once the mode exists; print/RPC leave it unset).
+			restoreInteractiveTerminal = () => interactiveMode.stop();
 			await interactiveMode.run();
 		} finally {
 			await tui.close();

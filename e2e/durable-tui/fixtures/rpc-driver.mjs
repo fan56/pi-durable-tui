@@ -19,6 +19,7 @@ const CHECK_ORDER = [
 	"state-response",
 	"state-model",
 	"prompt-response",
+	"prompt-ordering",
 	"assistant-message-end",
 	"agent-settled",
 	"post-turn-state",
@@ -68,18 +69,47 @@ function failFrom(name, detail) {
 }
 
 const child = spawn(cmd[0], cmd.slice(1), { cwd: opts.cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"] });
+// The child may die while we are mid-write (crash, early exit); an unhandled
+// EPIPE on stdin would crash the driver instead of failing the checks.
+let stdinWriteError = null;
+child.stdin.on("error", (err) => {
+	stdinWriteError = String(err);
+});
+// A spawn failure (ENOENT, EACCES) surfaces as an 'error' event, often without
+// any 'exit'; treat it like a dead child so every wait ends immediately.
+let spawnError = null;
 child.on("error", (err) => {
-	failFrom("spawn", String(err));
+	spawnError = String(err);
 });
 
 const stdoutLog = opts.log ? `${opts.log}-stdout.log` : null;
 const stderrLog = opts.log ? `${opts.log}-stderr.log` : null;
 const rawStdoutLines = [];
 const stderrTextChunks = [];
+let sawFirstStdoutLine = false;
+let childExitInfo = null; // { code, signal } once the child process is gone
+child.on("exit", (code, signal) => {
+	childExitInfo = { code, signal };
+});
+const exited = () =>
+	spawnError !== null ||
+	stdinWriteError !== null ||
+	childExitInfo !== null ||
+	child.exitCode !== null ||
+	child.signalCode !== null;
+const deathDetail = () => {
+	if (spawnError !== null) return `spawn error: ${spawnError}`;
+	if (stdinWriteError !== null) return `stdin write error: ${stdinWriteError}`;
+	if (childExitInfo) {
+		return `exit=${JSON.stringify(childExitInfo.code === null ? `signal:${childExitInfo.signal}` : childExitInfo.code)}`;
+	}
+	return "child process gone";
+};
 
 child.stdout.setEncoding("utf8");
 readline.createInterface({ input: child.stdout }).on("line", (line) => {
 	rawStdoutLines.push(line);
+	if (!sawFirstStdoutLine) sawFirstStdoutLine = true;
 	if (stdoutLog) appendFileSync(stdoutLog, line + "\n");
 });
 child.stderr.setEncoding("utf8");
@@ -88,11 +118,10 @@ child.stderr.on("data", (chunk) => {
 	if (stderrLog) appendFileSync(stderrLog, chunk);
 });
 
-// Wait for the first already-received line matching predicate. The RPC
-// protocol interleaves responses and events with no ordering guarantee: the
-// durable prompt command emits its response only when the submission settles
-// (for an idle start that is after the run finishes), so every wait re-scans
-// the whole log instead of consuming lines in order.
+// Wait for the first already-received line matching predicate. Waits re-scan
+// the whole log instead of consuming lines in order (responses and events are
+// independent streams), but arrival ORDER itself is asserted by dedicated
+// checks (prompt-ordering) via rawStdoutLines indices.
 function waitFor(predicate, timeoutMs) {
 	const deadline = Date.now() + Math.min(timeoutMs, remainingMs());
 	return new Promise((resolve) => {
@@ -108,6 +137,12 @@ function waitFor(predicate, timeoutMs) {
 					resolve({ line: parsed, raw: rawStdoutLines[i] });
 					return;
 				}
+			}
+			// A dead child will never emit more lines: stop waiting now and let
+			// the caller fail this check instead of burning the full timeout.
+			if (exited()) {
+				resolve(null);
+				return;
 			}
 			if (Date.now() >= deadline) {
 				resolve(null);
@@ -128,13 +163,33 @@ const textOf = (message) =>
 			? message.content
 			: "";
 
-async function run() {
-	record("spawn", true); // spawn did not emit an error event
+/** Index of the first raw stdout line matching the predicate, or -1. */
+function indexOfLine(predicate) {
+	for (let i = 0; i < rawStdoutLines.length; i++) {
+		let parsed;
+		try {
+			parsed = JSON.parse(rawStdoutLines[i]);
+		} catch {
+			continue;
+		}
+		if (predicate(parsed)) return i;
+	}
+	return -1;
+}
 
-	// 1) get_state before any turn: model/sessionId present, idle
+async function run() {
+	// 0)+1) spawn and first command together: get_state goes out immediately;
+	// the child counts as started only once it actually speaks (its first
+	// stdout line — typically the state-1 response). spawn() alone returns
+	// before the process exists (ENOENT etc. surface later as error/exit).
 	send({ id: "state-1", type: "get_state" });
 	const state1 = await waitFor((m) => m.type === "response" && m.command === "get_state" && m.id === "state-1", 90_000);
-	if (!state1) return failFrom("state-response", "no get_state response within timeout");
+	const spawnOk = state1 !== null || (sawFirstStdoutLine && !exited());
+	record("spawn", spawnOk, spawnOk ? "" : deathDetail());
+	if (!spawnOk) return failFrom("state-response", `child did not start (${deathDetail()})`);
+
+	// get_state before any turn: model/sessionId present, idle
+	if (!state1) return failFrom("state-response", `no get_state response within timeout (${deathDetail()})`);
 	const d1 = state1.line;
 	const stateOk =
 		d1.success === true &&
@@ -161,10 +216,10 @@ async function run() {
 	);
 	if (!stateOk || !modelOk) return failFrom("assistant-message-end", "state checks failed");
 
-	// 2) prompt submitted; the response and the turn's events interleave with
-	// no guaranteed order (the durable prompt command answers only once the
-	// submission settles — after the run for an idle start), so wait for the
-	// events first and let the response wait re-scan the full log.
+	// 2) prompt: the authoritative response with disposition "started" is
+	// emitted when the prompt is accepted, i.e. BEFORE the turn's streaming
+	// events (assistant message_start / agent_end). prompt-ordering asserts
+	// that arrival order via raw stdout line indices.
 	send({ id: "prompt-1", type: "prompt", message: "Reply with exactly RPC-OK" });
 
 	// 3) the turn runs: assistant message_end carries RPC-OK
@@ -182,21 +237,51 @@ async function run() {
 	const settled = await waitFor((m) => m.type === "agent_settled", 30_000);
 	record("agent-settled", settled !== null, settled === null ? "no agent_settled within timeout" : "");
 
-	// 5) prompt response: authoritative answer with the disposition
+	// 5) prompt response: authoritative answer, disposition must be "started"
 	const prompt1 = await waitFor((m) => m.type === "response" && m.command === "prompt" && m.id === "prompt-1", 60_000);
+	const dispositionOk = prompt1 !== null && prompt1.line.success === true && prompt1.line.data?.disposition === "started";
 	record(
 		"prompt-response",
-		prompt1 !== null && prompt1.line.success === true && prompt1.line.data?.disposition !== undefined,
+		dispositionOk,
 		prompt1 === null
 			? "no prompt response within timeout"
 			: prompt1.line.success === true
-				? `disposition=${JSON.stringify(prompt1.line.data?.disposition)}`
+				? dispositionOk
+					? ""
+					: `disposition=${JSON.stringify(prompt1.line.data?.disposition)} (expected "started")`
 				: `error=${JSON.stringify(prompt1.line.error)}`,
 	);
+
+	// 6) ordering: prompt-1 response strictly before the first assistant
+	// message_start and before agent_end. A response that only arrives after
+	// the run (submission settles post-turn) fails this check.
+	if (prompt1 !== null && prompt1.line.success === true) {
+		const responseIdx = indexOfLine((m) => m.type === "response" && m.command === "prompt" && m.id === "prompt-1");
+		const firstAssistantStartIdx = indexOfLine(
+			(m) => m.type === "message_start" && m.message?.role === "assistant",
+		);
+		const firstAgentEndIdx = indexOfLine((m) => m.type === "agent_end");
+		const orderingOk =
+			responseIdx >= 0 &&
+			firstAssistantStartIdx >= 0 &&
+			firstAgentEndIdx >= 0 &&
+			responseIdx < firstAssistantStartIdx &&
+			responseIdx < firstAgentEndIdx;
+		record(
+			"prompt-ordering",
+			orderingOk,
+			orderingOk
+				? ""
+				: `response line ${responseIdx}, first assistant message_start line ${firstAssistantStartIdx}, first agent_end line ${firstAgentEndIdx} (expected response first)`,
+		);
+	} else {
+		record("prompt-ordering", false, "prompt response missing or failed; ordering not observable");
+	}
+
 	if (!endEvent || !settled) return failFrom("post-turn-state", "turn did not complete");
 	if (!prompt1 || prompt1.line.success !== true) return failFrom("post-turn-state", "prompt command failed");
 
-	// 6) post-turn state + last assistant text
+	// 7) post-turn state + last assistant text
 	send({ id: "state-2", type: "get_state" });
 	const state2 = await waitFor((m) => m.type === "response" && m.command === "get_state" && m.id === "state-2", 30_000);
 	const state2Ok =
@@ -234,9 +319,21 @@ async function run() {
 	);
 	if (!state2Ok || !lastOk) return failFrom("exit-code-0", "post-turn checks failed");
 
-	// 7) close stdin: clean shutdown with exit code 0
+	// 8) close stdin: clean shutdown with exit code 0
 	child.stdin.end();
 	const exitInfo = await new Promise((resolve) => {
+		if (exited()) {
+			// childExitInfo can still be null here (spawn error or the exit event
+			// has not been delivered yet) — never dereference it unguarded.
+			resolve(
+				childExitInfo !== null && childExitInfo.signal !== null && childExitInfo.signal !== undefined
+					? `signal:${childExitInfo.signal}`
+					: childExitInfo !== null
+						? childExitInfo.code
+						: "child process gone before stdin close",
+			);
+			return;
+		}
 		const timer = setTimeout(() => resolve("timeout"), Math.min(30_000, remainingMs()) || 1);
 		child.once("exit", (code, signal) => {
 			clearTimeout(timer);
@@ -245,7 +342,7 @@ async function run() {
 	});
 	record("exit-code-0", exitInfo === 0, `exit=${JSON.stringify(exitInfo)}`);
 
-	// 8) stderr must not carry uncaught errors
+	// 9) stderr must not carry uncaught errors
 	const stderrAll = stderrTextChunks.join("");
 	const badStderr = stderrAll.match(
 		/Uncaught exception|UnhandledPromiseRejection|ERR_UNCAUGHT_EXCEPTION|durable-tui: (rpc|print) mode failed/,
@@ -256,7 +353,7 @@ async function run() {
 		badStderr ? `stderr matched ${JSON.stringify(badStderr[0])}` : "",
 	);
 
-	// 9) every stdout line must be valid JSON (catches protocol pollution,
+	// 10) every stdout line must be valid JSON (catches protocol pollution,
 	// e.g. an extension package manager writing "added 1 package" to stdout)
 	const badLines = rawStdoutLines.filter((line) => {
 		try {
@@ -277,6 +374,10 @@ async function run() {
 	);
 }
 
+// A child that dies mid-run never emits more lines: every waitFor observes
+// exited() and resolves immediately, so the pending checks fail with the
+// exit detail instead of waiting out their timeouts. failFrom cascades the
+// remaining checks to "not reached" in that flow.
 const hardTimer = setTimeout(() => {
 	try {
 		child.kill("SIGKILL");

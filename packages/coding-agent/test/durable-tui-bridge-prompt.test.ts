@@ -40,7 +40,9 @@ afterEach(() => {
 });
 
 function makeTempDir(): string {
-	return mkdtempSync(join(tmpdir(), "pi-durable-tui-bridge-prompt-cwd-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-bridge-prompt-cwd-"));
+	tempDirs.push(dir);
+	return dir;
 }
 
 function makeSettings(): SettingsManager {

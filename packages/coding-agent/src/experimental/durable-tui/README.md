@@ -1,4 +1,4 @@
-# durable-tui (v0.14.0)
+# durable-tui (v0.15.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -17,8 +17,9 @@ node --import <repo>/packages/coding-agent/src/experimental/source-resolver.ts \
 Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 `--provider P --model M` · `--no-extensions|-ne` · `--with-extensions` ·
 `-e PATH` (extra extension, repeatable) · `-p` / `--mode text|json` (print
-模式) · `--list` (print recorded sessions) · `--version|-v` (print
-`pi-durable-tui <version>` and exit) · `-h`. The local launcher
+模式) · `--mode rpc` (upstream RPC mode on the durable session; wins over
+`-p` like upstream) · `--list` (print recorded sessions) · `--version|-v`
+(print `pi-durable-tui <version>` and exit) · `-h`. The local launcher
 (`pi-durable-tui`) runs this entry.
 
 **启动时的三种扩展模式**：默认加载 `~/.pi/agent/settings.json` 中全部扩展包，
@@ -83,7 +84,7 @@ orphan locks are healed when the factory acquires the lock.
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
 | `session-meta.ts` | `session.json` sidecars: identity, `/name` persistence, `--list` |
-| `session-guard.ts` | gates session switches / forks / tree navigation before teardown: passes carrier paths through, pre-flights stock JSONL `/resume`/`/import` targets (confirm once on first import), registers a one-shot switch token, and refuses `/tree` pointing at `/fork` |
+| `session-guard.ts` | gates session switches / forks / tree navigation before teardown: passes carrier paths through, pre-flights stock JSONL `/resume`/`/import` targets (confirm once on first import), registers a one-shot switch token, and rejects `/tree` while a run or compaction is in progress (the guard reads durable's own run state, not the branch-summary controller `navigateTree` creates) |
 | `sessions-extension.ts` | v0.4: the `/sessions` picker — lists durable sidecars, excludes the current session, pre-validates the target's lock, switches through a carrier path the runtime factory resolves |
 | `session-switch-host.ts` | runtime factory for `/sessions`, `/resume`, `/import`, `/fork`, `/clone` and `/new`: resolves the switch branch from the one-shot token, reuses imported sessions by content hash, writes imports/forks into new directories, cleans `/import` copies, rolls back to the previous session on failure, and keeps `current` / `__durableTui.session` fresh |
 | `session-import-types.ts` | contract types only: `ImportPlan`, `ForkPlan`, `PendingSwitch`, `DurableTuiSeam`, sidecar seed and facade additions |
@@ -103,7 +104,9 @@ orphan locks are healed when the factory acquires the lock.
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
 | `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
-| `print-mode-entry.ts` | print 模式参数解析与 `runPrintMode` 入口 |
+| `print-mode-entry.ts` | print / rpc 模式参数解析与非交互入口（rpc 模式接管 stdout、拒绝 `@file`、进程退出前等待 durable 关闭） |
+| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打） |
+| `fatal-switch-teardown.ts` | 切换失败且回退也失败时的致命收尾：交互/print/RPC 三种入口打印恢复步骤（`--session <id>` 重新打开）并以非 0 退出码退出 |
 | `update-check.ts` | fork update check against `@aiwayds/pi-durable-tui` on npm (24h throttle, cache in the agent dir, silent failures) |
 
 Tests: `packages/coding-agent/test/durable-tui-*.test.ts` (vitest).
