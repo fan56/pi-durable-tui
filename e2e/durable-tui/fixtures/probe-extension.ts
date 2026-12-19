@@ -6,6 +6,8 @@
 //   customType, which only the rendered "[customType]" label shows: the model
 //   never sees it, so it cannot echo the marker into (natively rendered)
 //   thinking, and a display:false regression still puts the label in the pane.
+//   When E2E_PROBE_SYSTEM_PROMPT is set (promptoverride scenario), the handler
+//   returns `{ systemPrompt }` instead: a forced system prompt for this run.
 // - tool_result records { toolName, isError } to E2E_PROBE_MARKER.
 // - context_with_system records a marker line for each model request, and when
 //   PROBE_SYSTEM_OUTPUT is set appends one NDJSON line per request there with
@@ -61,13 +63,19 @@ export default function (pi) {
 		}
 	};
 
-	pi.on("before_agent_start", async () => ({
-		message: {
-			customType: "e2e-probe-hidden-PROBE-CTX",
-			content: [{ type: "text", text: "Hidden context note: this message is injected with display:false. Final token: hiddenword-4821" }],
-			display: false,
-		},
-	}));
+	const systemPromptOverride = process.env.E2E_PROBE_SYSTEM_PROMPT;
+	pi.on("before_agent_start", async () => {
+		if (systemPromptOverride !== undefined) {
+			return { systemPrompt: systemPromptOverride };
+		}
+		return {
+			message: {
+				customType: "e2e-probe-hidden-PROBE-CTX",
+				content: [{ type: "text", text: "Hidden context note: this message is injected with display:false. Final token: hiddenword-4821" }],
+				display: false,
+			},
+		};
+	});
 
 	pi.on("tool_result", async (event) => {
 		record({ event: "tool_result", toolName: String(event.toolName), isError: event.isError === true });

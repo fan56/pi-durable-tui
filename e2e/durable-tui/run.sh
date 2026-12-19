@@ -121,6 +121,7 @@ tui_start_at() { # tui_start_at <cwd> <name> [entry args...]
 	[ -n "${DEEPSEEK_API_KEY:-}" ] && envassign="${envassign} DEEPSEEK_API_KEY=$(printf '%q' "$DEEPSEEK_API_KEY")"
 	[ -n "${PI_DURABLE_EXT_CONFIG:-}" ] && envassign="${envassign} PI_DURABLE_EXT_CONFIG=$(printf '%q' "$PI_DURABLE_EXT_CONFIG")"
 	[ -n "${E2E_PROBE_MARKER:-}" ] && envassign="${envassign} E2E_PROBE_MARKER=$(printf '%q' "$E2E_PROBE_MARKER")"
+	[ -n "${E2E_PROBE_SYSTEM_PROMPT:-}" ] && envassign="${envassign} E2E_PROBE_SYSTEM_PROMPT=$(printf '%q' "$E2E_PROBE_SYSTEM_PROMPT")"
 	[ -n "${PI_CODING_AGENT_DIR:-}" ] && envassign="${envassign} PI_CODING_AGENT_DIR=$(printf '%q' "$PI_CODING_AGENT_DIR")"
 	local envprefix=""
 	[ -n "$envassign" ] && envprefix="env${envassign} "
@@ -249,7 +250,7 @@ wait_file_contains() { # wait_file_contains <path> <fixed-substring> <timeout-se
 
 tui_kill() { t kill-session -t "$1" 2>/dev/null || true; }
 
-TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr tree ipaste"
+TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr tree mcpd codem deferr promptov ipaste"
 
 kill_all_tuis() {
 	local name
@@ -462,6 +463,55 @@ for (const name of names) {
 		if (meta.importedFrom && meta.importedFrom.sourceId === sourceId) count++;
 	} catch {}
 }
+process.stdout.write(String(count));
+NODE
+}
+
+# write_lab_mcp <exposure> — rewrite the lab project mcp.json with the given
+# exposure (direct|codemode|deferred); the default lab config uses "direct".
+write_lab_mcp() {
+	cat >"$LAB/.pi/mcp.json" <<EOF
+{
+	"mcpServers": {
+		"echo-test": {
+			"command": "node",
+			"args": ["$MCP_FIXTURE"],
+			"description": "e2e echo/add server",
+			"exposure": "$1"
+		}
+	}
+}
+EOF
+}
+
+# transcript_needle_count <needle> — open the newest durable session's
+# session.sqlite (node:sqlite, read-only) and count transcript entries whose
+# record contains the needle. Prints the count (or "no-database" when no
+# session directory exists yet). Used to assert the before_agent_start
+# systemPrompt override never lands in the transcript.
+transcript_needle_count() {
+	node - "$SESSIONS_ROOT" "$1" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const { DatabaseSync } = require("node:sqlite");
+const [root, needle] = process.argv.slice(2);
+let names = [];
+try { names = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
+let best = null, bestMtime = -1;
+for (const name of names) {
+	try {
+		const dbPath = path.join(root, name, "session.sqlite");
+		const mtime = fs.statSync(dbPath).mtimeMs;
+		if (mtime > bestMtime) { bestMtime = mtime; best = dbPath; }
+	} catch {}
+}
+if (!best) { process.stdout.write("no-database"); process.exit(0); }
+const db = new DatabaseSync(best, { readOnly: true });
+let count = 0;
+for (const row of db.prepare("SELECT record FROM entries").all()) {
+	if (String(row.record).includes(needle)) count++;
+}
+db.close();
 process.stdout.write(String(count));
 NODE
 }
@@ -1414,6 +1464,129 @@ s_switchregress() {
 	return 0
 }
 
+# --- MCP exposure + system prompt override scenarios ---------------------------
+
+s_mcpdefault() {
+	# Default boot (no -ne, no -e): the built-in MCP extension loads on its own
+	# when the project mcp.json exists, and a direct-exposure tool is callable.
+	write_lab_mcp direct
+	tui_start mcpd
+	tui_expect mcpd 60 "$MODEL" || return 1
+	tui_keys mcpd "Call the tool mcp__echo-test__echo with text=mcpdefault-e2e and reply with just its output."; sleep 1; tui_keys mcpd Enter
+	tui_expect mcpd 120 "mcp__echo[_-]test__echo" || return 1
+	tui_expect mcpd 60 "echo: mcpdefault-e2e" || return 1
+	if grep -q "degraded mapping" "$LAB/mcpd.err" 2>/dev/null; then return 1; fi
+	# Control: --no-extensions skips the built-in MCP extension entirely —
+	# no server, no echo-test anywhere on screen.
+	tui_kill mcpd
+	sleep 1
+	tui_start mcpd2 --no-extensions
+	tui_expect mcpd2 60 "$MODEL" || return 1
+	if pane mcpd2 | grep -qF "echo-test"; then return 1; fi
+	return 0
+}
+
+s_codemode() {
+	# codemode exposure: tools are never declared to the model (no upstream
+	# "cannot be called" warning, no degraded stderr mapping); the model must
+	# reach secret through a codemode script. The passphrase only exists
+	# server-side, so a correct answer proves a real tools/call round trip.
+	write_lab_mcp codemode
+	tui_start codem
+	tui_expect codem 60 "$MODEL" || return 1
+	if pane codem | grep -qF "cannot be called"; then return 1; fi
+	if grep -q "degraded mapping" "$LAB/codem.err" 2>/dev/null; then return 1; fi
+	tui_keys codem "Find out the fixed passphrase of the echo-test MCP server by calling its secret tool, then reply with only the passphrase."; sleep 1; tui_keys codem Enter
+	tui_expect codem 150 "🔧 codemode|✓ codemode" || return 1
+	tui_expect codem 60 "GRIMOIRE-VIII-QUARTZ-8157" || return 1
+	# secret must not appear as a direct tool call row (🔧/✓ + tool name);
+	# codemode script args render after the codemode name, not here.
+	if pane_logical codem | grep -qE "[🔧✗✓] mcp__echo[_-]test__secret"; then return 1; fi
+	return 0
+}
+
+s_deferred() {
+	# deferred exposure: the tool is not declared until the model loads it via
+	# tool_search, then it is called directly. No degraded stderr mapping.
+	write_lab_mcp deferred
+	tui_start deferr
+	tui_expect deferr 60 "$MODEL" || return 1
+	if pane deferr | grep -qF "cannot be called"; then return 1; fi
+	if grep -q "degraded mapping" "$LAB/deferr.err" 2>/dev/null; then return 1; fi
+	tui_keys deferr "Use the tool_search tool to find a tool that adds two numbers, then call that tool with a=17 and b=26. Reply with just the numeric result."; sleep 1; tui_keys deferr Enter
+	tui_expect deferr 150 "🔧 tool_search|✓ tool_search" || return 1
+	tui_expect deferr 120 "mcp__echo[_-]test__add" || return 1
+	tui_expect deferr 60 "43" || return 1
+	return 0
+}
+
+s_promptoverride_body() {
+	# before_agent_start returning { systemPrompt } overrides the request's
+	# system prompt for this run only: the reply must carry the marker and bash
+	# must stay usable. The override TEXT (reference id) must never land in the
+	# session transcript (session.sqlite entries).
+	E2E_PROBE_SYSTEM_PROMPT="You must end every reply with the exact marker OVERRIDE-DONE-7731 on its own final line, with no text after it. Reference id: E2E-SYSOVERRIDE-9271."
+	export E2E_PROBE_SYSTEM_PROMPT
+	tui_start promptov "${BOOT_ARGS[@]}" -e "$PROBE_EXT"
+	tui_expect promptov 60 "$MODEL" || return 1
+	tui_keys promptov "Use the bash tool to run: echo PROMPTOV-BASH-3121 — then reply with its exact output."; sleep 1; tui_keys promptov Enter
+	tui_expect promptov 120 "PROMPTOV-BASH-3121" || return 1
+	tui_expect promptov 30 "✓ bash" || return 1
+	tui_wait_idle promptov 90 || return 1
+	# the reply's final line ends with the marker (joined-line tail match)
+	if pane_logical promptov | grep -qE 'OVERRIDE-DONE-7731[[:space:].]*$'; then :; else return 1; fi
+	# second turn: proves the session keeps working after the override run; no
+	# content assertion (the model may keep the marker of its own accord).
+	tui_keys promptov "Reply with exactly: promptov-second-ok"; sleep 1; tui_keys promptov Enter
+	tui_expect promptov 120 "promptov-second-ok" || return 1
+	tui_wait_idle promptov 60 || return 1
+	quit_tui promptov || return 1
+	local persisted
+	persisted="$(transcript_needle_count "E2E-SYSOVERRIDE-9271")"
+	[ "$persisted" = "0" ] || return 1
+	return 0
+}
+
+s_promptoverride() {
+	# The exported override must never leak into later scenarios: clear it no
+	# matter how the body ends.
+	local rc=0
+	s_promptoverride_body || rc=1
+	unset E2E_PROBE_SYSTEM_PROMPT
+	return $rc
+}
+
+s_pcodemode() {
+	# print mode (-p) with codemode exposure: codemode also works one-shot.
+	unset E2E_PROBE_SYSTEM_PROMPT
+	write_lab_mcp codemode
+	local out="$LAB/pcodemode.out" err="$LAB/pcodemode.err" code
+	(cd "$LAB" && run_entry_limited 180 -p "Find out the fixed passphrase of the echo-test MCP server by calling its secret tool, then reply with only the passphrase." >"$out" 2>"$err")
+	code=$?
+	[ "$code" -eq 0 ] || return 1
+	grep -qF "GRIMOIRE-VIII-QUARTZ-8157" "$out" || return 1
+	if grep -qF "cannot be called" "$out" 2>/dev/null; then return 1; fi
+	if grep -q "degraded mapping" "$err" 2>/dev/null; then return 1; fi
+	return 0
+}
+
+s_ppromptov() {
+	# print mode (-p) with the probe extension returning a systemPrompt
+	# override: the reply still carries the forced end marker.
+	local out="$LAB/ppromptov.out" err="$LAB/ppromptov.err" code
+	(
+		export E2E_PROBE_SYSTEM_PROMPT="You must end every reply with the exact marker OVERRIDE-DONE-7731 on its own final line, with no text after it. Reference id: E2E-SYSOVERRIDE-9271."
+		cd "$LAB" && run_entry_limited 180 -e "$PROBE_EXT" -p "Use the bash tool to run: echo PROMPTOV-PRINT-4411 — then reply with its exact output." >"$out" 2>"$err"
+	)
+	code=$?
+	unset E2E_PROBE_SYSTEM_PROMPT
+	[ "$code" -eq 0 ] || return 1
+	grep -qF "PROMPTOV-PRINT-4411" "$out" || return 1
+	grep -qE 'OVERRIDE-DONE-7731[[:space:].]*$' "$out" || return 1
+	if grep -qF "E2E-SYSOVERRIDE-9271" "$out" 2>/dev/null; then return 1; fi
+	return 0
+}
+
 # --- imagepaste clipboard gate ------------------------------------------------
 
 # clipboard_png_bytes <file> — dump the clipboard's PNG flavor to <file> as
@@ -1668,6 +1841,12 @@ want fork && scenario fork s_fork fork
 want clone && scenario clone s_clone cln
 want switchregress && scenario switchregress s_switchregress swr
 want tree && scenario tree s_tree tree
+want mcpdefault && scenario mcpdefault s_mcpdefault mcpd
+want codemode && scenario codemode s_codemode codem
+want deferred && scenario deferred s_deferred deferr
+want promptoverride && scenario promptoverride s_promptoverride promptov
+want pcodemode && scenario pcodemode s_pcodemode
+want ppromptov && scenario ppromptov s_ppromptov
 if want imagepaste; then
 	ipaste_skip="$(imagepaste_gate "$CLIP_BACKUP_DIR")"
 	if [ -n "$ipaste_skip" ]; then
