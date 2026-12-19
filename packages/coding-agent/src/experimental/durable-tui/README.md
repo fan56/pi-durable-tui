@@ -79,7 +79,7 @@ orphan locks are healed when the factory acquires the lock.
 | `headless-session.ts` | the externally-driven headless session contract: the single typed place reaching AgentSession private seams (ticket 009 resolution 7) |
 | `harness-setup.ts` | durable Harness wiring: coding registry, execution envs, model/settings resolution (moved from the removed upstream experimental durable dir) |
 | `event-adapter.ts` | durable `AgentEvent` → pi-agent-core `AgentEvent`; folds streamed deltas, buffers tool output, normalizes string user content, drops positional system messages |
-| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified. Exposure mapping (ticket 020 `exposure-mapping.ts`): `model-only` → `callers: ["model"]`，`codemode` → `callers: ["tools"]` + namespace，`deferred` → `deferred: true` + namespace（命名空间按 D-5a：description 缺省补空串、aliases 丢弃）——前三者精确、无提示；发现工具（durable `codemode` / `tool_search`，门面已装，经 `discoveryToolsAvailable` 传入）不可用时 codemode / deferred 回退为 direct 降级镜像并打一条 stderr 提示；`hidden` 不镜像 |
+| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified. Exposure mapping (ticket 020 `exposure-mapping.ts`): `model-only` → `callers: ["model"]`，`codemode` → `callers: ["tools"]` + namespace，`deferred` → `deferred: true` + namespace（命名空间按 D-5a：description 缺省补空串、aliases 丢弃）——前三者精确、无提示；发现工具（durable `codemode` / `tool_search`，门面已装，经 `discoveryToolsAvailable` 传入）不可用时 codemode / deferred 回退为 direct 降级镜像并打一条 stderr 提示——该降级路径在生产不可达：门面恒传 `discoveryToolsAvailable: true`，发现工具安装失败会让会话创建失败并报错，不会静默降级；`hidden` 不镜像 |
 | `transcript-rebuild.ts` | durable active entries → `SessionManager` entry chain, so `--continue` renders history |
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
@@ -105,7 +105,7 @@ orphan locks are healed when the factory acquires the lock.
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
 | `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
 | `print-mode-entry.ts` | print / rpc 模式参数解析与非交互入口（rpc 模式接管 stdout、拒绝 `@file`、进程退出前等待 durable 关闭） |
-| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打） |
+| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打；仅当 `discoveryToolsAvailable` 为 false，生产里门面恒传 true，该分支不可达） |
 | `fatal-switch-teardown.ts` | 切换失败且回退也失败时的致命收尾：交互/print/RPC 三种入口打印恢复步骤（`--session <id>` 重新打开）并以非 0 退出码退出 |
 | `update-check.ts` | fork update check against `@aiwayds/pi-durable-tui` on npm (24h throttle, cache in the agent dir, silent failures) |
 
@@ -188,6 +188,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 - `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
 - `/fork` 选择器只列当前活动转录里的用户消息；在保留段第一条用户消息之前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档、任务、compaction 之前的历史与累计用量。
 - `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件会按普通会话导入，该派生文件不清理。
+- durable 自带的 `codemode`、`tool_search`、`builtin:mcp` 在第三方注册同名工具或同名扩展时不让出（上游的 replaceable 语义是同名后来者接管，fork 的安装顺序与同名 reinstall 语义相反：先装者占位），第三方同名注册不生效也不报错。
 
 ## Verified (2026-10-08, real model)
 
