@@ -1,6 +1,6 @@
 # durable-tui e2e
 
-tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。42 个场景。
+tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。43 个场景。
 
 ## 跑法
 
@@ -83,6 +83,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | toolresult | 探针扩展收到 `tool_result`（marker 记录 toolName=bash、isError=false）且 pane 出现 ✓ bash 审计行；`context_with_system` 事件也到达 |
 | skill | 项目 `.pi/skills/e2e-probe-skill` 经 `/skill:e2e-probe-skill` 展开，模型回复 skill 正文记号 SKILL-TOKEN-5f3a |
 | print | `-p "Reply with exactly PRINT-OK"` 一次性模式：退出码 0 且 stdout 含 PRINT-OK |
+| rpc | `--mode rpc` JSONL 协议端到端（`fixtures/rpc-driver.mjs` 驱动，隔离 cwd）：`get_state` 响应 success、`isStreaming:false`、带 model（id=默认模型）与 sessionId；`prompt` 响应 success 且带 disposition，随后 assistant `message_end` 文本含 RPC-OK、`agent_settled` 收尾；回合后 `get_state`（isStreaming:false、messageCount≥2）与 `get_last_assistant_text`（含 RPC-OK）复核；关 stdin 后退出码 0；stdout 每行都是合法 JSON（抓扩展包管理器 "added 1 package" 之类污染 stdout 的回归）、stderr 无未捕获异常 |
 | import | `/resume` 选中 stock fixture → 确认框 `Import stock session` → 同意导入切到新 durable 会话、暗号 `IMPORT-CANARY-5107` 可见；追问暗号模型答 `ANSWER:IMPORT-CANARY-5107`；`/quit` 后 `-c` 重启历史与回答仍在 |
 | importidem | 首次 `/resume` 确认导入；重启后同一 fixture 再 `/resume` 不弹确认直接切回（`Resumed session`、暗号可见），durable 根下该源的 `importedFrom` sidecar 始终只有 1 个 |
 | importcopy | `/import <绝对路径>` 确认 `Import session` → 切换成功；stock 会话目录无残留副本、源 fixture 仍在；新会话再 `/import` 同一路径复用（sidecar 仍 1 个、无 `-1` 副本） |
@@ -94,7 +95,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | switchregress | 切换会话回归：`/new` 后 `/sessions` 切回旧会话暗号可见，切完 `/extensions` 仍能打开清单（启动加载的扩展） |
 | imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型回复红底白圆关键词；再测先输入文字再 Ctrl+V、后接文字，路径插在光标处且第二轮仍正确描述图片。**会短暂占用系统剪贴板**（先备份文本、结束恢复），需要真实桌面会话（`osascript` + 系统剪贴板），无桌面会话时 SKIP |
 
-`defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。
+`defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。`rpc` 依赖 `fixtures/rpc-driver.mjs`（node 子进程驱动，无 tmux 依赖，纯对话级断言，无 SKIP 分支）。
 
 新场景的 stock 会话 fixture 在 `fixtures/stock-plain.jsonl`、`fixtures/stock-compacted.jsonl`、`fixtures/stock-bad-noheader.jsonl`；header 的 `cwd` 占位符 `__CWD__` 与 header id / `session_info` 名称由场景按 tag 生成后写入隔离 agent dir 的 `sessions/--<cwd>--/`（名称 `e2e-stock-<tag>` 供 `/resume` 搜索定位）。`fork`/`clone` 场景还用 sidecar 的 `parent.position`（`before` / `at`）与父目录 id 校验父子关系。
 

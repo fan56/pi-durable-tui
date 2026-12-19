@@ -24,6 +24,7 @@ STOCK_PLAIN="$REPO_ROOT/e2e/durable-tui/fixtures/stock-plain.jsonl"
 STOCK_COMPACTED="$REPO_ROOT/e2e/durable-tui/fixtures/stock-compacted.jsonl"
 STOCK_BAD="$REPO_ROOT/e2e/durable-tui/fixtures/stock-bad-noheader.jsonl"
 IMAGE_FIXTURE="$REPO_ROOT/e2e/durable-tui/fixtures/imagepaste-redcircle.png"
+RPC_DRIVER="$REPO_ROOT/e2e/durable-tui/fixtures/rpc-driver.mjs"
 [ -f "$SOURCE_ENTRY" ] || { echo "FATAL: entry not found at $SOURCE_ENTRY" >&2; exit 2; }
 [ -f "$ENTRY" ] || { echo "FATAL: entry not found at $ENTRY" >&2; exit 2; }
 [ -f "$MCP_FIXTURE" ] || { echo "FATAL: MCP fixture missing" >&2; exit 2; }
@@ -32,6 +33,7 @@ IMAGE_FIXTURE="$REPO_ROOT/e2e/durable-tui/fixtures/imagepaste-redcircle.png"
 [ -f "$STOCK_COMPACTED" ] || { echo "FATAL: stock session fixture missing at $STOCK_COMPACTED" >&2; exit 2; }
 [ -f "$STOCK_BAD" ] || { echo "FATAL: stock session fixture missing at $STOCK_BAD" >&2; exit 2; }
 [ -f "$IMAGE_FIXTURE" ] || { echo "FATAL: image fixture missing at $IMAGE_FIXTURE" >&2; exit 2; }
+[ -f "$RPC_DRIVER" ] || { echo "FATAL: rpc driver fixture missing at $RPC_DRIVER" >&2; exit 2; }
 
 case "$ENTRY" in
 	*.ts) ENTRY_KIND=resolver ;;
@@ -808,6 +810,32 @@ s_print() {
 	return 0
 }
 
+s_rpc() {
+	# upstream RPC mode (--mode rpc) on the durable session: JSONL protocol over
+	# stdin/stdout. fixtures/rpc-driver.mjs spawns the entry in an isolated cwd,
+	# exchanges get_state / prompt / post-turn commands, and enforces that every
+	# stdout line is valid JSON (catches stdout pollution, e.g. an extension
+	# package manager writing "added 1 package" into the protocol stream).
+	local rpcdir="$LAB/rpc-cwd" rc
+	mkdir -p "$rpcdir/.pi"
+	cp "$LAB/.pi/settings.json" "$rpcdir/.pi/settings.json"
+	local entrycmd=()
+	case "$ENTRY_KIND" in
+		resolver) entrycmd=(node --import "$RESOLVER" "$ENTRY") ;;
+		node) entrycmd=(node "$ENTRY") ;;
+		exec) entrycmd=("$ENTRY") ;;
+	esac
+	node "$RPC_DRIVER" --cwd "$rpcdir" --model "$MODEL" --deadline 240 --log "$LAB/rpc" \
+		-- "${entrycmd[@]}" --mode rpc >"$LAB/rpc-driver.out" 2>&1
+	rc=$?
+	if [ "$rc" -ne 0 ] || ! grep -q "^rpc-driver: PASS$" "$LAB/rpc-driver.out"; then
+		echo "--- rpc-driver output ---" >&2
+		cat "$LAB/rpc-driver.out" >&2 || true
+		return 1
+	fi
+	return 0
+}
+
 s_footer() {
 	tui_start footer -ne -e "$HOME/repo/pi-powerline-footer" -e "$MCP_BUILTIN"
 	tui_expect footer 60 "$MODEL" || return 1
@@ -1338,6 +1366,7 @@ want hiddenmsg && scenario hiddenmsg s_hiddenmsg hmsg
 want toolresult && scenario toolresult s_toolresult tresult
 want skill && scenario skill s_skill skill
 want print && scenario print s_print prnt
+want rpc && scenario rpc s_rpc rpc
 want import && scenario import s_import imp
 want importidem && scenario importidem s_importidem iid
 want importcopy && scenario importcopy s_importcopy icp
