@@ -23,6 +23,7 @@ PROBE_EXT="$REPO_ROOT/e2e/durable-tui/fixtures/probe-extension.ts"
 STOCK_PLAIN="$REPO_ROOT/e2e/durable-tui/fixtures/stock-plain.jsonl"
 STOCK_COMPACTED="$REPO_ROOT/e2e/durable-tui/fixtures/stock-compacted.jsonl"
 STOCK_BAD="$REPO_ROOT/e2e/durable-tui/fixtures/stock-bad-noheader.jsonl"
+IMAGE_FIXTURE="$REPO_ROOT/e2e/durable-tui/fixtures/imagepaste-redcircle.png"
 [ -f "$SOURCE_ENTRY" ] || { echo "FATAL: entry not found at $SOURCE_ENTRY" >&2; exit 2; }
 [ -f "$ENTRY" ] || { echo "FATAL: entry not found at $ENTRY" >&2; exit 2; }
 [ -f "$MCP_FIXTURE" ] || { echo "FATAL: MCP fixture missing" >&2; exit 2; }
@@ -30,6 +31,7 @@ STOCK_BAD="$REPO_ROOT/e2e/durable-tui/fixtures/stock-bad-noheader.jsonl"
 [ -f "$STOCK_PLAIN" ] || { echo "FATAL: stock session fixture missing at $STOCK_PLAIN" >&2; exit 2; }
 [ -f "$STOCK_COMPACTED" ] || { echo "FATAL: stock session fixture missing at $STOCK_COMPACTED" >&2; exit 2; }
 [ -f "$STOCK_BAD" ] || { echo "FATAL: stock session fixture missing at $STOCK_BAD" >&2; exit 2; }
+[ -f "$IMAGE_FIXTURE" ] || { echo "FATAL: image fixture missing at $IMAGE_FIXTURE" >&2; exit 2; }
 
 case "$ENTRY" in
 	*.ts) ENTRY_KIND=resolver ;;
@@ -223,7 +225,7 @@ wait_file_contains() { # wait_file_contains <path> <fixed-substring> <timeout-se
 
 tui_kill() { t kill-session -t "$1" 2>/dev/null || true; }
 
-TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr"
+TUI_NAMES="boot tool mcp mcpcmd compact steer mswitch killu cont list sess sflag footer abort queue think nm snew lockA lockB bbash terr ccnt ext extb lloss actp dload exnpm hmsg tresult skill prnt imp imp2 iid iid2 icp icp2 icmp icw icw2 ibd cross cross2 fork cln swr ipaste"
 
 kill_all_tuis() {
 	local name
@@ -1225,6 +1227,61 @@ s_switchregress() {
 	return 0
 }
 
+s_imagepaste() {
+	# Ctrl+V in interactive mode reads a system-clipboard image through the
+	# bundled native clipboard module, saves it as a temp PNG and inserts that
+	# path into the editor; the model then reads the path to see the image.
+	# Back up the user's text clipboard first and restore it when the scenario
+	# ends, even on failure. An empty backup means the clipboard had no text
+	# (empty or non-text) and cannot be restored.
+	pbpaste >"$LAB/clipboard-backup.txt" 2>/dev/null || true
+	local rc=0
+	if ! s_imagepaste_body; then rc=1; fi
+	if [ -s "$LAB/clipboard-backup.txt" ]; then
+		pbcopy <"$LAB/clipboard-backup.txt" 2>/dev/null || true
+	fi
+	return $rc
+}
+
+s_imagepaste_body() {
+	osascript -e "set the clipboard to (read (POSIX file \"$IMAGE_FIXTURE\") as «class PNGf»)" >/dev/null 2>&1 || return 1
+	tui_start ipaste "${BOOT_ARGS[@]}"
+	tui_expect ipaste 60 "$MODEL" || return 1
+	# 1) clean editor -> Ctrl+V -> path in editor -> prompt -> model reply
+	tui_keys ipaste C-v
+	tui_expect ipaste 20 'pi-clipboard-[0-9a-f-]+\.png' || return 1
+	local pasted
+	pasted="$(pane ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | head -1)"
+	[ -n "$pasted" ] && [ -f "$pasted" ] || return 1
+	tui_keys ipaste "描述这张图里有什么，一句话"; sleep 1; tui_keys ipaste Enter
+	tui_expect ipaste 120 '红|红底|红色|red|Red' || return 1
+	tui_expect ipaste 30 '白|white|White' || return 1
+	tui_expect ipaste 30 '圆|circle|Circle' || return 1
+	tui_wait_idle ipaste 90 || return 1
+	# 2) typed text before Ctrl+V, then text after it: insertion stays at the cursor
+	osascript -e "set the clipboard to (read (POSIX file \"$IMAGE_FIXTURE\") as «class PNGf»)" >/dev/null 2>&1 || return 1
+	tui_keys ipaste "请看这张图："; sleep 1
+	tui_keys ipaste C-v
+	tui_expect ipaste 20 '请看这张图：/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' || return 1
+	local before_red before_circle
+	before_red=$(pane ipaste | grep -o '红' | wc -l | tr -d ' ')
+	before_circle=$(pane ipaste | grep -o '圆' | wc -l | tr -d ' ')
+	tui_keys ipaste " 用一句话说明背景颜色和中心形状"; sleep 1; tui_keys ipaste Enter
+	tui_expect ipaste 30 '请看这张图：.*pi-clipboard-[0-9a-f-]+\.png .*背景颜色和中心形状' || return 1
+	local waited=0 after_red after_circle
+	while [ "$waited" -lt 120 ]; do
+		after_red=$(pane ipaste | grep -o '红' | wc -l | tr -d ' ')
+		after_circle=$(pane ipaste | grep -o '圆' | wc -l | tr -d ' ')
+		if [ "$after_red" -gt "$before_red" ] && [ "$after_circle" -gt "$before_circle" ]; then break; fi
+		sleep 2; waited=$((waited + 2))
+	done
+	[ "$waited" -lt 120 ] || return 1
+	tui_wait_idle ipaste 90 || return 1
+	if grep -q "Failed to paste from clipboard" "$LAB/ipaste.err" 2>/dev/null; then return 1; fi
+	if tui_dead ipaste; then return 1; fi
+	return 0
+}
+
 # --- run ----------------------------------------------------------------------
 
 echo "lab: $LAB"
@@ -1290,6 +1347,11 @@ want crosscwd && scenario crosscwd s_crosscwd cross
 want fork && scenario fork s_fork fork
 want clone && scenario clone s_clone cln
 want switchregress && scenario switchregress s_switchregress swr
+if command -v osascript >/dev/null 2>&1 && osascript -e 'return 1' >/dev/null 2>&1 && command -v pbpaste >/dev/null 2>&1 && command -v pbcopy >/dev/null 2>&1; then
+	want imagepaste && scenario imagepaste s_imagepaste ipaste
+else
+	want imagepaste && skip_scenario imagepaste "requires a macOS desktop session (osascript + system clipboard)"
+fi
 
 echo
 echo "════ e2e summary: $PASS passed, $FAIL failed"

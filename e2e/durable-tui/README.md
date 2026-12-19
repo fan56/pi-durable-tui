@@ -1,6 +1,6 @@
 # durable-tui e2e
 
-tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。41 个场景。
+tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。42 个场景。
 
 ## 跑法
 
@@ -92,6 +92,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | fork | 两轮对话后 `/fork` 选第一条用户消息（Up + Enter，`before`）→ 新会话为空（第二轮暗号不可见、清空预填编辑器后第一轮也不可见），可继续对话；`/sessions` 列出父会话，子 sidecar `parent.position=before` |
 | clone | 两轮对话后 `/clone`（`at` 叶子）→ 新会话保留全部历史（两轮暗号可见）并可继续对话；sidecar `parent.position=at` |
 | switchregress | 切换会话回归：`/new` 后 `/sessions` 切回旧会话暗号可见，切完 `/extensions` 仍能打开清单（启动加载的扩展） |
+| imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型回复红底白圆关键词；再测先输入文字再 Ctrl+V、后接文字，路径插在光标处且第二轮仍正确描述图片。**会短暂占用系统剪贴板**（先备份文本、结束恢复），需要真实桌面会话（`osascript` + 系统剪贴板），无桌面会话时 SKIP |
 
 `defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。
 
@@ -110,3 +111,4 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 - `/model <id>` 直接输入精确模型 id（Escape 关补全后 Enter）；provider 模型列表或可用性变化时用 `E2E_SWITCH_MODEL` 覆盖
 - 思考档位断言依赖默认模型的 `thinkingLevelMap`（zai-coding-cn/glm-5.3-flash：low/high/max；起始 off 被 clamp 到 low）；换模型需同步核对 `packages/ai/src/providers/data/` 或 `~/.pi/agent/models-store.json`
 - 默认启动（不带 `-ne`）会加载真实全局扩展包，某些包会在 pane 打印主题碰撞等警告；扩展场景断言只匹配目标行与 stderr 计数
+- `imagepaste` 需要真实桌面会话并会短暂占用系统剪贴板：场景开始前用 `pbpaste` 备份文本剪贴板，结束时若非空则 `pbcopy` 恢复（原本不是文本则无法恢复）；没有 `osascript`/图形会话（如 CI 容器）时 SKIP，不计 FAIL
