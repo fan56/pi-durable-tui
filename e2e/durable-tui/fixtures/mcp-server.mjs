@@ -27,6 +27,17 @@ const TOOLS = [
       required: ["a", "b"],
     },
   },
+  {
+    // Server-side fixed passphrase: a model that never calls the tool cannot
+    // produce it, so a correct answer proves a real tools/call round trip.
+    name: "secret",
+    description: "Return the server's fixed passphrase. Takes no arguments.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
 ];
 
 // Every outbound message: single-line JSON + trailing newline.
@@ -77,6 +88,10 @@ function handleRequest(msg) {
       } else if (name === "add") {
         sendResult(id, {
           content: [{ type: "text", text: String(args.a + args.b) }],
+        });
+      } else if (name === "secret") {
+        sendResult(id, {
+          content: [{ type: "text", text: "GRIMOIRE-VIII-QUARTZ-8157" }],
         });
       } else {
         sendError(id, -32602, `Unknown tool: ${String(name)}`);
