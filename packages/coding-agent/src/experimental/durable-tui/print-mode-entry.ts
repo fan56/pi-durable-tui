@@ -60,6 +60,8 @@ export interface DurableEntryFlags {
 	noExtensions: boolean;
 	withExtensions: boolean;
 	extraExtensions: string[];
+	systemPrompt: string | undefined;
+	appendSystemPrompt: string[];
 }
 
 /** Which entry path main.ts takes for the current argv. */
@@ -98,6 +100,8 @@ export function printEntryFlags(parsed: Args, withExtensions: boolean): DurableE
 		noExtensions: parsed.noExtensions === true,
 		withExtensions,
 		extraExtensions: parsed.extensions ?? [],
+		systemPrompt: parsed.systemPrompt,
+		appendSystemPrompt: parsed.appendSystemPrompt ?? [],
 	};
 }
 

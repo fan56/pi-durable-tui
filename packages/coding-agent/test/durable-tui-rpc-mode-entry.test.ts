@@ -105,6 +105,8 @@ describe("parsePrintArgs rpc mode", () => {
 				noExtensions: true,
 				withExtensions: true,
 				extraExtensions: ["./ext.ts"],
+				systemPrompt: undefined,
+				appendSystemPrompt: [],
 			},
 		});
 	});
@@ -121,6 +123,8 @@ describe("parsePrintArgs rpc mode", () => {
 			noExtensions: false,
 			withExtensions: false,
 			extraExtensions: [],
+			systemPrompt: undefined,
+			appendSystemPrompt: [],
 		});
 	});
 

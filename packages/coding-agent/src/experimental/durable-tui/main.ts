@@ -256,6 +256,8 @@ interface TuiArgs {
 	noExtensions: boolean;
 	withExtensions: boolean;
 	extraExtensions: string[];
+	systemPrompt: string | undefined;
+	appendSystemPrompt: string[];
 	list: boolean;
 }
 
@@ -268,6 +270,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 		noExtensions: false,
 		withExtensions: false,
 		extraExtensions: [],
+		systemPrompt: undefined,
+		appendSystemPrompt: [],
 		list: false,
 	};
 	for (let i = 0; i < argv.length; i++) {
@@ -302,6 +306,12 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-e":
 				args.extraExtensions.push(value());
 				break;
+			case "--system-prompt":
+				args.systemPrompt = value();
+				break;
+			case "--append-system-prompt":
+				args.appendSystemPrompt.push(value());
+				break;
 			case "--session":
 				args.sessionId = value();
 				break;
@@ -311,7 +321,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
+					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--system-prompt TEXT] [--append-system-prompt TEXT]... [--list] [--version|-v]\n" +
 						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n" +
 						"       pi-durable-tui --mode rpc [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
@@ -486,6 +496,9 @@ export async function main(): Promise<void> {
 		// Only a filtered boot set asks upstream to skip settings packages; the
 		// default with nothing disabled and --with-extensions leave it on.
 		...(skipUpstreamExtensions ? { noExtensions: true } : {}),
+		// CLI system prompt flags, the same loader options upstream main.ts passes.
+		...(bootFlags.systemPrompt === undefined ? {} : { systemPrompt: bootFlags.systemPrompt }),
+		...(bootFlags.appendSystemPrompt.length === 0 ? {} : { appendSystemPrompt: bootFlags.appendSystemPrompt }),
 		// The /sessions picker ships with the entry itself; explicit CLI paths
 		// (and even --no-extensions) keep it loaded.
 		//

@@ -223,7 +223,9 @@ class FakeAgentSession {
 	abort(): void {}
 }
 
-async function setupFacade(): Promise<{ created: DurableTuiSession; stableSession: FakeAgentSession }> {
+async function setupFacade(
+	facadeOptions: Record<string, unknown> = {},
+): Promise<{ created: DurableTuiSession; stableSession: FakeAgentSession }> {
 	const sessionManager = {
 		appendCompaction: vi.fn(() => "entry-1"),
 		appendCustomEntry: vi.fn(() => "custom-1"),
@@ -279,7 +281,11 @@ async function setupFacade(): Promise<{ created: DurableTuiSession; stableSessio
 	h.root = root;
 	h.harness = harness;
 	h.services = services;
-	const created = await createDurableTuiSession({ cwd: h.location.cwd, continueSession: false });
+	const created = await createDurableTuiSession({
+		cwd: h.location.cwd,
+		continueSession: false,
+		...facadeOptions,
+	});
 	createdSessions.push(created);
 	return { created, stableSession: session };
 }
@@ -426,5 +432,20 @@ describe("durable-tui facade prompt wiring (A-WP2b / A-WP2c)", () => {
 		// The bridge re-render reads the same sources object, so it renders the switched model too.
 		renderSection(sections.get("rules")!, makeInput(["read", "bash"]));
 		expect(lastBuildOptions().model).toEqual({ id: "model-b", name: "Model B", provider: "faux" });
+	});
+
+	test("the facade forwards CLI --system-prompt / --append-system-prompt to the resource loader", async () => {
+		const { createAgentSessionServices } = await import("../src/core/agent-session-services.ts");
+		await setupFacade({ systemPrompt: "cli prompt", appendSystemPrompt: ["cli paragraph"] });
+		const options = vi.mocked(createAgentSessionServices).mock.calls[0]?.[0]?.resourceLoaderOptions;
+		expect(options).toMatchObject({ systemPrompt: "cli prompt", appendSystemPrompt: ["cli paragraph"] });
+	});
+
+	test("without the CLI prompt flags, the loader options carry neither", async () => {
+		const { createAgentSessionServices } = await import("../src/core/agent-session-services.ts");
+		await setupFacade();
+		const options = vi.mocked(createAgentSessionServices).mock.calls[0]?.[0]?.resourceLoaderOptions;
+		expect(options).not.toHaveProperty("systemPrompt");
+		expect(options).not.toHaveProperty("appendSystemPrompt");
 	});
 });

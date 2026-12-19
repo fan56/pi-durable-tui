@@ -152,6 +152,10 @@ export interface DurableTuiSessionOptions {
 	noExtensions?: boolean;
 	/** Extra extension paths to load (stable -e), on top of the defaults. */
 	extraExtensions?: string[];
+	/** CLI --system-prompt: replaces the discovered SYSTEM.md for this session (upstream loader option). */
+	systemPrompt?: string;
+	/** CLI --append-system-prompt: appended paragraphs on top of the discovered APPEND_SYSTEM.md files. */
+	appendSystemPrompt?: string[];
 }
 
 export interface DurableTuiSession {
@@ -208,6 +212,13 @@ export async function createDurableTuiSession(
 					? {}
 					: { additionalExtensionPaths: options.extraExtensions }),
 				extensionFactories: durableBuiltInExtensionFactories,
+				// CLI --system-prompt / --append-system-prompt, the same loader options
+				// upstream main.ts passes; the loader's getSystemPrompt() /
+				// getAppendSystemPrompt() report them, so the A-WP2c sources see them.
+				...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
+				...(options.appendSystemPrompt === undefined || options.appendSystemPrompt.length === 0
+					? {}
+					: { appendSystemPrompt: options.appendSystemPrompt }),
 			},
 		});
 
