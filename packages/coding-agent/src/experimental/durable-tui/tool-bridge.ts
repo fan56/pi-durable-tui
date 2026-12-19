@@ -8,16 +8,19 @@
 // unmodified on the durable backend — the user's v0.2 direction: reuse stable
 // MCP, support only pi-powerline-footer otherwise.
 //
-// Exposure mapping (ticket 020, first tier): `model-only` tools mirror with
-// `callers: ["model"]` — declared to the model exactly as upstream, never
-// callable from scripts, no degradation. `codemode` and `deferred` tools are
-// still mirrored as `direct` (degraded), because durable has no
-// codemode/tool-search exposure model yet: they reach the model directly
-// instead of on demand, so prompts grow until ticket 020's second tier.
-// `hidden` tools are skipped — hidden means disabled/demoted and must stay
-// unreachable in durable too. One degraded-mapping notice is printed to stderr
-// per bridge, counting only the codemode/deferred tools it mirrored as direct,
-// and naming each with its exposure.
+// Exposure mapping (ticket 020, tiers one and two; A-WP5a): `model-only` tools
+// mirror with `callers: ["model"]` — declared to the model exactly as upstream,
+// never callable from scripts, no degradation. With the discovery tools
+// available (the `discoveryToolsAvailable` option; the facade installs the
+// durable codemode/tool_search extensions), `codemode` tools mirror with
+// `callers: ["tools"]` and `deferred` tools with `deferred: true`, both plus
+// their namespace (D-5a) — the model is never offered them; codemode scripts
+// call the former through its namespace, tool_search loads the latter. Without
+// the discovery tools the two degrade to a plain direct mirror (they would
+// otherwise be unreachable), and one degraded-mapping notice is printed to
+// stderr per bridge, counting only the degraded mirrors and naming each with
+// its exposure. `hidden` tools are skipped — hidden means disabled/demoted and
+// must stay unreachable in durable too.
 //
 // Mirrored surface: tools from `builtin:mcp` (however it was loaded) and
 // file-loaded extensions, except `hidden` exposure. Excluded: stable base tools
@@ -71,6 +74,16 @@ export interface StableToolBridgeOptions {
 	cwd: string;
 	/** Seam tool-hook callbacks; omit for the legacy direct-emission path. */
 	hooks?: StableToolBridgeHooks;
+	/**
+	 * Whether the durable discovery tools (`codemode`, `tool_search`) are
+	 * installed in the registry. `true` mirrors `codemode` exposures as
+	 * `callers: ["tools"]` and `deferred` as `deferred: true` (both plus their
+	 * namespace, ticket 020 A-WP5a); `false` (default) degrades both to a plain
+	 * direct mirror with a stderr notice — without the discovery tools they
+	 * would otherwise be unreachable. Passed in by the host rather than derived
+	 * here: the bridge must not depend on the facade.
+	 */
+	discoveryToolsAvailable?: boolean;
 }
 
 export interface StableToolBridge {
@@ -78,6 +91,15 @@ export interface StableToolBridge {
 	sync(): void;
 	/** Stable-known tool names at the last sync (used to gate tool_call forwarding). */
 	readonly knownToolNames: ReadonlySet<string>;
+	/**
+	 * Names actually mirrored into the durable registry at the last sync —
+	 * every non-hidden bridged tool that survived the bridge/occupancy/definition
+	 * filters, whatever its exposure. The facade's configured tool surface uses
+	 * this to keep model-face-absent tools (codemode `callers: ["tools"]`,
+	 * deferred until tool_search loads them) visible, as upstream
+	 * `pi.getAllTools()` reports configured tools, active or not.
+	 */
+	readonly mirroredToolNames: ReadonlySet<string>;
 }
 
 /** Race a hook call against durable's abort signal, as the legacy path did. */
@@ -92,7 +114,9 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 
 export function createStableToolBridge(options: StableToolBridgeOptions): StableToolBridge {
 	const { session, registry, hooks } = options;
+	const discoveryToolsAvailable = options.discoveryToolsAvailable ?? false;
 	let knownToolNames = new Set<string>();
+	let mirroredToolNames = new Set<string>();
 	let warnedDegraded = false;
 
 	// Upstream stable wraps extension tools with the runner's createToolContext();
@@ -189,8 +213,10 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		parameters: definition.parameters,
 		// Extension tools have side effects we cannot classify; never replay.
 		replay: "unsafe",
-		// Exposure-derived registration fields (ticket 020): `callers` for
-		// model-only, empty for direct and the degraded mirrors.
+		// Exposure-derived registration fields (ticket 020 A-WP5a): `callers`
+		// for model-only and codemode, `deferred` for deferred, the D-5a
+		// namespace for codemode/deferred, empty for direct and the degraded
+		// mirrors.
 		...fields,
 		...(definition.prepareArguments
 			? { prepareArguments: (args: unknown) => definition.prepareArguments!(args) }
@@ -261,13 +287,17 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		get knownToolNames(): ReadonlySet<string> {
 			return knownToolNames;
 		},
+		get mirroredToolNames(): ReadonlySet<string> {
+			return mirroredToolNames;
+		},
 		sync(): void {
 			try {
 				// Mirror configured tools through the exposure mapping (exposure-mapping.ts):
-				// model-only maps precisely to `callers: ["model"]`; codemode/deferred
-				// tools (MCP's codemode default, extension-declared codemode) are
-				// registered as direct as a documented degraded mapping. Hidden means
-				// disabled/demoted and must stay unreachable.
+				// model-only maps precisely to `callers: ["model"]`; with the discovery
+				// tools available codemode maps to `callers: ["tools"]` and deferred to
+				// `deferred: true` (both plus their namespace), otherwise both degrade
+				// to a documented direct mirror. Hidden means disabled/demoted and must
+				// stay unreachable.
 				const infos = session.getAllTools();
 				// Never shadow a tool another durable extension already owns.
 				const occupied = new Set(
@@ -279,13 +309,15 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				);
 				const tools: ToolRegistration[] = [];
 				knownToolNames = new Set();
+				mirroredToolNames = new Set();
 				// Degraded mirrors, named with their exposure for the notice. Only
-				// codemode/deferred degrade — model-only maps precisely and is not
-				// degradation. Counted only where the tool is actually mirrored
-				// (after the bridge/occupancy/definition filters).
+				// codemode/deferred without the discovery tools degrade — their
+				// precise mappings and model-only are not degradation. Counted only
+				// where the tool is actually mirrored (after the bridge/occupancy/
+				// definition filters).
 				const degraded: string[] = [];
 				for (const info of infos) {
-					const mapping = mapToolExposure(info.exposure);
+					const mapping = mapToolExposure(info, { discoveryToolsAvailable });
 					if (mapping.kind === "excluded") continue;
 					const name = info.name;
 					knownToolNames.add(name);
@@ -294,6 +326,7 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 					const definition = session.getToolDefinition(name);
 					if (definition === undefined) continue;
 					if (mapping.kind === "degraded") degraded.push(`${name} (${mapping.exposure})`);
+					mirroredToolNames.add(name);
 					tools.push(adapt(definition, mapping.fields));
 				}
 				registry.install({

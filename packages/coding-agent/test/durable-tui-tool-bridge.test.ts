@@ -25,7 +25,12 @@ type FakeTool = {
 	readonly parameters: Record<string, unknown>;
 	readonly exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
 	readonly sourcePath?: string;
-	readonly namespace?: { readonly name: string };
+	readonly namespace?: {
+		readonly name: string;
+		readonly aliases?: readonly string[];
+		readonly description?: string;
+		readonly instructions?: string;
+	};
 	readonly reachesTools?: () => "all";
 	readonly execute: (...args: unknown[]) => Promise<unknown>;
 };
@@ -106,7 +111,11 @@ function hooksOf(extension: Extension): ToolHooks {
 	return registration.handlers as unknown as ToolHooks;
 }
 
-function setupBridge(tools: readonly FakeTool[] = [], hooks?: StableToolBridgeHooks) {
+function setupBridge(
+	tools: readonly FakeTool[] = [],
+	hooks?: StableToolBridgeHooks,
+	bridgeOptions: { discoveryToolsAvailable?: boolean } = {},
+) {
 	const { session, emitToolCall } = fakeSession(tools);
 	const { registry, installed } = fakeRegistry();
 	const bridge = createStableToolBridge({
@@ -114,6 +123,7 @@ function setupBridge(tools: readonly FakeTool[] = [], hooks?: StableToolBridgeHo
 		registry,
 		cwd: "/tmp/work",
 		...(hooks === undefined ? {} : { hooks }),
+		...(bridgeOptions.discoveryToolsAvailable === undefined ? {} : bridgeOptions),
 	});
 	bridge.sync();
 	const extension = installed();
@@ -552,20 +562,24 @@ describe("tool bridge exposure handling", () => {
 		}
 	});
 
-	test("mirrors codemode tools as degraded-direct and keeps them callable", async () => {
+	test("without the discovery tools, mirrors codemode tools as degraded-direct and keeps them callable", async () => {
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
-			const { extension, bridge } = setupBridge([
-				{
-					name: "mcp__echo-test__add",
-					description: "codemode MCP tool",
-					parameters: { type: "object" },
-					exposure: "codemode",
-					execute: async (_callId, args) => ({
-						content: [{ type: "text", text: JSON.stringify(args) }],
-					}),
-				},
-			]);
+			const { extension, bridge } = setupBridge(
+				[
+					{
+						name: "mcp__echo-test__add",
+						description: "codemode MCP tool",
+						parameters: { type: "object" },
+						exposure: "codemode",
+						execute: async (_callId, args) => ({
+							content: [{ type: "text", text: JSON.stringify(args) }],
+						}),
+					},
+				],
+				undefined,
+				{ discoveryToolsAvailable: false },
+			);
 
 			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__echo-test__add"]);
 			expect(bridge.knownToolNames.has("mcp__echo-test__add")).toBe(true);
@@ -573,6 +587,147 @@ describe("tool bridge exposure handling", () => {
 			expect(extension.tools?.[0]?.callers).toBeUndefined();
 			const outcome = await executeTool(extension, "mcp__echo-test__add", { a: 17, b: 26 });
 			expect(outcome).toMatchObject({ output: [{ type: "text", text: '{"a":17,"b":26}' }] });
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("with the discovery tools, registers codemode tools as callers [tools] — never the model face", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge(
+				[
+					{
+						name: "mcp__echo-test__add",
+						description: "codemode MCP tool",
+						parameters: { type: "object" },
+						exposure: "codemode",
+						execute: async () => ({ content: [] }),
+					},
+				],
+				undefined,
+				{ discoveryToolsAvailable: true },
+			);
+
+			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__echo-test__add"]);
+			// callers ["tools"]: durable's agent resolution (harness/agent.ts) keeps
+			// the tool in `callable` and out of `tools` — the model is never
+			// offered it; codemode scripts call it.
+			expect(extension.tools?.[0]?.callers).toEqual(["tools"]);
+			expect(extension.tools?.[0]?.deferred).toBeUndefined();
+			expect(extension.tools?.[0]?.namespace).toBeUndefined();
+			expect(bridge.knownToolNames.has("mcp__echo-test__add")).toBe(true);
+			expect(bridge.mirroredToolNames.has("mcp__echo-test__add")).toBe(true);
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("with the discovery tools, writes the namespace onto the registration per D-5a", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension } = setupBridge(
+				[
+					{
+						name: "mcp__docs__search",
+						description: "codemode MCP tool",
+						parameters: { type: "object" },
+						exposure: "codemode",
+						namespace: { name: "mcp__docs", aliases: ["docs"], instructions: "Search the docs." },
+						execute: async () => ({ content: [] }),
+					},
+					{
+						name: "mcp__wiki__read",
+						description: "codemode MCP tool",
+						parameters: { type: "object" },
+						exposure: "codemode",
+						namespace: { name: "mcp__wiki" },
+						execute: async () => ({ content: [] }),
+					},
+				],
+				undefined,
+				{ discoveryToolsAvailable: true },
+			);
+
+			// aliases dropped, instructions verbatim; a missing description becomes "".
+			const docsNamespace = extension.tools?.[0]?.namespace;
+			expect(docsNamespace).toEqual({
+				name: "mcp__docs",
+				description: "",
+				instructions: "Search the docs.",
+			});
+			expect(docsNamespace === undefined || !("aliases" in docsNamespace)).toBe(true);
+			expect(extension.tools?.[1]?.namespace).toEqual({ name: "mcp__wiki", description: "" });
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("with the discovery tools, registers deferred tools as deferred: true", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge(
+				[
+					{
+						name: "mcp__server__deferred_tool",
+						description: "deferred tool",
+						parameters: { type: "object" },
+						exposure: "deferred",
+						namespace: { name: "mcp__server", description: "A server" },
+						execute: async () => ({ content: [] }),
+					},
+				],
+				undefined,
+				{ discoveryToolsAvailable: true },
+			);
+
+			// Default callers (scripts can call it any time), not offered to the
+			// model until tool_search loads it.
+			expect(extension.tools?.[0]?.deferred).toBe(true);
+			expect(extension.tools?.[0]?.callers).toBeUndefined();
+			expect(extension.tools?.[0]?.namespace).toEqual({ name: "mcp__server", description: "A server" });
+			expect(bridge.mirroredToolNames.has("mcp__server__deferred_tool")).toBe(true);
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("with the discovery tools, precise codemode/deferred mappings print no notice", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { bridge } = setupBridge(
+				[
+					{
+						name: "mcp__server__codemode_tool",
+						description: "codemode tool",
+						parameters: { type: "object" },
+						exposure: "codemode",
+						execute: async () => ({ content: [] }),
+					},
+					{
+						name: "mcp__server__deferred_tool",
+						description: "deferred tool",
+						parameters: { type: "object" },
+						exposure: "deferred",
+						execute: async () => ({ content: [] }),
+					},
+					{
+						name: "orchestrator_handoff",
+						description: "model-only tool",
+						parameters: { type: "object" },
+						exposure: "model-only",
+						execute: async () => ({ content: [] }),
+					},
+				],
+				undefined,
+				{ discoveryToolsAvailable: true },
+			);
+			bridge.sync();
+
+			// Nothing degraded: no notice, even across a second sync.
+			expect(errorSpy).not.toHaveBeenCalled();
 		} finally {
 			errorSpy.mockRestore();
 		}
