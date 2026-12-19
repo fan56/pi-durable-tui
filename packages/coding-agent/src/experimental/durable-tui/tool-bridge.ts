@@ -8,13 +8,16 @@
 // unmodified on the durable backend — the user's v0.2 direction: reuse stable
 // MCP, support only pi-powerline-footer otherwise.
 //
-// Known difference / trade-off: tools with `codemode`, `deferred`, or
-// `model-only` exposure are also mirrored and registered as `direct`, because
-// durable has no codemode/tool-search exposure model yet. They reach the model
-// directly instead of on demand, so prompts grow; full exposure semantics are
-// deferred. `hidden` tools are skipped — hidden means disabled/demoted and
-// must stay unreachable in durable too. One degraded-mapping notice is printed
-// to stderr per bridge when non-direct tools are mirrored (hidden excluded).
+// Exposure mapping (ticket 020, first tier): `model-only` tools mirror with
+// `callers: ["model"]` — declared to the model exactly as upstream, never
+// callable from scripts, no degradation. `codemode` and `deferred` tools are
+// still mirrored as `direct` (degraded), because durable has no
+// codemode/tool-search exposure model yet: they reach the model directly
+// instead of on demand, so prompts grow until ticket 020's second tier.
+// `hidden` tools are skipped — hidden means disabled/demoted and must stay
+// unreachable in durable too. One degraded-mapping notice is printed to stderr
+// per bridge, counting only the codemode/deferred tools it mirrored as direct,
+// and naming each with its exposure.
 //
 // Mirrored surface: tools from `builtin:mcp` (however it was loaded) and
 // file-loaded extensions, except `hidden` exposure. Excluded: stable base tools
@@ -50,6 +53,7 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionToolContext, ToolCallEvent, ToolDefinition } from "../../core/extensions/types.ts";
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
 import type { DurableRuntimeSeam, SeamToolCall } from "./durable-runtime-seam.ts";
+import { type ExposureFields, mapToolExposure } from "./exposure-mapping.ts";
 
 const BRIDGE_EXTENSION_NAME = "pi-bridge-stable-tools";
 /** Builtin extensions whose tools run fine on the minimal bridge context. */
@@ -89,7 +93,7 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 export function createStableToolBridge(options: StableToolBridgeOptions): StableToolBridge {
 	const { session, registry, hooks } = options;
 	let knownToolNames = new Set<string>();
-	let warnedNonDirect = false;
+	let warnedDegraded = false;
 
 	// Upstream stable wraps extension tools with the runner's createToolContext();
 	// reuse it so bridged tools see the full ExtensionToolContext (modelRegistry,
@@ -179,12 +183,15 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		hooks: [{ task: "pi.tool", handlers: toolHooks }],
 	});
 
-	const adapt = (definition: ToolDefinition): ToolRegistration => ({
+	const adapt = (definition: ToolDefinition, fields: ExposureFields): ToolRegistration => ({
 		name: definition.name,
 		description: definition.description,
 		parameters: definition.parameters,
 		// Extension tools have side effects we cannot classify; never replay.
 		replay: "unsafe",
+		// Exposure-derived registration fields (ticket 020): `callers` for
+		// model-only, empty for direct and the degraded mirrors.
+		...fields,
 		...(definition.prepareArguments
 			? { prepareArguments: (args: unknown) => definition.prepareArguments!(args) }
 			: {}),
@@ -256,7 +263,8 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 		},
 		sync(): void {
 			try {
-				// Mirror configured tools except hidden ones: codemode/deferred/model-only
+				// Mirror configured tools through the exposure mapping (exposure-mapping.ts):
+				// model-only maps precisely to `callers: ["model"]`; codemode/deferred
 				// tools (MCP's codemode default, extension-declared codemode) are
 				// registered as direct as a documented degraded mapping. Hidden means
 				// disabled/demoted and must stay unreachable.
@@ -271,26 +279,31 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 				);
 				const tools: ToolRegistration[] = [];
 				knownToolNames = new Set();
-				let nonDirectCount = 0;
+				// Degraded mirrors, named with their exposure for the notice. Only
+				// codemode/deferred degrade — model-only maps precisely and is not
+				// degradation. Counted only where the tool is actually mirrored
+				// (after the bridge/occupancy/definition filters).
+				const degraded: string[] = [];
 				for (const info of infos) {
-					if (info.exposure === "hidden") continue;
+					const mapping = mapToolExposure(info.exposure);
+					if (mapping.kind === "excluded") continue;
 					const name = info.name;
 					knownToolNames.add(name);
 					if (!shouldBridge(name, info.sourceInfo.path)) continue;
 					if (occupied.has(name)) continue;
 					const definition = session.getToolDefinition(name);
 					if (definition === undefined) continue;
-					if (info.exposure !== "direct") nonDirectCount += 1;
-					tools.push(adapt(definition));
+					if (mapping.kind === "degraded") degraded.push(`${name} (${mapping.exposure})`);
+					tools.push(adapt(definition, mapping.fields));
 				}
 				registry.install({
 					...bridge,
 					tools,
 				});
-				if (nonDirectCount > 0 && !warnedNonDirect) {
-					warnedNonDirect = true;
+				if (degraded.length > 0 && !warnedDegraded) {
+					warnedDegraded = true;
 					console.error(
-						`[durable-tui] tool bridge mirrored ${nonDirectCount} non-direct tool(s) as direct (degraded mapping: on-demand codemode/tool-search loading is unavailable)`,
+						`[durable-tui] tool bridge mirrored ${degraded.length} tool(s) as direct (degraded mapping: ${degraded.join(", ")}; on-demand codemode/tool-search loading is unavailable)`,
 					);
 				}
 			} catch (error) {
