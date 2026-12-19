@@ -96,6 +96,7 @@ function makeFacade(options: {
 		activeEntries: async () => [],
 		durableEntryIdFor: options.durableEntryIdFor ?? (() => undefined),
 		agentConfig: async () => ({}),
+		runState: () => ({ running: false, compacting: false }),
 	};
 }
 
@@ -216,6 +217,7 @@ function makePrevious(spec: { locationId?: string; cwd?: string; session?: FakeS
 		activeEntries: async () => [],
 		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	return { previous, session };
 }

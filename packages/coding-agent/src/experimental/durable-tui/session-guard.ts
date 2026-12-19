@@ -118,14 +118,30 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 			// navigateTree's own in-flight guards read the raw session's
 			// isStreaming/isCompacting and miss a durable runState run. Gate it
 			// here with upstream's wording instead of forking mid-run.
-			const session = durableSeam()?.session as { isStreaming?: unknown; isCompacting?: unknown } | undefined;
-			if (session?.isStreaming === true) {
-				deferredNotify(hasUI, ui, TREE_STREAMING_NOTICE);
-				return { cancel: true };
-			}
-			if (session?.isCompacting === true) {
-				deferredNotify(hasUI, ui, TREE_COMPACTING_NOTICE);
-				return { cancel: true };
+			//
+			// The gate reads the durable run state, NOT the proxy session:
+			// the proxy maps isCompacting to `runState.compacting || raw.isCompacting`
+			// (durable-agent-session.ts), and upstream navigateTree sets its
+			// branch-summary abort controller BEFORE emitting this event
+			// (agent-session.ts), which makes the raw isCompacting — and with it
+			// the proxy's — true during every /tree. Reading the proxy here
+			// cancelled every navigation (45aac9446 regression). Durable-only
+			// state covers the real cases: `running` covers a live prompt
+			// (auto-compaction runs inside the run), `compacting` covers /compact.
+			// A seam without runState (test seams) skips the gate: a false cancel
+			// breaks /tree outright, while the fork path still consumes the
+			// session_before_fork flow.
+			const runState = durableSeam()?.current?.runState;
+			if (runState !== undefined) {
+				const state = runState();
+				if (state.running) {
+					deferredNotify(hasUI, ui, TREE_STREAMING_NOTICE);
+					return { cancel: true };
+				}
+				if (state.compacting) {
+					deferredNotify(hasUI, ui, TREE_COMPACTING_NOTICE);
+					return { cancel: true };
+				}
 			}
 			// The durable log has no in-session branches, so the upstream in-place
 			// checkout is approximated by forking a new durable session at the

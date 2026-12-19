@@ -76,6 +76,7 @@ function setupForkHost(
 		activeEntries: vi.fn(async () => entries),
 		durableEntryIdFor: vi.fn((sessionEntryId: string) => sessionIds.get(sessionEntryId)),
 		agentConfig: vi.fn(async () => FORK_SEED_AGENT),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	const forkHost = createDurableForkHost(() => SESSION_ID);
 	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
@@ -103,6 +104,7 @@ function setupTreeHost(
 		activeEntries: vi.fn(async () => entries),
 		durableEntryIdFor: vi.fn((sessionEntryId: string) => sessionIds.get(sessionEntryId)),
 		agentConfig: vi.fn(async () => FORK_SEED_AGENT),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	const fork = options.fork ?? (async () => ({ cancelled: false as boolean }));
 	const forkHost = createDurableForkHost(() => currentLocationId, {
@@ -270,6 +272,7 @@ describe("durable-tui fork host entry id translation", () => {
 			activeEntries: async () => entries,
 			durableEntryIdFor: (sessionEntryId) => sessionIds.get(sessionEntryId),
 			agentConfig: async () => FORK_SEED_AGENT,
+			runState: () => ({ running: false, compacting: false }),
 		};
 		const forkHost = createDurableForkHost(() => SESSION_ID);
 		(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { forkHost };

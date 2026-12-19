@@ -512,6 +512,7 @@ export async function main(): Promise<void> {
 			activeEntries: () => tui.activeEntries(),
 			durableEntryIdFor: (sessionEntryId) => tui.durableEntryIdFor?.(sessionEntryId),
 			agentConfig: () => tui.agentConfig(),
+			runState: () => tui.runState(),
 		},
 		forkHost: createDurableForkHost(() => currentLocationId, forkSwitchDeps),
 	};

@@ -262,6 +262,18 @@ export interface PendingSwitchStore {
 	clear(): void;
 }
 
+/**
+ * The durable run flags the in-flight gates read (durable-agent-session's
+ * `DurableFacadeRunState`, narrowed to the fields a gate needs — structural, so
+ * the live object satisfies it without an import cycle).
+ */
+export interface DurableTuiRunState {
+	/** A durable prompt run is in flight (auto-compaction runs inside it). */
+	running: boolean;
+	/** A durable manual /compact is in flight. */
+	compacting: boolean;
+}
+
 /** Live session tracked across switches for carrier resolution and fallback (§4.0). */
 export interface DurableTuiCurrentSession {
 	locationId: string;
@@ -274,6 +286,13 @@ export interface DurableTuiCurrentSession {
 	durableEntryIdFor(sessionEntryId: string): EntryId | undefined;
 	/** Live facade current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
+	/**
+	 * Live durable run state. Deliberately durable-only: the proxy session's
+	 * isCompacting merges upstream state, and upstream navigateTree flags its
+	 * own branch summary as "compacting" before session_before_tree fires, so
+	 * reading the proxy there cancels every /tree (session-guard).
+	 */
+	runState(): DurableTuiRunState;
 }
 
 /** The existing `globalThis.__durableTui` seam, extended (main.ts / extensions-manager.ts). */
@@ -326,6 +345,8 @@ export interface DurableTuiSessionFacadeAdditions {
 	durableEntryIdFor(sessionEntryId: string): EntryId | undefined;
 	/** Current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
+	/** Live durable run state (see DurableTuiRunState). */
+	runState(): DurableTuiRunState;
 }
 
 /** Facade return including the ticket 016 additions. */

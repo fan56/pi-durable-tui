@@ -23,6 +23,7 @@ import sessionGuardExtension, {
 	RESUME_IMPORT_CANCELLED_NOTICE,
 	RESUME_IMPORT_CONFIRM_MESSAGE,
 	RESUME_IMPORT_CONFIRM_TITLE,
+	TREE_COMPACTING_NOTICE,
 	TREE_ENTRY_NOT_FOUND_NOTICE,
 	TREE_FORK_ROLLED_BACK_NOTICE,
 	TREE_FORKED_NOTICE,
@@ -195,6 +196,7 @@ function setupForkSeam(entries: EntryRecord[], config: SeedAgentConfig = FORK_SE
 		activeEntries: vi.fn(async () => entries),
 		durableEntryIdFor: () => undefined,
 		agentConfig: vi.fn(async () => config),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	const currentLocationId = SESSION_ID;
 	const forkHost = createDurableForkHost(() => currentLocationId);
@@ -300,6 +302,10 @@ function setupTreeSeam(
 	} = {},
 ) {
 	let currentLocationId = SESSION_ID;
+	// The live facade run state (durable-agent-session's DurableFacadeRunState):
+	// the tree gate reads it instead of the proxy session's isStreaming /
+	// isCompacting, so tests flip these flags directly.
+	const runState = { running: false, compacting: false };
 	const current: DurableTuiCurrentSession = {
 		locationId: SESSION_ID,
 		cwd: CWD,
@@ -308,6 +314,7 @@ function setupTreeSeam(
 		activeEntries: vi.fn(async () => entries),
 		durableEntryIdFor: () => undefined,
 		agentConfig: vi.fn(async () => options.config ?? FORK_SEED_AGENT),
+		runState: () => runState,
 	};
 	const fork = options.fork ?? (async () => ({ cancelled: false as boolean }));
 	const forkHost = createDurableForkHost(() => currentLocationId, {
@@ -330,6 +337,7 @@ function setupTreeSeam(
 	return {
 		current,
 		forkHost,
+		runState,
 		setLocationId: (locationId: string) => {
 			currentLocationId = locationId;
 		},
@@ -677,10 +685,10 @@ describe("durable-tui session guard", () => {
 		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
 		writeForkSidecar(SESSION_ID);
 		const fork = vi.fn(async () => ({ cancelled: false }));
-		const { current } = setupTreeSeam(compactedView(), { fork });
-		// The seam session is the durable proxy: isStreaming reflects runState,
-		// which navigateTree's raw-session guard never sees.
-		(current.session as unknown as { isStreaming: boolean }).isStreaming = true;
+		const { runState } = setupTreeSeam(compactedView(), { fork });
+		// The gate reads the facade's durable run state: `running` covers a live
+		// prompt, which navigateTree's raw-session guard never sees.
+		runState.running = true;
 
 		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
 		expect(fork).not.toHaveBeenCalled();
@@ -697,8 +705,8 @@ describe("durable-tui session guard", () => {
 		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
 		writeForkSidecar(SESSION_ID);
 		const fork = vi.fn(async () => ({ cancelled: false }));
-		const { current } = setupTreeSeam(compactedView(), { fork });
-		(current.session as unknown as { isCompacting: boolean }).isCompacting = true;
+		const { runState } = setupTreeSeam(compactedView(), { fork });
+		runState.compacting = true;
 
 		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
 		expect(fork).not.toHaveBeenCalled();
@@ -707,6 +715,34 @@ describe("durable-tui session guard", () => {
 			"durable-tui: wait for the current compaction or tree navigation to finish before navigating the session tree (staying in the current session)",
 			"warning",
 		);
+	});
+
+	test("forks while upstream navigateTree flags its own branch summary as compacting", async () => {
+		// The real path: upstream AgentSession.navigateTree sets its
+		// branch-summary abort controller BEFORE emitting session_before_tree,
+		// and the durable proxy folds the raw session's isCompacting into its
+		// own (runState.compacting || raw.isCompacting). During every /tree the
+		// proxy therefore reports isCompacting=true while no durable compaction
+		// runs. The gate must read the durable run state, not the proxy: the
+		// navigation proceeds and forks.
+		const handlers = register();
+		const { ctx, notify } = treeContext(CWD);
+		const handler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		writeForkSidecar(SESSION_ID);
+		const fork = vi.fn(async () => ({ cancelled: false }));
+		// setupTreeSeam mounts runState all-false (no durable run/compaction).
+		const { current } = setupTreeSeam(compactedView(), { fork });
+		// Model the durable proxy mid-navigation: its isCompacting is the merge
+		// `runState.compacting || raw.isCompacting`, and upstream navigateTree's
+		// branch-summary controller makes the raw side true — while the durable
+		// side (runState) stays idle.
+		(current.session as unknown as { isCompacting: boolean }).isCompacting = true;
+
+		expect(await handler(treeEvent("11"), ctx)).toEqual({ cancel: true });
+		expect(fork).toHaveBeenCalledWith("11", "before");
+		await flushDeferred();
+		expect(notify).toHaveBeenCalledWith(TREE_FORKED_NOTICE, "info");
+		expect(notify).not.toHaveBeenCalledWith(TREE_COMPACTING_NOTICE, "warning");
 	});
 
 	test("surfaces a fatal switch teardown through the registered finisher and still cancels", async () => {
@@ -1180,6 +1216,7 @@ function makeFacade(locationId: string, cwd: string, diagnostics: AgentSessionRu
 		activeEntries: async () => [],
 		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	return { facade, session };
 }
@@ -1256,6 +1293,7 @@ function setupSeam(currentCwd = STARTUP_CWD) {
 		activeEntries: async () => [],
 		durableEntryIdFor: () => undefined,
 		agentConfig: async () => ({}),
+		runState: () => ({ running: false, compacting: false }),
 	};
 	const seam: Partial<DurableTuiSeam> = {
 		session: { addExtensionPaths: () => undefined },

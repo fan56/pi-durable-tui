@@ -1835,6 +1835,7 @@ export async function createDurableTuiSession(
 			conversationId: Number(root.id),
 			activeEntries: async (): Promise<EntryRecord[]> => [...(await root.context(context)).entries],
 			durableEntryIdFor: (sessionEntryId: string): EntryId | undefined => sessionIdToDurableId.get(sessionEntryId),
+			runState: (): DurableFacadeRunState => runState,
 			agentConfig: async (): Promise<SeedAgentConfig> => {
 				const agent = await root.agent(context);
 				const thinkingLevel = agent.thinkingLevel as string | undefined;
