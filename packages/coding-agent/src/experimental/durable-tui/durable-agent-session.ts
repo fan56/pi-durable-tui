@@ -40,7 +40,7 @@ import type {
 	ToolRegistration,
 	UserInput,
 } from "@earendil-works/pi-durable";
-import { ConversationBusy, Harness } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, Harness } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
@@ -147,6 +147,25 @@ const MAX_PENDING_VISIBLE_ECHOES = 64;
 
 /** Path-only session identity inside a durable session directory (the /sessions carrier convention). */
 const SESSION_CARRIER_NAME = "carrier.jsonl";
+
+/**
+ * The stored `pi.agent` tools filter, read straight from the doc. The resolved
+ * agent only reports the names that survived the filter, so a removal of a
+ * tool that is not registered right now (MCP tools register at
+ * `session_start`, after boot) is visible here and nowhere else. Detached from
+ * the transaction's draft with a JSON round trip, as plain `AgentState.tools`.
+ */
+async function readStoredToolsFilter(
+	root: Conversation,
+	context: Context,
+): Promise<string[] | { remove: string[] } | undefined> {
+	return root.commit(async (tx) => {
+		const state = await tx.doc(AgentDoc, root.id);
+		const filter = state.tools;
+		if (filter === undefined) return undefined;
+		return JSON.parse(JSON.stringify(filter)) as string[] | { remove: string[] };
+	}, context);
+}
 
 /**
  * The one built-in extension the durable facade wires, matching upstream's
@@ -1027,46 +1046,89 @@ export async function createDurableTuiSession(
 		reconcileToolBridge();
 		void refreshToolCacheFromRegistry();
 		// Ticket 020 N-7/A4: the discovery tools default OFF in the provision
-		// set, like upstream registers them (`defaultActive: false`, applied at
-		// every session start). Durable persists the agent doc instead, so the
-		// default is written here once per boot — merged with whatever the
-		// stored filter already removes (reconstructed from the resolved agent:
-		// a registry tool in neither `tools` nor `callable` was removed), so a
-		// user's stored removals survive. A doc write of an equal value records
+		// set, like upstream registers them (`defaultActive: false`). Durable
+		// persists the agent doc instead, so the default is written here once
+		// per boot. `AgentChange.tools` replaces the stored filter as a whole,
+		// so the write is never reconstructed from the current registry
+		// snapshot: MCP tools and session_start-only tools are not registered
+		// yet at boot, and a reconstruction would wipe the stored removals for
+		// their names on every restart (P1-2) — the merge below keeps the
+		// stored removals verbatim, unregistered ones included. The discovery
+		// defaults only apply to a fresh filter (`location.created` or none
+		// stored yet); an existing `{ remove }` filter keeps its names and a
+		// discovery tool is only appended when the filter does not remove it
+		// and the resolved agent does not have it active, so a manually
+		// activated codemode / tool_search survives the restart. An array-form
+		// filter selects an exact loadout — rewriting it would change its
+		// meaning, so it is left alone. A doc write of an equal value records
 		// no change, and the MCP extension's `ensureDiscoveryActive` re-derives
 		// codemode activation from the config at every session_start.
 		try {
 			const bootAgent = await root.agent(context);
-			const enabledNames = new Set<string>([
-				...bootAgent.tools.map((tool) => tool.name),
-				...(Array.isArray(bootAgent.callable) ? bootAgent.callable.map((tool) => tool.name) : []),
-			]);
-			// `{ remove }` carries the tool registrations themselves (durable
-			// extracts the names), so they come off the snapshot. Like
-			// setActiveToolsByName, script-only tools (`callers: ["tools"]`) are
-			// never removal candidates: they are outside every model-visible
-			// active set, and dropping them would break the scripts that call
-			// them.
-			const snapshotTools = registry
-				.snapshot()
-				.tools()
-				.map((pair) => pair.tool);
-			const removals = new Map<string, ToolRegistration>(
-				snapshotTools
-					.filter(
-						(tool) =>
-							!enabledNames.has(tool.name) && (tool.callers === undefined || tool.callers.includes("model")),
-					)
-					.map((tool) => [tool.name, tool]),
-			);
-			for (const name of [CODEMODE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME]) {
-				const tool = discoveryRegistrations.get(name)?.tool;
-				if (tool !== undefined) removals.set(name, tool);
+			// A created conversation cannot have a stored filter yet (creation
+			// passes only `cwd`), so the doc read is skipped for it.
+			const stored = location.created ? undefined : await readStoredToolsFilter(root, context);
+			// An explicit array-form loadout selects exactly its names: neither
+			// the defaults nor a merge applies, and rewriting it as `{ remove }`
+			// would change its meaning (tools registered later would join
+			// automatically) — it is left untouched.
+			if (stored === undefined || !Array.isArray(stored)) {
+				const removals = new Map<string, ToolRegistration>();
+				if (stored === undefined || location.created) {
+					const enabledNames = new Set<string>([
+						...bootAgent.tools.map((tool) => tool.name),
+						...(Array.isArray(bootAgent.callable) ? bootAgent.callable.map((tool) => tool.name) : []),
+					]);
+					// `{ remove }` carries the tool registrations themselves (durable
+					// extracts the names), so they come off the snapshot. Like
+					// setActiveToolsByName, script-only tools (`callers: ["tools"]`) are
+					// never removal candidates: they are outside every model-visible
+					// active set, and dropping them would break the scripts that call
+					// them.
+					const snapshotTools = registry
+						.snapshot()
+						.tools()
+						.map((pair) => pair.tool);
+					for (const tool of snapshotTools) {
+						if (enabledNames.has(tool.name)) continue;
+						if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
+						// Deferred tools are never in the resolved agent's model face
+						// (durable keeps them off until tool_search loads them), so the
+						// reconstruction would write every boot — exclude them like
+						// setActiveToolsByName does (P1-1: the cross-restart half).
+						if (tool.deferred === true) continue;
+						removals.set(tool.name, tool);
+					}
+					for (const name of [CODEMODE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME]) {
+						const tool = discoveryRegistrations.get(name)?.tool;
+						if (tool !== undefined) removals.set(name, tool);
+					}
+				} else {
+					// Existing `{ remove }` filter: merge by name, never rebuild from
+					// the snapshot — names that are not registered right now would be
+					// unrecoverable from the resolved agent and lost on every boot.
+					const registrations = new Map(
+						registry
+							.snapshot()
+							.tools()
+							.map((pair) => [pair.tool.name, pair.tool]),
+					);
+					for (const name of stored.remove) {
+						// Durable extracts the names only, so a still-unregistered
+						// stored removal carries a name-only stand-in here.
+						removals.set(name, registrations.get(name) ?? ({ name } as ToolRegistration));
+					}
+					const activeNames = new Set(bootAgent.tools.map((tool) => tool.name));
+					for (const [name, discovery] of discoveryRegistrations) {
+						if (stored.remove.includes(name) || activeNames.has(name)) continue;
+						removals.set(name, discovery.tool);
+					}
+				}
+				await root.configure({ tools: { remove: [...removals.values()] } }, context);
+				await refreshToolCacheFromRegistry();
+				// The active set changed; the mirror's key gate re-syncs it.
+				reconcileToolBridge();
 			}
-			await root.configure({ tools: { remove: [...removals.values()] } }, context);
-			await refreshToolCacheFromRegistry();
-			// The active set changed; the mirror's key gate re-syncs it.
-			reconcileToolBridge();
 		} catch (error) {
 			console.error("[durable-tui] discovery tool default-off configure failed:", error);
 		}
@@ -2096,30 +2158,55 @@ export async function createDurableTuiSession(
 			getToolDefinition: (name: string): ToolDefinition | undefined =>
 				toolRegistrations.get(name) as unknown as ToolDefinition | undefined,
 			setActiveToolsByName: (names: readonly string[]): void => {
-				const snapshot = registry.snapshot();
-				const all = snapshot.tools().map((pair) => pair.tool);
-				// Script-only tools (`callers: ["tools"]`, e.g. codemode's internal
-				// `pi.codemode.models.*`) are never part of the model-visible active
-				// set; dropping them from the registry would silently break the
-				// scripts that call them, so they stay enabled. Names may repeat
-				// across extensions; one removal per name.
-				const removals = new Map<string, ToolRegistration>();
-				for (const tool of all) {
-					if (names.includes(tool.name)) continue;
-					if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
-					if (!removals.has(tool.name)) removals.set(tool.name, tool);
-				}
-				// The stored `{ remove }` filter is replaced as a whole, so an
-				// empty removal list re-enables tools removed earlier.
-				void root
-					.configure({ tools: { remove: [...removals.values()] } }, context)
-					.then(() => {
-						refreshToolCacheFromRegistry();
-						// Active-set changes bypass _refreshToolRegistry; keep the
-						// mirror honest (oldfox review C2).
-						reconcileToolBridge();
-					})
-					.catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
+				// The caller's list may be stale: a peer extension registering tools
+				// in the same session_start reads `getActiveTools()` before those
+				// tools reach this cache, and treating them as "not in names" would
+				// write them into `{ remove }`. Capture the observed set first,
+				// refresh the durable state, then compute removals against both.
+				const observed = [...activeToolNames];
+				void (async () => {
+					let freshNames: ReadonlySet<string> | undefined;
+					try {
+						const agent = await root.agent(context);
+						refreshToolCache(agent.tools);
+						refreshCallableCache(agent.callable);
+						freshNames = new Set(agent.tools.map((tool) => tool.name));
+					} catch (error) {
+						console.error("[durable-tui] setActiveToolsByName state refresh failed:", error);
+					}
+					const all = registry
+						.snapshot()
+						.tools()
+						.map((pair) => pair.tool);
+					// Script-only tools (`callers: ["tools"]`, e.g. codemode's internal
+					// `pi.codemode.models.*`) are never part of the model-visible active
+					// set; dropping them from the registry would silently break the
+					// scripts that call them, so they stay enabled. Deferred tools are
+					// not loaded yet — they are not in `names` and not in the model
+					// face either, and removing them would hide them from tool_search
+					// and codemode scripts with no way to self-heal (P1-1). Names may
+					// repeat across extensions; one removal per name.
+					const removals = new Map<string, ToolRegistration>();
+					for (const tool of all) {
+						if (names.includes(tool.name)) continue;
+						if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
+						if (tool.deferred === true) continue;
+						// A tool the fresh state has enabled but the observed set did
+						// not carry was registered after the caller's snapshot: the
+						// caller never saw it, so "not in names" is no removal intent
+						// (P2-1). A tool absent from the fresh state is a stored
+						// removal that must persist through the wholesale replace.
+						if (freshNames?.has(tool.name) === true && !observed.includes(tool.name)) continue;
+						if (!removals.has(tool.name)) removals.set(tool.name, tool);
+					}
+					// The stored `{ remove }` filter is replaced as a whole, so an
+					// empty removal list re-enables tools removed earlier.
+					await root.configure({ tools: { remove: [...removals.values()] } }, context);
+					refreshToolCacheFromRegistry();
+					// Active-set changes bypass _refreshToolRegistry; keep the
+					// mirror honest (oldfox review C2).
+					reconcileToolBridge();
+				})().catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
 			},
 			waitForIdle: async (): Promise<void> => {
 				while (runState.running || runState.compacting) await sleep(100);
