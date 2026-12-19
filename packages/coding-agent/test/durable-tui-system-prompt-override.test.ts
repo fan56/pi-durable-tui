@@ -1,4 +1,4 @@
-import type { Message, SystemMessage, Tool, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, SystemMessage, Tool, UserMessage } from "@earendil-works/pi-ai";
 import type { Extension, HookRegistration } from "@earendil-works/pi-durable";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -32,7 +32,23 @@ const userMessage: UserMessage = { role: "user", content: "hello", timestamp: 2 
 
 describe("projectForcedSystemPrompt", () => {
 	test("folds the system message into a head that keeps the current tool declarations", () => {
-		const assistantMessage = { role: "assistant" as const, content: [], timestamp: 3 };
+		const assistantMessage: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "mock",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 3,
+		};
 		const input: Message[] = [systemMessage, userMessage, assistantMessage];
 
 		const result = projectForcedSystemPrompt(input, "#forced");
