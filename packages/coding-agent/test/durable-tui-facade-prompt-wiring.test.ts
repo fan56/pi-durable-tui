@@ -345,6 +345,21 @@ describe("durable-tui facade prompt wiring (A-WP2b / A-WP2c)", () => {
 		expect(installed.indexOf("pi-prompt")).toBeLessThan(installed.indexOf("pi-bridge-prompt"));
 	});
 
+	test("the facade installs the system prompt override after pi-context-events (ticket 020 B-WP2b)", async () => {
+		await setupFacade();
+		// Registry order is hook order (durable dispatches `pi.generation`
+		// beforeRequest in install order), so the projection must be installed
+		// after `createCodingRegistry` put `pi-context-events` in — upstream also
+		// projects the forced prompt after the `context` processors.
+		const installed = h
+			.registry!.snapshot()
+			.installed()
+			.map((extension) => extension.name);
+		expect(installed).toContain("pi-context-events");
+		expect(installed).toContain("pi-system-prompt-override");
+		expect(installed.indexOf("pi-context-events")).toBeLessThan(installed.indexOf("pi-system-prompt-override"));
+	});
+
 	test("the bridge extension gets the stable session and the exact settings, cwd, and sources createPiPrompt got", async () => {
 		await setupFacade();
 		expect(h.bridgeOptions).toBeDefined();

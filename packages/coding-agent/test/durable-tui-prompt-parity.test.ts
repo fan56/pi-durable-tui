@@ -227,10 +227,10 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages, systemPromptIgnored: false });
+			).toEqual({ messages });
 		});
 
-		test("reports no messages and no ignored prompt when handlers return nothing", async () => {
+		test("reports no messages and no override when handlers return nothing", async () => {
 			const { runner } = makeRunner();
 
 			expect(
@@ -239,7 +239,7 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages: [], systemPromptIgnored: false });
+			).toEqual({ messages: [] });
 		});
 
 		test("exposes a handler systemPrompt override as the outcome's override text", async () => {
@@ -251,7 +251,7 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages: [], systemPrompt: "replacement prompt", systemPromptIgnored: true });
+			).toEqual({ messages: [], systemPrompt: "replacement prompt" });
 		});
 
 		test("omits systemPrompt when handlers leave the base prompt untouched", async () => {
@@ -263,7 +263,7 @@ describe("durable-tui prompt parity", () => {
 				systemPromptOptions: { cwd: "/tmp", forceSystemPrompt: "same base prompt" },
 			});
 
-			expect(outcome).toEqual({ messages: [], systemPromptIgnored: false });
+			expect(outcome).toEqual({ messages: [] });
 			expect("systemPrompt" in outcome).toBe(false);
 		});
 
@@ -288,7 +288,6 @@ describe("durable-tui prompt parity", () => {
 			expect(seenBySecondHandler).toEqual(["first override", "first override"]);
 			// The last returned `systemPrompt` survives the merge (runner.ts:1472-1473).
 			expect(outcome.systemPrompt).toBe("second override");
-			expect(outcome.systemPromptIgnored).toBe(true);
 		});
 
 		test("a throwing handler is reported and skipped without stopping later handlers, like upstream", async () => {
@@ -310,7 +309,6 @@ describe("durable-tui prompt parity", () => {
 			// Upstream keeps the later handlers' effects after reporting the error
 			// (runner.ts:1478-1487), so the dispatch resolves and the override still lands.
 			expect(outcome.systemPrompt).toBe("after error");
-			expect(outcome.systemPromptIgnored).toBe(true);
 		});
 	});
 });
