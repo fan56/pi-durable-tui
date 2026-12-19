@@ -1,9 +1,11 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import type { CodemodeWasmModule } from "@earendil-works/pi-codemode";
 import { describe, expect, test, vi } from "vitest";
 import {
 	CODEMODE_REACHES_TOOLS,
 	createDiscoveryTools,
+	createWasmLoader,
 	DISCOVERY_TOOL_EXPOSURE,
 	TOOL_SEARCH_REACHES_TOOLS,
 } from "../src/experimental/durable-tui/discovery-tools.ts";
@@ -109,5 +111,32 @@ describe("createDiscoveryTools", () => {
 		// specifier is undefined there), which is what produced the result above.
 		expect(configCalls.wasm).toBeGreaterThanOrEqual(1);
 		expect(configCalls.worker).toBeGreaterThanOrEqual(1);
+	});
+});
+
+describe("createWasmLoader (P2-6)", () => {
+	test("memoizes a successful load: the underlying load runs once", async () => {
+		const module = {} as CodemodeWasmModule;
+		const load = vi.fn(async () => module);
+		const loader = createWasmLoader(load);
+		expect(await loader()).toBe(module);
+		expect(await loader()).toBe(module);
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
+	test("a rejected load is not memoized: the next read retries instead of replaying the error", async () => {
+		let attempt = 0;
+		const load = vi.fn(async (): Promise<CodemodeWasmModule> => {
+			attempt++;
+			if (attempt === 1) throw new Error("transient wasm read failure");
+			return {} as CodemodeWasmModule;
+		});
+		const loader = createWasmLoader(load);
+		await expect(loader()).rejects.toThrow("transient wasm read failure");
+		// The retry succeeds, and the successful load is then memoized again.
+		const retried = await loader();
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(await loader()).toBe(retried);
+		expect(load).toHaveBeenCalledTimes(2);
 	});
 });

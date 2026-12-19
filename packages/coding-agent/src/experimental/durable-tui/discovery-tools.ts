@@ -60,16 +60,31 @@ export type DiscoveryTools = {
 	readonly sandbox: CodemodeSandboxBase;
 };
 
+/**
+ * Memoize a wasm load, but never memoize a rejection (P2-6): a single transient
+ * load failure must not report the same error for the rest of the session, so
+ * a failed load is dropped and the next read retries.
+ */
+export function createWasmLoader(load: () => Promise<CodemodeWasmModule>): () => Promise<CodemodeWasmModule> {
+	let wasm: Promise<CodemodeWasmModule> | undefined;
+	return () => {
+		wasm ??= load().catch((error: unknown) => {
+			wasm = undefined;
+			throw error;
+		});
+		return wasm;
+	};
+}
+
 /** Build the durable discovery extensions with their QuickJS sandbox. */
 export function createDiscoveryTools(options: DiscoveryToolsOptions = {}): DiscoveryTools {
 	// Memoized in a getter so building the factory neither compiles the wasm nor resolves the worker
 	// entry: both are read inside pi-codemode's launcher, when a run actually starts.
-	let wasm: Promise<CodemodeWasmModule> | undefined;
+	const loadWasm = createWasmLoader(() => loadQuickJSWasm(getQuickJSWasmPath()));
 	const sandboxOptions: CodemodeSandboxOptions = {
 		memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
 		get wasm() {
-			wasm ??= loadQuickJSWasm(getQuickJSWasmPath());
-			return wasm;
+			return loadWasm();
 		},
 		get workerUrl() {
 			return getCodemodeWorkerSpecifier();
