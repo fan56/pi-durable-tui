@@ -1,4 +1,4 @@
-# durable-tui (v0.15.0)
+# durable-tui (v0.16.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -16,7 +16,10 @@ node --import <repo>/packages/coding-agent/src/experimental/source-resolver.ts \
 
 Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 `--provider P --model M` · `--no-extensions|-ne` · `--with-extensions` ·
-`-e PATH` (extra extension, repeatable) · `-p` / `--mode text|json` (print
+`-e PATH` (extra extension, repeatable) · `--system-prompt TEXT` (replace the
+SYSTEM.md-derived prompt; effective in interactive, print, and RPC modes) ·
+`--append-system-prompt TEXT` (append paragraphs after APPEND_SYSTEM.md,
+repeatable) · `-p` / `--mode text|json` (print
 模式) · `--mode rpc` (upstream RPC mode on the durable session; wins over
 `-p` like upstream) · `--list` (print recorded sessions) · `--version|-v`
 (print `pi-durable-tui <version>` and exit) · `-h`. The local launcher
@@ -33,7 +36,10 @@ settings 里的 `-builtin:mcp` 在上游发现开启时（默认与 `--with-exte
 照常禁用它。禁用清单只管理 settings 扩展包，内置扩展不在其管理范围内：
 清单勾掉的包走 filtered boot（上游 `noExtensions` + 显式路径），此时内置
 MCP 改经 CLI 路径（即上游 `-e builtin:mcp` 的通道）保持加载；用户显式
-`--no-extensions` 遵循上游语义，内置扩展一律不加载。其余内置扩展
+`--no-extensions` 遵循上游语义，内置扩展一律不加载。filtered boot 子模式下
+是否携带内置 MCP 按每个会话自己的目录与当时的 settings 现算（上游发现同一套
+`-builtin:mcp` 检查，逐会话重读），因此切换会话与交互 `/reload` 后都会重算；
+注意 `/extensions` 命令触发的 reload 不重算该门控。其余内置扩展
 （`codemode`、`tool-search`、`llama.cpp`）未被 durable 桥接，不传入：
 `-e builtin:<name>` 引用它们会报 unknown built-in extension。
 
@@ -213,6 +219,14 @@ v0.2: **stable MCP reuse end-to-end** — hand-written stdio MCP server
 `mcp__echo-test__add(17,26)` → `43` through the bridge; `/mcp` management
 panel (server status); footer and MCP co-exist; extension commands dispatch
 from the facade prompt path.
+
+系统提示按上游三段组装（票 020 A2）：SYSTEM.md（preamble）、APPEND_SYSTEM.md
+（addendum）与当前模型（model 段）都进入请求的 system 消息；`--system-prompt`
+替换 SYSTEM.md 得到的部分、`--append-system-prompt` 追加段落，交互、print、
+RPC 三种模式一致。经工具桥接入的扩展工具把 `promptSnippet` /
+`promptGuidelines` 带进 tools 与 rules 段（bridge-prompt 扩展）；durable 自带
+的 `codemode` 与 `tool_search` 默认不向模型声明，由 MCP 扩展按需激活，系统提示
+里的 codemode 说明段只在 codemode 工具被提供给模型时渲染（discovery-prompt-gate）。
 
 `before_agent_start` 的 `systemPrompt` 覆盖已接线（wayfinder 票 020 B-WP2b）：处理器返回的覆盖文本以请求期投影作用于本次 run 的每次模型请求，不写进转录；run 结束（含起跑前失败、abort）即清空。清空按 preparation 自己的 token 计：进行中排队（含竞速成排队）的输入只丢弃它自己安装的覆盖，不清流式 run 的活覆盖；该输入经 `agent_before_settle` 续跑链搭上仍活着的旧覆盖时，链上请求继续带旧覆盖（与稳定会话一次 run 覆盖其 steer/follow-up 轮一致），链 settle 后的下一个 run 用普通提示。进程重启后的续跑部分回到普通提示。
 

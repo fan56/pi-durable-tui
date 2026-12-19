@@ -67,6 +67,8 @@ npm install --omit=dev
 ./pi-durable-tui -p "prompt"         # print 模式（一次输出）
 ./pi-durable-tui --mode json         # print 模式输出 JSON
 ./pi-durable-tui --mode rpc          # RPC 模式（durable 会话上的 JSON-RPC stdin/stdout）
+./pi-durable-tui --system-prompt "…"      # 用给定文本替换 SYSTEM.md 得到的系统提示
+./pi-durable-tui --append-system-prompt "…"  # 在 APPEND_SYSTEM.md 之后追加段落（可重复）
 ./pi-durable-tui --help
 ```
 
@@ -84,7 +86,16 @@ Flags 与 `pi` 基本一致，`--mode rpc` 在 durable 会话上运行上游 RPC
 
 ### 打印与 RPC 模式
 
-`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 运行上游 RPC 模式（JSONL 协议走 stdin/stdout），与 `-p` 同时给出时按上游优先级取 rpc。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。
+`-p` / `--print`（或 `--mode json`）走 print 模式，一次运行输出结果后退出；`--mode text|json` 选择输出格式。`--mode rpc` 运行上游 RPC 模式（JSONL 协议走 stdin/stdout），与 `-p` 同时给出时按上游优先级取 rpc。提示词里恰好出现 `--with-extensions` 这样的字样时，用 `--` 分隔。`--system-prompt` 用给定文本替换 SYSTEM.md 的系统提示，`--append-system-prompt` 在 APPEND_SYSTEM.md 之后追加段落（可重复）；两者在交互、print、RPC 三种模式下都生效。
+
+### 内置 MCP 与系统提示
+
+- **MCP 默认加载**：配置了 `mcp.json`（全局或项目）时，内置 MCP 扩展默认加载，不再需要 `-e builtin:mcp`。`--no-extensions` 下不加载；settings 里的 `-builtin:mcp` 照常禁用。默认启动模式带非空禁用清单（filtered boot）时，按每个会话自己的目录与当时的 settings 现算是否携带，切换会话与 `/reload` 后都会重算。
+- **曝光语义与上游一致**：`direct` 工具模型直接可用；`codemode` 工具只能经 codemode 脚本调用，不向模型直接声明；`deferred` 工具只能经 `tool_search` 找到。durable 自带的 `codemode` 与 `tool_search` 默认不向模型声明，由 MCP 扩展在需要时激活（与上游默认行为一致），上游「MCP tools ... cannot be called」的警告不再出现；系统提示里的 codemode 说明段只在 codemode 工具被提供给模型时出现。
+- **pending 命名空间同步**：服务器还在连接时，codemode 脚本对该命名空间的调用会等待，工具到达后成功；连接失败会及时解除等待并返回工具不可用。
+- **桥接工具的提示词**：经工具桥接入的扩展工具，其 `promptSnippet` 与 `promptGuidelines` 进入系统提示的 tools 与 rules 段（例如 pi-topic-memory 各工具的使用指引）；`codemode` 与 `tool_search` 被激活时，它们的说明也进入。
+- **系统提示组装**：SYSTEM.md（preamble）、APPEND_SYSTEM.md（addendum）与当前模型（model 段）都进入系统提示，与上游一致。
+- **`before_agent_start` 的 `systemPrompt` 覆盖**：处理器返回的覆盖文本对本次 run 生效——请求里的 system 消息换成覆盖文本，当前工具声明保留；不写入会话转录，run 结束后失效。run 进行中即使有新的输入排队，该 run 自己的覆盖也保持有效。
 
 ### 导入与分叉
 
@@ -138,7 +149,7 @@ Verified against a real model:
 
 ## 已知差异
 
-- `before_agent_start` 的 `systemPrompt` 覆盖以请求期投影作用于本次 run（不写转录，`tools` 声明保留）；run 内 `ctx.getSystemPrompt()` 仍返回普通提示；进程重启后的续跑部分与排队输入转成的下一个 run 用普通提示（后者不再触发 `before_agent_start`）。
+- `before_agent_start` 的 `systemPrompt` 覆盖以请求期投影作用于本次 run（不写转录，`tools` 声明保留）；run 内 `ctx.getSystemPrompt()` 仍返回普通提示；进程重启后的续跑部分与排队输入转成的下一个 run 用普通提示（后者不再触发 `before_agent_start`）。覆盖 run 里模型的回复会留在会话历史里，之后的 run 可能受其影响（上游同样如此）。
 - `tool_result` 事件里的 `input` 是模型原始参数，不反映扩展改写或参数校验后的结果。
 - 非 `direct` 曝光的工具按精确映射：`model-only` 只声明给模型（脚本不可见），`hidden` 不镜像；`codemode` / `deferred` 由门面安装的发现工具（durable `codemode` / `tool_search`）支撑、按原语义映射（callers / deferred + namespace），发现工具不可用时才降级为 `direct` 镜像（提示词会变大），降级 stderr 提示只对这两类打。
 - 禁用某个扩展包不会屏蔽它提供的主题。
@@ -149,7 +160,11 @@ Verified against a real model:
 - 忙时续跑回退会往上下文写入一条模型可见的 `Continue.`（隐藏条目）。
 - `agent_before_settle` 的连续续跑（`continue: true`）最多 5 次，超过即上报并 settle；原版没有这个上限。
 - 空闲时的 `prompt()` 等待本轮运行结束才返回（与原版一致）；流式期间的 `prompt` / `steer` / `followUp` 在被接纳后即返回，后续投递失败经 `runner.emitError` 上报。空闲时的 steer / followUp 在提交前与 `prompt()` 一样预检模型与鉴权；durable 下空闲时的 steer 会直接启动一个 run（上游只入队不启动）。
-- 配置了 `mcp.json` 时，内置 MCP 扩展默认加载（经 `extensionFactories`，与上游 main.ts 同通道），无需 `-e builtin:mcp`；settings 的 `-builtin:mcp` 仍可禁用它，显式 `--no-extensions` 时不加载。
+- 配置了 `mcp.json` 时，内置 MCP 扩展默认加载（经 `extensionFactories`，与上游 main.ts 同通道），无需 `-e builtin:mcp`；settings 的 `-builtin:mcp` 仍可禁用它，显式 `--no-extensions` 时不加载。默认启动带非空禁用清单（filtered boot）时按每个会话自己的目录与当时的 settings 现算，切换会话与 `/reload` 后都会重算。
+- 系统提示里没有 `mcp_servers` 段（服务器列表、连接状态与 instructions）；`codemode.mode` 设为 `only`（上游 `prepareLoadout`）没有对应机制。
+- durable 自有工具（`codemode`、`tool_search`）的 `tool_call` 事件不到达 MCP 扩展，「等待全部服务器就绪」对它们不生效；连接失败时脚本调用只得到通用的「工具不可用」，没有上游的具体原因。
+- 内置的 `mcp`、`codemode`、`tool_search` 不向第三方同名注册让出（与上游的 replaceable 语义相反：先装者占位，第三方同名注册不生效也不报错）。
+- `/extensions` 命令触发的 reload 不重算 MCP 的 settings 门控（交互的 `/reload` 会重算）。
 - footer 等插件的消息计数口径可能与原版差 1（统计的事件面不同）。
 - `/quit` 退出时会同步释放会话锁；`/sessions` 预检只把在孤儿阈值内刷新过的锁当作被占用，残留的孤儿锁不再误报「被另一个进程打开」，由切换时的取锁流程自愈。
 - 转录里的工具只保留一行审计（`✓/✗/⚡ 工具名 + 参数摘要`），完整输出在 activity 面板显示，模型开始输出回复后 1 秒自动隐藏（既有设计，不是工具输出丢失）。
