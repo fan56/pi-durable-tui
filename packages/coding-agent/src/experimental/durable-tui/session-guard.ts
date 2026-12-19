@@ -48,6 +48,7 @@ let awaitingMissingCwdRetry: string | undefined;
 export default function sessionGuardExtension(pi: ExtensionAPI): void {
 	pi.on("session_before_fork", async (event, ctx) => {
 		clearPendingSwitch();
+		awaitingMissingCwdRetry = undefined;
 		const host = durableSeam()?.forkHost;
 		if (host === undefined) {
 			notify(ctx, FORK_UNAVAILABLE_NOTICE);
@@ -77,6 +78,7 @@ export default function sessionGuardExtension(pi: ExtensionAPI): void {
 		return undefined;
 	});
 	pi.on("session_before_tree", (_event, ctx) => {
+		awaitingMissingCwdRetry = undefined;
 		notify(ctx, TREE_UNSUPPORTED_NOTICE);
 		return { cancel: true };
 	});

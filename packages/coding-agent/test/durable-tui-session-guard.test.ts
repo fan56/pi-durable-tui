@@ -719,6 +719,46 @@ describe("durable-tui session guard", () => {
 		).toBeUndefined();
 		expect(confirm).not.toHaveBeenCalled();
 	});
+
+	test("clears the missing-cwd retry marker when fork or tree runs before the next resume", async () => {
+		const handlers = register();
+		const { ctx, confirm } = context(CWD, true);
+		const switchHandler = handlers.get("session_before_switch") as Handler<SessionBeforeSwitchEvent>;
+		const forkHandler = handlers.get("session_before_fork") as Handler<SessionBeforeForkEvent>;
+		const treeHandler = handlers.get("session_before_tree") as Handler<SessionBeforeTreeEvent>;
+		const missingCwd = join(tempDir(), "gone-project");
+		const stockPath = writeStockSession({ cwd: missingCwd });
+
+		expect(
+			await switchHandler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+
+		await forkHandler({ type: "session_before_fork", entryId: "missing", position: "before" }, ctx);
+		expect(
+			await switchHandler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+
+		await treeHandler(
+			{
+				type: "session_before_tree",
+				preparation: {
+					targetId: "e1",
+					oldLeafId: "e2",
+					commonAncestorId: null,
+					entriesToSummarize: [],
+					userWantsSummary: false,
+				},
+				signal: new AbortController().signal,
+			},
+			ctx,
+		);
+		expect(
+			await switchHandler({ type: "session_before_switch", reason: "resume", targetSessionFile: stockPath }, ctx),
+		).toBeUndefined();
+		expect(confirm).not.toHaveBeenCalled();
+	});
 });
 
 // --- main.ts runtime factory wiring -----------------------------------------
