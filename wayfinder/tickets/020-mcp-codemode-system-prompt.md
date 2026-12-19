@@ -4,8 +4,8 @@
 
 **修订期间代码在动（修订（评审后）新增）**：本次修订开始时 HEAD=`1aa27eee2`；修订过程中工作树里落了三个与本票直接相关的提交：`09719e147`（A-WP1a 曝光映射与提示收敛）、`c01244514`（A-WP2a 共享导出与 `bridge-prompt.ts`）、`6fc45b5ee`（B-WP1 请求期投影函数、token 键的 holder 与扩展）。修订结束时 HEAD=`6fc45b5ee`。本稿按该 HEAD 标注「已落地 / 未落地」：
 
-- 已落地：A-WP1a、A-WP2a-1、A-WP2a-2、B-WP1（细节与偏差见 §3.4、§4.2、§6.1）。
-- 未落地：A-WP0（MCP 加载接线）、A-WP1b（facade 可调用面）、A-WP2b（`createBridgePromptExtension` 目前**没有任何安装点**）、A-WP2c、B-WP2a、B-WP2b（facade 没有 holder，也没有安装 `createSystemPromptOverrideExtension`）、B-WP3、1.5 档与第二档全部。
+- 已落地（2026-12-19 按分支 `feat/mcp-system-prompt` 逐项重核）：A-WP1a（`09719e147`）、A-WP2a-1、A-WP2a-2（`c01244514`）、B-WP1（`6fc45b5ee`）、A-WP0（`321ef5352`）、A-WP1b、A-WP2b、A-WP2c、B-WP2a、B-WP2b（后五项读码核实：facade 的 callable 缓存、`createBridgePromptExtension` 与 `createSystemPromptOverrideExtension` 均已安装，`systemPromptSources` 已接进 `createCodingRegistry`；排队竞速修复 `a56b42931`，集成回归 `523ae419b`）、1.5 档 A-WP3、A-WP4（`be761598d`、`ad940def9`）、第二档 A-WP5a（`adadf0ed5`、`724c0bb9e`、`2d190d5b5`）、A-WP5b（pending 同步，见 G5b 行）。
+- 未落地：验证包 A-WP0v、A-WP1v、A-WP4v、A-WP6；B-WP3 只剩「print 模式下同样生效」未确认（§4.3 的其余断言已由 `523ae419b` 的真实 durable 集成回归覆盖：覆盖文本投影、`toolsAdded` 计数、context 处理器先于投影、settle 清空、排队 / abort / steer 各路径）；G6（`mcp_servers` 段）与 G7（`prepareLoadout`）维持「登记差异，不做」。
 
 **行号说明**：文中行号是写票时的快照。`fork/durable-agent-session.ts` 在评审期间从 38 行 diff 涨到 149 行，`fork/prompt.ts` 从 77 行涨到 147 行，行号已漂移；本次修订按 HEAD `6fc45b5ee` 重取了 facade、`prompt.ts`、`bridge-prompt.ts`、`tool-bridge.ts`、`exposure-mapping.ts`、`harness-setup.ts`、`system-prompt-override.ts` 的行号，其余文件的行号沿用原稿或调查员读码时的记录。**行号只作定位参考，以当前代码为准。**
 
@@ -171,7 +171,7 @@ durable 1.3.0 起的 `callers` / `deferred` / `modelTools` 就是为这套语义
 | G3 | `tool_search` 本体 | 同一文件里返回 `createToolSearchExtension()`，装进 durable 注册表。 | 同上 | 1.5 档 |
 | G4 | 自动激活链路 | facade 的工具面 proxy 对 durable 侧的 `codemode` / `tool_search` 报 `exposure: "model-only"` 并带**精确复制上游**的 `reachesTools`：`codemode` → `() => []`，`tool_search` → `() => "all"`（U-9）。写错不会报错，只会让 codemode 每次运行前多等所有服务器（`"all"`），或让 `tool_search` 在服务器就绪前搜到空结果（`[]`）。`setActiveToolsByName` 对这两个工具要落到 durable 的提供集。默认是否把它们放进提供集见 §8 N-7 的推荐答案。 | `durable-agent-session.ts` 中等改动 | 1.5 档 |
 | G5a（修订（A-WP5a 落地后）） | 曝光与命名空间映射 | `mapToolExposure` 启用 `codemode` / `deferred` 的精确分支并接 `ToolInfo`；桥把命名空间按 D-5a 写到 `ToolRegistration.namespace`（经映射 fields 随注册下发，取自 `ToolInfo.namespace`，与 `ToolDefinition.namespace` 同源）。补充落地细节：桥接 `discoveryToolsAvailable` 选项（门面传 true，缺省 false 回退降级 + 提示）；桥新增 `mirroredToolNames`，门面 getAllTools 代理据此把留在模型面之外的 codemode / deferred 桥接工具按上游「configured tools」语义补回报（MCP 扩展的 `listed` 命名空间与 `reachesTools` 查找读这个面）。 | `exposure-mapping.ts`、`tool-bridge.ts`、`durable-agent-session.ts` | **已落地**（第二档：`adadf0ed5`、`724c0bb9e`、`2d190d5b5`） |
-| G5b | pending 同步 | pending 表只能经 `pi.getPendingNamespaces()` 在 handler 内读（C-3）。做法：在 `resourceLoaderOptions.extensionFactories` 里追加一个 fork 自有的 **inline factory**（非 builtin），它在 handler 内读 `pi.getPendingNamespaces()`，把 `{ name, description }` 推给工具桥；桥以同名 reinstall 声明 `Extension.namespaces` 里对应项的 `pending: true`，工具到达（桥再次同步）后自然不再是 pending。**不用 `extensionsOverride`**：它拿到的是已构造的内部 `LoadedExtension` 结构。 | `extensionFactories` 一项（facade）、桥的 `namespaces` 声明（`tool-bridge.ts`）、可能一个新文件放 factory | 第二档 |
+| G5b | pending 同步 | pending 表只能经 `pi.getPendingNamespaces()` 在 handler 内读（C-3）。做法：在 `resourceLoaderOptions.extensionFactories` 里追加一个 fork 自有的 **inline factory**（非 builtin），它在 handler 内读 `pi.getPendingNamespaces()`，把 `{ name, description }` 推给工具桥；桥以同名 reinstall 声明 `Extension.namespaces` 里对应项的 `pending: true`，工具到达（桥再次同步）后自然不再是 pending。**不用 `extensionsOverride`**：它拿到的是已构造的内部 `LoadedExtension` 结构。 | `extensionFactories` 一项（facade）、桥的 `namespaces` 声明（`tool-bridge.ts`）、可能一个新文件放 factory | **已落地·第二档**（`68050d1af` 实现 + `13c43e620` 测试）：`fork/pending-namespaces.ts`（非 builtin inline factory + 共享 holder，D-5a 映射与去重）、桥的 `pendingNamespaces` 选项与 `namespaces` 声明（工具到达即失 pending，快照过期由工具在位性兜底）、门面接入；N-2 / N-10 结论见 §8 对应行 |
 | G6 | 提示段落 | `codemode` 段由 durable codemode 扩展自带。`mcp_servers` 段：修订（评审后）由「大概率做不到」改为「可部分复现」——可用 durable 侧新扩展渲染一个 `mcp_servers` 段，数据来自 `loadMcpConfig()` 与 inline factory 缓存的 `pi.getMcpServers()` 快照，排版用 `renderServersSection()`；缺连接状态与 server instructions（闭包内，C-5）。本票不做，登记差异；要做归第二档，排在 G5b 之后。 | 新文件 | 差异（第二档可选） |
 | G7 | `prepareLoadout` | durable 没有对应机制。 | 不做，登记差异（`codemode.mode: "only"` 下行为不同） | 差异 |
 | G8 | 桥接工具的 snippet / guideline | 见 §3.4 A2，独立于 codemode，当前就影响 9 包。 | `prompt.ts` 的共享导出 + `bridge-prompt.ts` + facade 一处安装 | 第一档：前两项**已落地**（`c01244514`），安装未落地 |
@@ -350,10 +350,10 @@ facade 侧的时序规则（修订（评审后）：第 2 条改为按 run / tok
 | B-WP2b facade 接线 | 设置与按键清空覆盖文本；安装扩展；去掉不生效提示 | `durable-agent-session.ts`、`test/durable-tui-facade-prompt.test.ts` | B-WP1、B-WP2a | §4.2 的时序规则各有单测 | ≤45 分钟 | 未落地·第一档可砍 |
 | B-WP3 验证 | §4.3 集成层 | 无新文件 | B-WP2b | 断言通过；print 模式下同样生效 | ≤45 分钟 | 未落地·第一档可砍 |
 | A-WP5a 曝光与命名空间映射 | `mapToolExposure` 启用 codemode / deferred 精确分支并接 `ToolInfo`；命名空间映射（D-5a） | `exposure-mapping.ts`、`tool-bridge.ts`、`durable-agent-session.ts`（getAllTools 代理补报）、相关测试 | A-WP4、A-WP1a | MCP 工具以 `callers: ["tools"]` 或 `deferred: true` 注册；命名空间字段映射有单测 | ≤45 分钟 | **已落地·第二档**（`adadf0ed5` + `724c0bb9e` + `2d190d5b5`；发现工具不可用时回退降级 + 提示；副作用检查结论见 G5a 行） |
-| A-WP5b pending 同步 | `extensionFactories` 里追加 inline factory；桥声明 `namespaces` 的 `pending` | 新文件（factory，若需要）、`durable-agent-session.ts`、`tool-bridge.ts`、相关测试 | A-WP5a、A-WP0；核实 N-2、N-10 | 服务器连接期间 codemode 脚本调用该命名空间的工具会等待，工具到达后成功 | ≤45 分钟 | 未落地·第二档 |
+| A-WP5b pending 同步 | `extensionFactories` 里追加 inline factory；桥声明 `namespaces` 的 `pending` | 新文件（factory，若需要）、`durable-agent-session.ts`、`tool-bridge.ts`、相关测试 | A-WP5a、A-WP0；核实 N-2、N-10 | 服务器连接期间 codemode 脚本调用该命名空间的工具会等待，工具到达后成功 | ≤45 分钟 | **已落地·第二档**（`68050d1af` + `13c43e620`：`fork/pending-namespaces.ts` + `tool-bridge.ts` 的 `pendingNamespaces` 选项与 `namespaces` 声明 + 门面接入；factory 读表点为构造时与每次 `before_agent_start`，另挂 `ready` 续延使工具到达 / 连接失败即时反映；N-2、N-10 结论见 §8；端到端实跑归 A-WP6） |
 | A-WP6 验证 | 隔离 agent 目录 + stdio 假 MCP 服务器，三种曝光各一轮 | 无新文件 | A-WP5b | direct / codemode / deferred 下模型都能调到工具；提示里不出现被按 direct 镜像的 MCP 声明 | ≤45 分钟 | 未落地·第二档 |
 
-合计：已落地 4 个包（A-WP1a、A-WP2a-1、A-WP2a-2、B-WP1）。未落地部分：第一档必做 5 个包（A-WP0、A-WP0v、A-WP1v、A-WP1b、A-WP2b）；(B) 3 个包（B-WP2a、B-WP2b、B-WP3，可砍）；1.5 档 3 个包；第二档 3 个包；建议做 1 个包（A-WP2c）。
+合计（2026-12-19 重核）：已落地 13 个包（A-WP1a、A-WP2a-1、A-WP2a-2、B-WP1、A-WP0、A-WP1b、A-WP2b、A-WP2c、B-WP2a、B-WP2b、A-WP3、A-WP4、A-WP5a）+ A-WP5b（pending 同步）。未落地：验证包 5 个（A-WP0v、A-WP1v、A-WP4v、A-WP6、B-WP3 的 print 模式确认）。
 
 ### 6.1 已落地提交的复核清单（修订（评审后）新增，A-WP1v）
 
@@ -399,7 +399,7 @@ facade 侧的时序规则（修订（评审后）：第 2 条改为按 run / tok
 | --- | --- | --- | --- | --- |
 | V-6 | 用户其它项目目录是否有 `.pi/mcp.json` | 问用户或列出常用目录 | 第二档的触发条件 | — |
 | N-1 | durable codemode 的 `createModelTools()` 注册了什么、`callers` 是什么、会不会经 facade 额外暴露 | 读码部分已确认（F-9：`pi.codemode.*`，`callers: ["tools"]`）；是否经 facade 暴露实跑看 stable `/tools` 列表 | A-WP3 | 不暴露（不在 `agent.tools`） |
-| N-2 | pending 经 inline factory 注入的生命周期：`/reload` 时是否重复构造、重复注册；非 builtin 的 factory 在 `--no-extensions` 下是否仍加载 | 读 core/resource-loader.ts:1188 起的 factory 加载循环与 `reload()`；实跑一次 `/reload` | A-WP5b | factory 无状态、只读 `pi.getPendingNamespaces()`，重复构造无副作用；`--no-extensions` 下仍加载（它是 fork 机制，不是用户扩展） |
+| N-2 | pending 经 inline factory 注入的生命周期：`/reload` 时是否重复构造、重复注册；非 builtin 的 factory 在 `--no-extensions` 下是否仍加载 | 读 core/resource-loader.ts:1188 起的 factory 加载循环与 `reload()`；实跑一次 `/reload` | A-WP5b | **已读码核实（A-WP5b 落地时）**：非 builtin inline factory 每次加载扩展集时都会重新构造（`loadExtensionFactories`，resource-loader.ts:755、831；`/reload` 走 `loadFinalExtensionSet` 重建），旧 runtime 随加载集整体丢弃，不会重复注册进同一个 runtime。`noExtensions` 只过滤文件路径（resource-loader.ts:624、736），factory 加载循环无条件执行——`--no-extensions` 下 factory 仍加载（builtin:mcp 反而按上游语义被跳过），此时 pending 表为空，factory 是无害空转。处理：factory 无状态（快照替换 + push 去重，重复构造无副作用；过期 runtime 的读表抛错被吞掉）；桥按 durable registry 的同名 reinstall 语义（registry.ts:71-78）整体替换声明，不产生重复。 |
 | N-3 | A2 与上游 `buildSystemPromptSections` 逐字一致的实跑验证 | A-WP1v 跑已落地单测；需要时补一条「对上游直接调用」的对照用例 | A-WP1v | 构造上成立 |
 | N-4 | `ToolInfo.namespace` 与 durable `ToolNamespace` 的字段形状差异 | **已读码确认**，见 D-5a | A-WP5a | `description` 补空串，`aliases` 丢弃 |
 | N-5 | durable 自有工具的 `tool_call` 事件是否到达 stable 侧 MCP 处理器 | 读 `DurableRuntimeSeam.emitToolCall` 的调用方是否只有桥的 `pi.tool` 钩子；实跑 durable `tool_search` 看处理器是否被调用 | A-WP4、A-WP5b | 不到达。若如此，1.5 档只保证 `ensureDiscoveryActive` 那个消费点（544-547）正确；1297-1302 的「等服务器」在 durable 自有工具上不生效，登记为差异，第二档再评估是否经 seam 补发 |
@@ -407,7 +407,7 @@ facade 侧的时序规则（修订（评审后）：第 2 条改为按 run / tok
 | N-7 | 上游 codemode 的安装条件（是否按设置门控）与 fork 里两个发现工具的默认提供集 | 读 ext/codemode/index.ts 与上游 main.ts 的安装路径 | A-WP4 | 默认不进提供集，由 `ensureDiscoveryActive` 激活 |
 | N-8 | MCP 服务器连接的生命周期：随 facade 创建 / 销毁；会话切换时旧连接是否关闭 | 读 MCP 扩展的 `session_start` / 关闭路径与 `session-switch-host.ts`；实跑切换 | A-WP0、A-WP0v | 随 facade 关闭而关闭（H-C1） |
 | N-9 | fork 两种布局（源码 launcher 与 bundle）下 `getCodemodeWorkerSpecifier()` 解析到的 worker 路径 | 读 `packages/coding-agent/src/config.ts` 与 fork 的 bundle 入口；两种布局各起一次 | A-WP3 | 两种布局都能解析（worker 产物已由构建脚本产出） |
-| N-10 | durable 的 pending 命名空间在服务器连接**失败**时何时解除；上游 `ready` reject 会把原因带给脚本调用 | 读 durable/harness/namespaces.ts 与 codemode 的 pending 等待路径 | A-WP5b | 失败的命名空间保持 pending 到会话结束，脚本调用一直等待；若如此，登记差异并在 A-WP5b 里加超时 |
+| N-10 | durable 的 pending 命名空间在服务器连接**失败**时何时解除；上游 `ready` reject 会把原因带给脚本调用 | 读 durable/harness/namespaces.ts 与 codemode 的 pending 等待路径 | A-WP5b | **已读码核实（A-WP5b 落地时）**：durable 的 pending 是声明式标志（`ToolNamespace.pending`），不会自行解除，解除只能靠宿主 reinstall；但脚本调用的等待有既有上限——嵌套调用对 pending 命名空间最多等 60 秒（`PENDING_TOOL_WAIT_MS`，durable/harness/tool.ts:533-562），超时即报 `<ns> is still connecting after a minute`，不会无限等待。上游一侧，`registerPendingNamespace` 的 `ready` 在连接失败 / 需要登录时 reject（ext/mcp/index.ts:578-586），loader 在 resolve 或 reject 时都把表项删除（loader.ts:455-469）。处理：factory 给每个 pending 表项挂 `ready` 续延，settle（工具到达或失败）即推新快照并触发桥 sync——失败路径靠 reinstall 解除 `pending`，停等的调用在下一次 registry 变更时重解析，立即报 unavailable，不等满 60 秒。**登记差异**：durable 只回通用 unavailable 文案（`has no such tool`），上游会带 reject 原因（如 `connect ECONNREFUSED` / `it needs a sign-in`），原因文本丢失；60 秒上限保留为兜底（若 ready 续延因故未触发，最坏等满一分钟）。 |
 
 ## 9. 风险、开放问题与自评审
 

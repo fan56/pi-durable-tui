@@ -36,6 +36,20 @@ MCP 改经 CLI 路径（即上游 `-e builtin:mcp` 的通道）保持加载；�
 （`codemode`、`tool-search`、`llama.cpp`）未被 durable 桥接，不传入：
 `-e builtin:<name>` 引用它们会报 unknown built-in extension。
 
+**MCP pending 命名空间同步**（票 020 A-WP5b）：fork 自有的非 builtin inline
+factory（`pending-namespaces.ts`，非用户扩展，经同一 `extensionFactories`
+通道传入）把 stable 运行时 pending 表里的 MCP 命名空间同步给工具桥，桥以
+`pending: true` 声明到 durable 的 `namespaces`。效果与上游一致：服务器还在
+连接时，codemode 脚本就能调用该命名空间的 `<ns>__<tool>`，调用会等待，工具
+到达后（桥再次同步）执行。与上游的两处差异（读码核实）：
+
+- durable 对 pending 命名空间的脚本调用最多等 60 秒（durable
+  `harness/tool.ts` 的 `PENDING_TOOL_WAIT_MS`），上游没有这个统一上限；连接
+  失败时 `ready` settle 即解除 `pending`（factory 的续延推新快照触发桥
+  sync），停等的调用立即报 unavailable，一般等不满 60 秒（60 秒保留为兜底）。
+- 上游把 `ready` reject 的原因（连接错误、需要 `/mcp login`）带给脚本调用；
+  durable 只回通用 unavailable 文案，原因文本丢失。
+
 `/extensions` 维护禁用清单（schema 2，存 `~/.pi/agent/durable-tui-extensions.json`,
 override path: `PI_DURABLE_EXT_CONFIG`）：勾掉的包下次启动不加载，重新开启的包
 追加到运行中的资源加载器并 `/reload` 立即生效（npm 包同样支持，解析到
@@ -84,6 +98,7 @@ orphan locks are healed when the factory acquires the lock.
 | `activity-panel.ts` | v0.7: the activity panel — one viewport above the editor alternating live model thinking (🧠) and live tool output (🔧 + elapsed), auto-hiding on settle; ships always-on with the entry |
 | `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions`; `resolveExtensionBootPlan` decides upstream discovery vs. explicit enabled paths |
 | `prompt.ts` | durable prompt extension: system prompt sections and context files (moved from the removed upstream experimental durable dir) |
+| `pending-namespaces.ts` | 票 020 A-WP5b：fork 自有的非 builtin inline factory（经 `extensionFactories` 传入，`<inline:durable-pending-namespaces>`），在 stable 运行时内读 `pi.getPendingNamespaces()`（pending 表唯一读取口，票 020 C-3），把 `{ name, description }` 快照（D-5a：description 缺省补空串）经共享 holder 推给工具桥；读表点为构造时与每次 `before_agent_start`，另给每个 pending 表项挂 `ready` 续延，工具到达或连接失败即时推新快照并触发桥 sync。无状态：`/reload` 重复构造只做快照替换，过期 runtime 的读表抛错被吞 |
 | `bridge-prompt.ts` | 票 020 A2：包装 `pi-prompt` 的 `tools` 与 `rules` 两段，把桥接工具的 `promptSnippet` / `promptGuidelines` 带进系统提示。已知耦合：`wrapSection` 完全接管 `tools` / `rules` 两个 key，第三方扩展若也提供同名 section，其内容会被静默覆盖（票 020 §8 登记） |
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
