@@ -41,6 +41,73 @@ export const NON_DURABLE_SWITCH_ERROR =
 export const CROSS_STORE_FORK_ERROR = "durable-tui: cross-store fork is not supported yet (planned)";
 export const EMPTY_IMPORT_ERROR = "durable-tui: the selected session has no importable content";
 
+/** Needle the fork layer entry uses to recognize the fatal teardown message. */
+export const FATAL_SWITCH_TEARDOWN_MARKER = "the previous session could not be restored after a failed switch";
+/** `error.code` of the fatal error thrown when even the fallback restore fails. */
+export const FATAL_SWITCH_TEARDOWN_ERROR_CODE = "fatalSwitchTeardown";
+
+/**
+ * Fatal switch failure: the switch threw after teardown AND reopening the
+ * previous session failed too. The runtime still points at the disposed
+ * previous session and the seam at its closed facade, so the process cannot
+ * continue. Carries the previous session's location id for the recovery hint.
+ */
+export function fatalSwitchTeardownError(
+	label: string,
+	switchError: unknown,
+	previous: DurableTuiCurrentSession,
+	fallbackError: unknown,
+): Error {
+	const switchReason = switchError instanceof Error ? switchError.message : String(switchError);
+	const fallbackReason = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+	const locationId = previous.locationId;
+	const message = [
+		`durable-tui: ${FATAL_SWITCH_TEARDOWN_MARKER} — exiting.`,
+		`What happened: the ${label} switch failed (${switchReason}), and reopening the previous session ${locationId} failed too (${fallbackReason}).`,
+		"No data was lost: the previous session is closed but intact on disk.",
+		`To recover: run this command again with --session ${locationId} from this directory.`,
+	].join("\n");
+	return Object.assign(new Error(message), { code: FATAL_SWITCH_TEARDOWN_ERROR_CODE, locationId });
+}
+
+/** Finisher the fork layer entry installs to end the process on a fatal teardown. */
+export type FatalSwitchTeardownHandler = (message: string) => void;
+
+let fatalSwitchTeardownHandler: FatalSwitchTeardownHandler | undefined;
+
+/** Register (or clear) the entry's fatal-teardown finisher. Main wires the TUI stop path. */
+export function setFatalSwitchTeardownHandler(handler: FatalSwitchTeardownHandler | undefined): void {
+	fatalSwitchTeardownHandler = handler;
+}
+
+/**
+ * Report a fatal switch teardown to the entry's finisher. Deferred to the next
+ * macrotask so the switch caller (navigateTree, runtime.fork) unwinds first.
+ * Without a finisher (print/RPC/headless paths catch the thrown error
+ * themselves), log it and mark the exit code so the process still fails.
+ */
+export function reportFatalSwitchTeardown(message: string): void {
+	const handler = fatalSwitchTeardownHandler;
+	if (handler === undefined) {
+		console.error(message);
+		process.exitCode = 1;
+		return;
+	}
+	setTimeout(() => {
+		try {
+			handler(message);
+		} catch (error) {
+			console.error("[durable-tui] fatal teardown handler failed:", error);
+			process.exit(1);
+		}
+	}, 0);
+}
+
+/** True when an error message is the fatal switch-teardown guidance. */
+export function isFatalSwitchTeardownMessage(message: string): boolean {
+	return message.includes(FATAL_SWITCH_TEARDOWN_MARKER);
+}
+
 /** Seam access the switch host needs; production binds globalThis.__durableTui. */
 export interface SwitchHostSeam {
 	takePendingSwitch(): PendingSwitch | undefined;
@@ -339,8 +406,13 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 					message: fallbackWarning(label, error, previous.locationId),
 				};
 				return toRuntimeResult(fallback, [warning]);
-			} catch {
-				throw error;
+			} catch (fallbackError) {
+				// Both the switch and the fallback restore failed: the runtime still
+				// points at the disposed previous session and the seam at its closed
+				// facade, so staying is not an option. Raise a fatal, self-describing
+				// error (the switch-host message text already carries the recovery
+				// steps); the fork layer entries finish the process with it.
+				throw fatalSwitchTeardownError(label, error, previous, fallbackError);
 			}
 		}
 	};

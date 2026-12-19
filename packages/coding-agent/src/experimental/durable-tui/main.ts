@@ -34,6 +34,7 @@ import { takeOverStdout } from "../../core/output-guard.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
+import { flushStdout } from "../../utils/flush-stdout.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
 import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
@@ -62,7 +63,12 @@ import type {
 import { createForkPlanDeps, planStockImport } from "./session-import-wiring.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { findImportedByHash, listSessions, readMeta } from "./session-meta.ts";
-import { createGlobalSwitchHostSeam, createRuntimeFactory, type SwitchHostBaseOptions } from "./session-switch-host.ts";
+import {
+	createGlobalSwitchHostSeam,
+	createRuntimeFactory,
+	isFatalSwitchTeardownMessage,
+	type SwitchHostBaseOptions,
+} from "./session-switch-host.ts";
 import { checkForDurableTuiUpdate } from "./update-check.ts";
 
 /**
@@ -335,6 +341,34 @@ class DurableTuiInteractiveMode extends InteractiveMode {
 			})
 			.catch(() => {});
 		return super.run();
+	}
+
+	override showError(errorMessage: string): void {
+		if (isFatalSwitchTeardownMessage(errorMessage)) {
+			this.exitForFatalSwitchTeardown(errorMessage);
+			return;
+		}
+		super.showError(errorMessage);
+	}
+
+	/**
+	 * Finish the process on a fatal switch teardown (the switch failed AND the
+	 * previous session could not be restored): restore the terminal through the
+	 * TUI's normal stop path (no raw mode or alternate screen left behind),
+	 * print the recovery guidance on clean stdout, exit non-zero. The message
+	 * comes from the switch host and already says what happened, that no data
+	 * was lost, and how to reopen with --session <locationId>.
+	 */
+	private exitForFatalSwitchTeardown(message: string): void {
+		this.stop();
+		void flushStdout()
+			.then(() => {
+				process.stdout.write(`${message}\n`);
+				return flushStdout();
+			})
+			.then(() => {
+				process.exit(1);
+			});
 	}
 }
 

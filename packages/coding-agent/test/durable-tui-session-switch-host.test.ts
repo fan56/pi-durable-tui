@@ -25,9 +25,14 @@ import type {
 import type { TuiSessionSummary } from "../src/experimental/durable-tui/session-meta.ts";
 import {
 	createRuntimeFactory,
+	FATAL_SWITCH_TEARDOWN_ERROR_CODE,
+	fatalSwitchTeardownError,
+	isFatalSwitchTeardownMessage,
+	reportFatalSwitchTeardown,
 	type SessionSwitchHostDeps,
 	type SwitchHostBaseOptions,
 	type SwitchHostSeam,
+	setFatalSwitchTeardownHandler,
 } from "../src/experimental/durable-tui/session-switch-host.ts";
 
 const TS = "2026-01-01T00:00:00.000Z";
@@ -568,7 +573,7 @@ describe("durable-tui session switch host", () => {
 		expect(onLocationChange).toHaveBeenLastCalledWith(ID_A);
 	});
 
-	test("rethrows the original error when restoring the previous session also fails", async () => {
+	test("throws a fatal error carrying the location id when restoring the previous session also fails", async () => {
 		const { previous } = makePrevious({ locationId: ID_A, cwd: PREVIOUS_CWD });
 		const seamInfo = makeSeam({ current: previous });
 		const create = vi
@@ -582,17 +587,83 @@ describe("durable-tui session switch host", () => {
 		const factory = createRuntimeFactory(deps);
 		seamInfo.setPending({ kind: "resume", targetPath: "/stock/source.jsonl" });
 
-		await expect(
-			factory(
+		let fatal: unknown;
+		try {
+			await factory(
 				makeRuntimeOptions({
 					cwd: EFFECTIVE_CWD,
 					sessionFile: "/stock/source.jsonl",
 					reason: "resume",
 					previousSessionFile: carrierPath(PREVIOUS_CWD, ID_A),
 				}),
-			),
-		).rejects.toThrow("import failed");
+			);
+		} catch (error) {
+			fatal = error;
+		}
+		expect(fatal).toBeInstanceOf(Error);
+		const error = fatal as Error & { code?: unknown; locationId?: unknown };
+		// Distinguishable from an ordinary failure, tied to the disposed session.
+		expect(error.code).toBe(FATAL_SWITCH_TEARDOWN_ERROR_CODE);
+		expect(error.locationId).toBe(ID_A);
+		expect(isFatalSwitchTeardownMessage(error.message)).toBe(true);
+		// New-hire-executable guidance: what happened, data intact, how to reopen.
+		expect(error.message).toContain("import failed");
+		expect(error.message).toContain("reopen failed");
+		expect(error.message).toContain("No data was lost");
+		expect(error.message).toContain(`--session ${ID_A}`);
+		expect(error.message).not.toContain("staying in the current session");
+		// The previous session's lock was released by closeCurrent before the
+		// reopen attempt; both facade creations ran (switch + fallback).
+		expect(previous.close).toHaveBeenCalledTimes(1);
 		expect(create).toHaveBeenCalledTimes(2);
+		// The seam still holds the disposed previous session (nothing replaced it):
+		// exactly the state the fatal finisher ends the process from.
+		expect(seamInfo.current()?.locationId).toBe(ID_A);
+	});
+
+	test("reports the fatal teardown through the registered finisher and clears afterwards", async () => {
+		const handled: string[] = [];
+		setFatalSwitchTeardownHandler((message) => {
+			handled.push(message);
+		});
+		try {
+			reportFatalSwitchTeardown("durable-tui: fatal guidance");
+			// Deferred: nothing before the macrotask queue drains.
+			expect(handled).toEqual([]);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(handled).toEqual(["durable-tui: fatal guidance"]);
+		} finally {
+			setFatalSwitchTeardownHandler(undefined);
+		}
+		// Without a finisher (print/RPC/headless callers print the thrown error
+		// themselves), the report logs and marks the process failed instead.
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const previousExitCode = process.exitCode;
+		try {
+			reportFatalSwitchTeardown("durable-tui: fatal guidance 2");
+			expect(consoleError).toHaveBeenCalledWith("durable-tui: fatal guidance 2");
+			expect(process.exitCode).toBe(1);
+		} finally {
+			process.exitCode = previousExitCode;
+			consoleError.mockRestore();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+	});
+
+	test("detects the fatal teardown message from the guidance text alone", () => {
+		const error = fatalSwitchTeardownError(
+			"fork",
+			new Error("boom"),
+			{
+				locationId: ID_B,
+			} as DurableTuiCurrentSession,
+			new Error("reopen boom"),
+		);
+		expect(isFatalSwitchTeardownMessage(error.message)).toBe(true);
+		expect(isFatalSwitchTeardownMessage("some unrelated failure")).toBe(false);
+		// surviveError keeps working even when the message is wrapped by the
+		// caller (handleFatalRuntimeError prefixes "Failed to resume session: ").
+		expect(isFatalSwitchTeardownMessage(`Failed to resume session: ${error.message}`)).toBe(true);
 	});
 
 	test("fork token creates a new directory with the plan, parent sidecar and parent model", async () => {
