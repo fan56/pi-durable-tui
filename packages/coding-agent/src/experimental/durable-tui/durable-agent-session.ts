@@ -787,10 +787,25 @@ export async function createDurableTuiSession(
 			for (const tool of tools) toolRegistrations.set(tool.name, tool);
 			activeToolNames = [...toolRegistrations.keys()];
 		};
+		// Script-callable surface cache (ticket 020 A-WP1b): mirrors durable's
+		// `agent.callable`, i.e. what `executeTool()` resolves among. Model-only
+		// tools (`callers: ["model"]`) stay off it. `undefined` until the first
+		// durable agent state resolves; getCallableToolNames reports an empty
+		// surface then, never the model-visible active list.
+		let callableToolNames: string[] | undefined;
+		const refreshCallableCache = (callable: readonly ToolRegistration[] | undefined) => {
+			// Durable's Agent type always carries `callable`; the guard keeps a
+			// non-conforming harness from wiping the cache wholesale.
+			if (!Array.isArray(callable)) return;
+			callableToolNames = callable.map((tool) => tool.name);
+		};
 		refreshToolCache(resolvedAgent.tools);
+		refreshCallableCache(resolvedAgent.callable);
 		const refreshToolCacheFromRegistry = async () => {
 			try {
-				refreshToolCache((await root.agent(context)).tools);
+				const agent = await root.agent(context);
+				refreshToolCache(agent.tools);
+				refreshCallableCache(agent.callable);
 			} catch (error) {
 				console.error("[durable-tui] tool cache refresh failed:", error);
 			}
@@ -1669,7 +1684,11 @@ export async function createDurableTuiSession(
 				return session.clearQueue();
 			},
 			getActiveToolNames: (): string[] => [...activeToolNames],
-			getCallableToolNames: (): string[] => [...activeToolNames],
+			getCallableToolNames: (): string[] => {
+				// Not resolved yet: report nothing rather than the active list, so
+				// model-only tools are never resolvable through this surface.
+				return callableToolNames === undefined ? [] : [...callableToolNames];
+			},
 			getAllTools: (): ToolInfo[] => {
 				const stableInfos = new Map<string, ToolInfo>();
 				for (const info of session.getAllTools()) stableInfos.set(info.name, info);

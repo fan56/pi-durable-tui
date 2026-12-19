@@ -217,7 +217,14 @@ const durableTools = [
 	{ name: "subagent", description: "durable subagent", parameters: { type: "object", properties: {} } },
 ] as unknown as ToolRegistration[];
 
-async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegistration[] } = {}): Promise<{
+async function setupFacade(
+	options: {
+		stableInfos?: ToolInfo[];
+		tools?: ToolRegistration[];
+		/** Simulate a harness whose agent state has not exposed `callable` yet. */
+		omitAgentCallable?: boolean;
+	} = {},
+): Promise<{
 	created: DurableTuiSession;
 	session: FakeFacadeSession;
 	runner: FakeRunner;
@@ -315,6 +322,17 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 			model: undefined,
 			thinkingLevel: undefined,
 			tools: tools.filter((tool) => !toolState.removed.includes(tool.name)),
+			// Durable resolves `callable` among the enabled tools that do not
+			// declare themselves model-only (callers: ["model"]).
+			...(options.omitAgentCallable
+				? {}
+				: {
+						callable: tools.filter((tool) => {
+							if (toolState.removed.includes(tool.name)) return false;
+							const callers = (tool as { callers?: readonly string[] }).callers;
+							return callers === undefined || callers.includes("tools");
+						}),
+					}),
 		})),
 		context: vi.fn(async () => ({ entries: [] })),
 		watch: vi.fn(async () => ({
@@ -583,6 +601,49 @@ describe("durable-tui facade tools", () => {
 			expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]),
 		);
 		expect(root.configure).toHaveBeenLastCalledWith({ tools: { remove: [] } }, BACKGROUND_CONTEXT);
+	});
+
+	test("getCallableToolNames excludes model-only tools while getActiveToolNames keeps them", async () => {
+		const tools = [
+			durableTools[0],
+			{ ...durableTools[1], callers: ["model"] },
+			durableTools[2],
+		] as unknown as ToolRegistration[];
+		const { created } = await setupFacade({ tools });
+
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+	});
+
+	test("setActiveToolsByName refreshes the callable cache along with the active set", async () => {
+		const tools = [
+			durableTools[0],
+			{ ...durableTools[1], callers: ["model"] },
+			durableTools[2],
+		] as unknown as ToolRegistration[];
+		const { created, runner } = await setupFacade({ tools });
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+
+		// Removing the direct `subagent` tool must also drop it from the
+		// callable surface once the activation change settles.
+		runner.runtime.setActiveTools(["read", "subagent"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent"]));
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+
+		// Activating the model-only tool widens the active set but never the
+		// script-callable surface.
+		runner.runtime.setActiveTools(["read", "orchestrator_handoff"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff"]));
+		expect(created.session.getCallableToolNames()).toEqual(["read"]);
+	});
+
+	test("getCallableToolNames reports an empty surface while the callable cache has not resolved", async () => {
+		const { created } = await setupFacade({ omitAgentCallable: true });
+
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		// Unresolved callable state must not degrade into the model-visible
+		// active list: scripts resolve nothing until the cache is populated.
+		expect(created.session.getCallableToolNames()).toEqual([]);
 	});
 });
 
