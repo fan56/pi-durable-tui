@@ -150,7 +150,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 
 - 分叉点当时的模型与思考档不保留，新会话取父会话当前值。
 - 工厂失败回退时，先显示回退的 warning 诊断，上游随后仍会显示成功文案（`Forked to new session`、`Cloned to new session`、`Resumed session`、`Session imported from: <path>`）。
-- `/tree` 仍然只拒绝并提示，文案指向 `/fork`（第二阶段 `forkAndSwitch` 未做）。
+- `/tree` 是近似实现：在选中条目处 fork 出新 durable 会话并切换（上游是会话内移动叶子）。上游 `/tree` 行为里选中 user 消息会把消息移出上下文并预填编辑器；custom 消息上游同样移出并预填其内容，近似实现保持 `at`（消息留在新会话上下文里、不预填）——`runtime.fork` 只接受 user 条目的 `before` 切割（core，不可改），干净地在 fork 层复刻需要改 fork host 的目标解析与预填来源，暂不做。上游的 `Summarize branch?` 选择在近似实现下不会生成分支摘要：导航被取消，`navigateTree` 在摘要请求发出之前就返回（不发模型请求、不动用户的 `branchSummary.skipPrompt` 设置），用户会看到成功提示但新会话没有分支摘要条目。
 - `/resume` 与 `/sessions` 是两个选择器：前者是原版普通会话选择器（现可导入），后者列出 durable 会话。
 - 诊断按「类型 + 文案」去重，同一进程里两次内容相同的导入提示，第二次不显示。
 - `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前目标不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径），`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
@@ -186,6 +186,5 @@ from the facade prompt path.
 
 ## Not wired（按当前阶段的设计）
 
-`/tree`（durable 没有会话内分支树，仍会拒绝并提示改用 `/fork` 或 `/new`）；
-`rpc` 模式；`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
+`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
 已知差异见仓库根 `README.md` 的「已知差异」小节。
