@@ -9,6 +9,7 @@
 //   --with-extensions       ignore the disabled list and load every global package
 //   -e, --extension PATH    load one extra extension (repeatable)
 //   -p, --print             one-shot print mode (upstream flags; --mode json too)
+//   --mode rpc              upstream JSON-RPC mode over stdin/stdout
 //   --list                  print the sessions recorded for this cwd and exit
 //   --version, -v           print the durable-tui version and exit
 //   -h, --help              usage
@@ -29,6 +30,8 @@ import chalk from "chalk";
 import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
 import { VERSION } from "../../config.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
+import { takeOverStdout } from "../../core/output-guard.ts";
+import type { FullscreenExitOutput } from "../../core/settings-manager.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
@@ -36,12 +39,19 @@ import { createDurableTuiSession } from "./durable-agent-session.ts";
 import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
+	createFatalSwitchTeardownFinisher,
+	type FatalSwitchTeardownFinisher,
+	guardSessionSwitchMethods,
+	installFatalSwitchTeardownFinisher,
+} from "./fatal-switch-teardown.ts";
+import {
 	type DurableEntryFlags,
-	type DurablePrintArgs,
 	parsePrintArgs,
+	rejectRpcFileArgs,
 	resolveEntryDecision,
 	resolveSiblingExtensionPath,
 	runDurablePrintMode,
+	runDurableRpcMode,
 } from "./print-mode-entry.ts";
 import { type ForkPlanErrorCode, planFork } from "./session-fork-plan.ts";
 import { removeImportCopy } from "./session-import-seam.ts";
@@ -53,11 +63,19 @@ import type {
 	ForkPlan,
 	ForkPosition,
 	ImportSourceMeta,
+	TreeForkSwitchDeps,
+	TreeForkSwitchResult,
 } from "./session-import-types.ts";
 import { createForkPlanDeps, planStockImport } from "./session-import-wiring.ts";
 import { migrateLegacySessionsRoot, tuiSessionsRoot } from "./session-location.ts";
 import { findImportedByHash, listSessions, readMeta } from "./session-meta.ts";
-import { createGlobalSwitchHostSeam, createRuntimeFactory, type SwitchHostBaseOptions } from "./session-switch-host.ts";
+import {
+	createGlobalSwitchHostSeam,
+	createRuntimeFactory,
+	isFatalSwitchTeardownMessage,
+	type SwitchHostBaseOptions,
+	setFatalSwitchTeardownHandler,
+} from "./session-switch-host.ts";
 import { checkForDurableTuiUpdate } from "./update-check.ts";
 
 /**
@@ -112,7 +130,10 @@ export function createMainRuntimeFactory(input: MainRuntimeFactoryInput): Create
 }
 
 /** Build the fork host mounted on `__durableTui.forkHost` (ticket 016 §4.0.2, WP7b). */
-export function createDurableForkHost(getCurrentLocationId: () => string): DurableTuiForkHost {
+export function createDurableForkHost(
+	getCurrentLocationId: () => string,
+	switchDeps: TreeForkSwitchDeps = {},
+): DurableTuiForkHost {
 	return {
 		get currentLocationId(): string {
 			return getCurrentLocationId();
@@ -139,6 +160,53 @@ export function createDurableForkHost(getCurrentLocationId: () => string): Durab
 			const result = planFork(entries, cutEntryId, position, createForkPlanDeps(source, meta?.title));
 			if (!result.ok) throw forkHostError(result.error.code, result.error.message);
 			return result.plan;
+		},
+		async treePositionFor(entryId: string): Promise<ForkPosition> {
+			const current = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui?.current;
+			// No live session: let forkAndSwitch surface currentUnavailable.
+			if (current === undefined) return "at";
+			const entries = await current.activeEntries();
+			// Upstream tree semantics (resolveTreeNavigationTarget): a DIRECTLY
+			// selected user message moves the leaf to its parent and prefills the
+			// editor, so the fork cuts before it; every other selection — metadata
+			// leaves resolved through the ancestor walk included — becomes the cut
+			// point ("at"). Custom messages cannot take "before" either: upstream
+			// runtime.fork rejects non-user entries there (core, unchangeable);
+			// documented divergence from the ticket's sketch.
+			const isActive = (id: string): boolean => entries.some((entry) => String(entry.id) === id);
+			const durable = current.durableEntryIdFor?.(entryId);
+			const directId =
+				durable !== undefined && isActive(String(durable))
+					? String(durable)
+					: isActive(entryId)
+						? entryId
+						: undefined;
+			const cutEntry = directId === undefined ? undefined : entries.find((entry) => String(entry.id) === directId);
+			return cutEntry?.kind === "pi.user" ? "before" : "at";
+		},
+		async forkAndSwitch(entryId: string, position: ForkPosition): Promise<TreeForkSwitchResult> {
+			// Pre-validate through the same plan the guard's session_before_fork
+			// handler will rebuild, so entry/position problems refuse before the
+			// upstream fork flow tears anything down.
+			await this.planFork(entryId, position);
+			if (switchDeps.fork === undefined) {
+				throw forkHostError("currentUnavailable", "the session runtime is not ready for switching yet");
+			}
+			const beforeLocationId = getCurrentLocationId();
+			const result = await switchDeps.fork(entryId, position);
+			if (result.cancelled) return { switched: false };
+			// A factory failure after teardown rolls back to the previous session
+			// (same location id); report that as not switched so the caller does not
+			// claim success over a restored session.
+			const switched = getCurrentLocationId() !== beforeLocationId;
+			if (!switched) return { switched: false, rolledBack: true };
+			// The user-message prefill itself runs in the guard handler through
+			// ctx.ui.setEditorText (upstream prefills only an empty editor).
+			const editorText = result.selectedText;
+			return {
+				switched: true,
+				...(editorText === undefined || editorText === "" ? {} : { editorText }),
+			};
 		},
 	};
 }
@@ -244,7 +312,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-h":
 				process.stdout.write(
 					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
-						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
+						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n" +
+						"       pi-durable-tui --mode rpc [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
 				break;
@@ -263,12 +332,23 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 // Fork startup notice: check the fork's own npm release line, never upstream
 // pi's. Upstream's check is disabled in the interactive path through the
 // supported PI_SKIP_VERSION_CHECK env flag.
-class DurableTuiInteractiveMode extends InteractiveMode {
+export class DurableTuiInteractiveMode extends InteractiveMode {
 	private readonly skipUpdateCheck: boolean;
+	/** Shared one-shot fatal finisher (also guards the runtime's switch methods). */
+	private readonly fatalFinisher: FatalSwitchTeardownFinisher;
+	/** Unregisters the switch host's fatal handler; called from stop() to avoid a stale handler. */
+	private unregisterFatalTeardown: (() => void) | undefined;
 
-	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions, skipUpdateCheck: boolean) {
+	constructor(
+		runtimeHost: AgentSessionRuntime,
+		options: InteractiveModeOptions,
+		skipUpdateCheck: boolean,
+		fatalFinisher: FatalSwitchTeardownFinisher,
+	) {
 		super(runtimeHost, options);
 		this.skipUpdateCheck = skipUpdateCheck;
+		this.fatalFinisher = fatalFinisher;
+		this.unregisterFatalTeardown = installFatalSwitchTeardownFinisher(this.fatalFinisher.finish);
 	}
 
 	override async run(): Promise<void> {
@@ -279,6 +359,25 @@ class DurableTuiInteractiveMode extends InteractiveMode {
 			})
 			.catch(() => {});
 		return super.run();
+	}
+
+	override showError(errorMessage: string): void {
+		if (isFatalSwitchTeardownMessage(errorMessage)) {
+			// Fatal switch teardown: finish synchronously (terminal restore, sync
+			// guidance write, exit(1)) BEFORE upstream's handleFatalRuntimeError
+			// continues past showError — its recordCrash would log this exit as a
+			// crash and its second stop/exit could truncate the guidance.
+			this.fatalFinisher.finish(errorMessage);
+			return;
+		}
+		super.showError(errorMessage);
+	}
+
+	override stop(fullscreenExitOutput?: FullscreenExitOutput): void {
+		this.unregisterFatalTeardown?.();
+		this.unregisterFatalTeardown = undefined;
+		// Undefined falls through to super's default (the settings' exit output).
+		super.stop(fullscreenExitOutput);
 	}
 }
 
@@ -293,15 +392,19 @@ export async function main(): Promise<void> {
 		process.exit(0);
 	}
 	const entry = resolveEntryDecision(await parsePrintArgs(rawArgv));
+	// Non-interactive protocols own stdout: route stray process.stdout writes
+	// (extension boot diagnostics, package installs) to stderr before anything
+	// runs. Upstream main.ts does the same before runtime creation.
+	if (entry.path !== "interactive") takeOverStdout();
+	// Upstream main.ts rejects @file arguments for RPC mode before any boot.
+	rejectRpcFileArgs(entry);
 	const cwd = realpathSync(process.cwd());
 	// Carry pre-rename sessions (durable-p1-sessions) over before anything reads
 	// the sessions root — --list, clean boots, and full-mode boots all attach.
 	migrateLegacySessionsRoot();
 
 	let bootFlags: DurableEntryFlags;
-	let printArgs: DurablePrintArgs | null = null;
-	if (entry.path === "print") {
-		printArgs = entry.printArgs;
+	if (entry.path !== "interactive") {
 		bootFlags = entry.flags;
 	} else {
 		const args = parseArgs(rawArgv);
@@ -394,6 +497,10 @@ export async function main(): Promise<void> {
 	// process.env. The switch host keeps `current` and `session` fresh after
 	// every switch or rollback; forkHost reads that live state through getters.
 	let currentLocationId = tui.locationId;
+	// /tree's fork-and-switch reuses the upstream runtime fork (the /fork flow).
+	// The runtime and the TUI editor exist only after boot completes, so the
+	// deps object is filled in below and the fork host resolves it lazily.
+	const forkSwitchDeps: TreeForkSwitchDeps = {};
 	const seam: Partial<DurableTuiSeam> = {
 		session: tui.session as unknown as DurableTuiSeam["session"],
 		appliedExtensionPaths: new Set(appliedExtensionSources),
@@ -405,8 +512,9 @@ export async function main(): Promise<void> {
 			activeEntries: () => tui.activeEntries(),
 			durableEntryIdFor: (sessionEntryId) => tui.durableEntryIdFor?.(sessionEntryId),
 			agentConfig: () => tui.agentConfig(),
+			runState: () => tui.runState(),
 		},
-		forkHost: createDurableForkHost(() => currentLocationId),
+		forkHost: createDurableForkHost(() => currentLocationId, forkSwitchDeps),
 	};
 	(globalThis as { __durableTui?: unknown }).__durableTui = seam;
 	setThemeJsonValidator(validateThemeJson);
@@ -424,7 +532,7 @@ export async function main(): Promise<void> {
 	// would never run. Node runs synchronous "exit" listeners on process.exit —
 	// that's our only reliable hook for the resume hint. Print mode keeps stdout
 	// for the response only.
-	if (printArgs === null) {
+	if (entry.path === "interactive") {
 		process.on("exit", () => {
 			printResumeHint(currentLocationId);
 		});
@@ -437,8 +545,33 @@ export async function main(): Promise<void> {
 		},
 	});
 	const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
-	if (printArgs !== null) {
-		process.exitCode = await runDurablePrintMode(runtime, printArgs.options);
+	// Fatal switch teardown: one shared synchronous finisher for every mode. The
+	// switch host's fatal error (a switch failed AND the fallback restore failed
+	// too) must end the process with the recovery guidance instead of surfacing
+	// as a "Navigation cancelled", a protocol error response, or a selector
+	// callback on a disposed session. Interactive writes to stdout; print/RPC
+	// write to stderr because the protocol owns stdout. The interactive mode
+	// re-registers the same finisher through its constructor and unregisters it
+	// in stop(); the print/RPC registration lives until the process ends.
+	let restoreInteractiveTerminal: (() => void) | undefined;
+	const fatalFinisher = createFatalSwitchTeardownFinisher({
+		fd: entry.path === "interactive" ? 1 : 2,
+		stop: () => restoreInteractiveTerminal?.(),
+		stopBackground: () => stopThemeWatcher(),
+	});
+	guardSessionSwitchMethods(runtime, fatalFinisher.finish);
+	if (entry.path !== "interactive") {
+		setFatalSwitchTeardownHandler(fatalFinisher.finish);
+	}
+	// /tree's fork-and-switch goes through the upstream runtime fork — the same
+	// session_before_fork token path as the /fork command (ticket 016 §4.3).
+	forkSwitchDeps.fork = (entryId, position) => runtime.fork(entryId, { position });
+	if (entry.path === "print") {
+		process.exitCode = await runDurablePrintMode(runtime, entry.printArgs.options);
+		await tui.close();
+		stopThemeWatcher();
+	} else if (entry.path === "rpc") {
+		process.exitCode = await runDurableRpcMode(runtime);
 		await tui.close();
 		stopThemeWatcher();
 	} else {
@@ -453,7 +586,11 @@ export async function main(): Promise<void> {
 				runtime,
 				{ modelFallbackMessage: tui.modelFallbackMessage },
 				skipDurableUpdateCheck,
+				fatalFinisher,
 			);
+			// The finisher's terminal restore targets the live TUI stop path (set
+			// only once the mode exists; print/RPC leave it unset).
+			restoreInteractiveTerminal = () => interactiveMode.stop();
 			await interactiveMode.run();
 		} finally {
 			await tui.close();

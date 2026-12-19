@@ -1,4 +1,4 @@
-# durable-tui (v0.14.0)
+# durable-tui (v0.15.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -17,8 +17,9 @@ node --import <repo>/packages/coding-agent/src/experimental/source-resolver.ts \
 Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 `--provider P --model M` · `--no-extensions|-ne` · `--with-extensions` ·
 `-e PATH` (extra extension, repeatable) · `-p` / `--mode text|json` (print
-模式) · `--list` (print recorded sessions) · `--version|-v` (print
-`pi-durable-tui <version>` and exit) · `-h`. The local launcher
+模式) · `--mode rpc` (upstream RPC mode on the durable session; wins over
+`-p` like upstream) · `--list` (print recorded sessions) · `--version|-v`
+(print `pi-durable-tui <version>` and exit) · `-h`. The local launcher
 (`pi-durable-tui`) runs this entry.
 
 **启动时的三种扩展模式**：默认加载 `~/.pi/agent/settings.json` 中全部扩展包，
@@ -59,7 +60,7 @@ orphan locks are healed when the factory acquires the lock.
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
 | `session-meta.ts` | `session.json` sidecars: identity, `/name` persistence, `--list` |
-| `session-guard.ts` | gates session switches / forks / tree navigation before teardown: passes carrier paths through, pre-flights stock JSONL `/resume`/`/import` targets (confirm once on first import), registers a one-shot switch token, and refuses `/tree` pointing at `/fork` |
+| `session-guard.ts` | gates session switches / forks / tree navigation before teardown: passes carrier paths through, pre-flights stock JSONL `/resume`/`/import` targets (confirm once on first import), registers a one-shot switch token, and rejects `/tree` while a run or compaction is in progress (the guard reads durable's own run state, not the branch-summary controller `navigateTree` creates) |
 | `sessions-extension.ts` | v0.4: the `/sessions` picker — lists durable sidecars, excludes the current session, pre-validates the target's lock, switches through a carrier path the runtime factory resolves |
 | `session-switch-host.ts` | runtime factory for `/sessions`, `/resume`, `/import`, `/fork`, `/clone` and `/new`: resolves the switch branch from the one-shot token, reuses imported sessions by content hash, writes imports/forks into new directories, cleans `/import` copies, rolls back to the previous session on failure, and keeps `current` / `__durableTui.session` fresh |
 | `session-import-types.ts` | contract types only: `ImportPlan`, `ForkPlan`, `PendingSwitch`, `DurableTuiSeam`, sidecar seed and facade additions |
@@ -77,7 +78,9 @@ orphan locks are healed when the factory acquires the lock.
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
 | `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
-| `print-mode-entry.ts` | print 模式参数解析与 `runPrintMode` 入口 |
+| `print-mode-entry.ts` | print / rpc 模式参数解析与非交互入口（rpc 模式接管 stdout、拒绝 `@file`、进程退出前等待 durable 关闭） |
+| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打） |
+| `fatal-switch-teardown.ts` | 切换失败且回退也失败时的致命收尾：交互/print/RPC 三种入口打印恢复步骤（`--session <id>` 重新打开）并以非 0 退出码退出 |
 | `update-check.ts` | fork update check against `@aiwayds/pi-durable-tui` on npm (24h throttle, cache in the agent dir, silent failures) |
 
 Tests: `packages/coding-agent/test/durable-tui-*.test.ts` (vitest).
@@ -150,7 +153,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 
 - 分叉点当时的模型与思考档不保留，新会话取父会话当前值。
 - 工厂失败回退时，先显示回退的 warning 诊断，上游随后仍会显示成功文案（`Forked to new session`、`Cloned to new session`、`Resumed session`、`Session imported from: <path>`）。
-- `/tree` 仍然只拒绝并提示，文案指向 `/fork`（第二阶段 `forkAndSwitch` 未做）。
+- `/tree` 是近似实现：在选中条目处 fork 出新 durable 会话并切换（上游是会话内移动叶子）。上游 `/tree` 行为里选中 user 消息会把消息移出上下文并预填编辑器；custom 消息上游同样移出并预填其内容，近似实现保持 `at`（消息留在新会话上下文里、不预填）——`runtime.fork` 只接受 user 条目的 `before` 切割（core，不可改），干净地在 fork 层复刻需要改 fork host 的目标解析与预填来源，暂不做。上游的 `Summarize branch?` 选择在近似实现下不会生成分支摘要：导航被取消，`navigateTree` 在摘要请求发出之前就返回（不发模型请求、不动用户的 `branchSummary.skipPrompt` 设置），用户会看到成功提示但新会话没有分支摘要条目。
 - `/resume` 与 `/sessions` 是两个选择器：前者是原版普通会话选择器（现可导入），后者列出 durable 会话。
 - 诊断按「类型 + 文案」去重，同一进程里两次内容相同的导入提示，第二次不显示。
 - `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前目标不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径），`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
@@ -186,6 +189,5 @@ from the facade prompt path.
 
 ## Not wired（按当前阶段的设计）
 
-`/tree`（durable 没有会话内分支树，仍会拒绝并提示改用 `/fork` 或 `/new`）；
-`rpc` 模式；`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
+`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
 已知差异见仓库根 `README.md` 的「已知差异」小节。

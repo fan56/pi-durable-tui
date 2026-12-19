@@ -420,6 +420,28 @@ describe("durable-tui facade prompt: images and expansion", () => {
 		});
 	});
 
+	test("reports prompt dispatch to preflightResult for rpc mode", async () => {
+		const { session, runner, target } = await setupFacade();
+		const started = vi.fn();
+		await session.prompt("hello", { preflightResult: started });
+		expect(started).toHaveBeenCalledTimes(1);
+		expect(started).toHaveBeenCalledWith("started");
+
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+		vi.mocked(runner.emitInput).mockResolvedValueOnce({ action: "handled" });
+		const inputHandled = vi.fn();
+		await session.prompt("intercepted", { preflightResult: inputHandled });
+		expect(inputHandled).toHaveBeenCalledTimes(1);
+		expect(inputHandled).toHaveBeenCalledWith("handled");
+
+		vi.mocked(runner.emitInput).mockResolvedValue({ action: "continue" });
+		vi.mocked(target._tryExecuteExtensionCommand).mockResolvedValueOnce(true);
+		const commandHandled = vi.fn();
+		await session.prompt("/custom-command", { preflightResult: commandHandled });
+		expect(commandHandled).toHaveBeenCalledTimes(1);
+		expect(commandHandled).toHaveBeenCalledWith("handled");
+	});
+
 	test("expands skill commands before prompt templates and preserves the expanded result", async () => {
 		const { session, submitted, skills, templates } = await setupFacade();
 		const dir = makeTempDir();
@@ -1066,6 +1088,57 @@ describe("durable-tui facade prompt: idle preparation and preflight", () => {
 		expect(submitted).toEqual([]);
 	});
 
+	// Review P2: idle steer/followUp start a run when claimed, so the model/auth
+	// preflight must reject at admission — not after the caller (RPC steer /
+	// follow_up) already saw success.
+	test("idle steer rejects with the no-model guidance at admission", async () => {
+		const { session, runner, beforeStart, submitted, target } = await setupFacade();
+		target.model = undefined;
+
+		await expect(session.steer("hello")).rejects.toThrow(/No model selected\./);
+
+		expect(beforeStart.triggers).toEqual([]);
+		expect(runner.emitBeforeAgentStart).not.toHaveBeenCalled();
+		expect(submitted).toEqual([]);
+	});
+
+	test("idle followUp rejects with the no-model guidance at admission", async () => {
+		const { session, runner, beforeStart, submitted, target } = await setupFacade();
+		target.model = undefined;
+
+		await expect(session.followUp("hello")).rejects.toThrow(/No model selected\./);
+
+		expect(beforeStart.triggers).toEqual([]);
+		expect(runner.emitBeforeAgentStart).not.toHaveBeenCalled();
+		expect(submitted).toEqual([]);
+	});
+
+	test("busy steer without a model still queues at admission without the preflight", async () => {
+		const { session, root, submitted, target, pushView } = await setupFacade();
+		target.model = undefined;
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-busy",
+				wait: vi.fn(() => never),
+				status: vi.fn(),
+				abort: vi.fn(async () => "aborted" as const),
+			} as unknown as Submission;
+		});
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+
+		await expect(session.steer("busy steer")).resolves.toBe("queued");
+
+		expect(submitted.map((draft) => (draft as { type: string; whenBusy?: string }).whenBusy)).toEqual(["steer"]);
+		expect(submitted.every((draft) => (draft as { type: string }).type === "input")).toBe(true);
+	});
+
 	test("reports orphaned injected context when a before_agent_start write fails midway", async () => {
 		const { session, runner, beforeStart, root, submitted } = await setupFacade();
 		beforeStart.messages = [
@@ -1266,5 +1339,226 @@ describe("durable-tui facade tool bridge wiring", () => {
 			isError: false,
 			usage: undefined,
 		});
+	});
+});
+
+describe("durable-tui facade steer/followUp forwarding", () => {
+	test("forwards steer images and rpc source into input handlers, durable input, and before_agent_start", async () => {
+		const { session, runner, beforeStart, submitted } = await setupFacade();
+		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+
+		expect(await session.steer("look at this", [image], { source: "rpc" })).toBe("queued");
+
+		expect(runner.emitInput).toHaveBeenCalledWith("look at this", [image], "rpc", undefined);
+		expect(submitted.filter((draft) => draft.type === "input")).toEqual([
+			{
+				type: "input",
+				content: [{ type: "text", text: "look at this" }, image],
+				whenBusy: "steer",
+			},
+		]);
+		expect(beforeStart.triggers[0]).toEqual({
+			messageType: "user",
+			prompt: "look at this",
+			images: [image],
+		});
+	});
+
+	test("forwards followUp images and rpc source into input handlers, durable input, and before_agent_start", async () => {
+		const { session, runner, beforeStart, submitted } = await setupFacade();
+		const image = { type: "image" as const, data: "BBBB", mimeType: "image/png" };
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+
+		expect(await session.followUp("look later", [image], { source: "rpc" })).toBe("queued");
+
+		expect(runner.emitInput).toHaveBeenCalledWith("look later", [image], "rpc", undefined);
+		// An idle submission starts a new run, so the seam marks it "steer"
+		// regardless of the followUp behavior it was called with.
+		expect(submitted.filter((draft) => draft.type === "input")).toEqual([
+			{
+				type: "input",
+				content: [{ type: "text", text: "look later" }, image],
+				whenBusy: "steer",
+			},
+		]);
+		expect(beforeStart.triggers[0]).toEqual({
+			messageType: "user",
+			prompt: "look later",
+			images: [image],
+		});
+	});
+
+	test.each(["steer", "followUp"] as const)("keeps %s images and source unset when not provided", async (method) => {
+		const { session, runner, submitted } = await setupFacade();
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+
+		const disposition = method === "steer" ? await session.steer("plain") : await session.followUp("plain");
+
+		expect(disposition).toBe("queued");
+		expect(runner.emitInput).toHaveBeenCalledWith("plain", undefined, "interactive", undefined);
+		const inputs = submitted.filter((draft) => draft.type === "input");
+		// An idle submission starts a new run, so the seam marks it "steer"
+		// regardless of the queueing behavior it was called with.
+		expect(inputs).toEqual([{ type: "input", content: "plain", whenBusy: "steer" }]);
+	});
+
+	test("forwards busy steer images and rpc source into the queued input", async () => {
+		const { session, root, runner, pushView, submitted } = await setupFacade();
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: `sub-${submitted.length}`,
+				wait: vi.fn(() => never),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+		const image = { type: "image" as const, data: "CCCC", mimeType: "image/png" };
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+
+		expect(await withDeadline(session.steer("busy look", [image], { source: "rpc" }))).toBe("queued");
+
+		expect(runner.emitInput).toHaveBeenCalledWith("busy look", [image], "rpc", "steer");
+		expect(submitted.at(-1)).toEqual({
+			type: "input",
+			content: [{ type: "text", text: "busy look" }, image],
+			whenBusy: "steer",
+		});
+	});
+});
+
+describe("durable-tui facade preflight timing", () => {
+	test("fires the prompt preflight with started at admission, before the run settles", async () => {
+		const { session, root, submitted } = await setupFacade();
+		let settleRun!: () => void;
+		const runSettled = new Promise<void>((resolve) => {
+			settleRun = vi.fn(resolve);
+		});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-1",
+				wait: vi.fn(() => runSettled.then(() => ({}))),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+		const preflight = vi.fn();
+
+		const pending = session.prompt("slow run", { preflightResult: preflight });
+		pending.catch(() => undefined);
+		await vi.waitFor(() => expect(preflight).toHaveBeenCalledTimes(1));
+		expect(preflight).toHaveBeenCalledWith("started");
+		expect(settleRun).not.toHaveBeenCalled();
+
+		settleRun();
+		await expect(pending).resolves.toBeUndefined();
+		expect(preflight).toHaveBeenCalledTimes(1);
+	});
+
+	test("fires the prompt preflight with handled when an input handler absorbs the message", async () => {
+		const { session, runner, submitted } = await setupFacade();
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+		vi.mocked(runner.emitInput).mockResolvedValue({ action: "handled" as const });
+		const preflight = vi.fn();
+
+		await session.prompt("absorbed", { preflightResult: preflight });
+
+		expect(preflight).toHaveBeenCalledTimes(1);
+		expect(preflight).toHaveBeenCalledWith("handled");
+		expect(submitted).toEqual([]);
+	});
+
+	test("fires the prompt preflight with queued while the run is streaming", async () => {
+		const { session, root, pushView, submitted } = await setupFacade();
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-1",
+				wait: vi.fn(() => never),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+		const preflight = vi.fn();
+
+		await session.prompt("queued prompt", { streamingBehavior: "steer", preflightResult: preflight });
+
+		expect(preflight).toHaveBeenCalledTimes(1);
+		expect(preflight).toHaveBeenCalledWith("queued");
+	});
+
+	test("does not fire the prompt preflight when admission rejects", async () => {
+		const { session, root } = await setupFacade();
+		root.submit.mockRejectedValueOnce(new Error("storage down"));
+		const preflight = vi.fn();
+
+		await expect(session.prompt("rejected", { preflightResult: preflight })).rejects.toThrow("storage down");
+
+		expect(preflight).not.toHaveBeenCalled();
+	});
+
+	test("idle steer resolves queued at admission while the started run is still settling", async () => {
+		const { session, root, submitted } = await setupFacade();
+		let settleRun!: () => void;
+		const runSettled = new Promise<void>((resolve) => {
+			settleRun = vi.fn(resolve);
+		});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-1",
+				wait: vi.fn(() => runSettled.then(() => ({}))),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+
+		const pending = session.steer("idle steer");
+		await vi.waitFor(() => expect(submitted).toHaveLength(1));
+		await expect(withDeadline(pending, 100)).resolves.toBe("queued");
+		expect(settleRun).not.toHaveBeenCalled();
+
+		settleRun();
+	});
+
+	test("reports a late idle-steer settlement failure through the runner after resolving", async () => {
+		const { session, root, runner, submitted } = await setupFacade();
+		let failRun!: (error: Error) => void;
+		const runFailed = new Promise<never>((_resolve, reject) => {
+			failRun = reject;
+		});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-1",
+				wait: vi.fn(() => runFailed),
+				status: vi.fn(),
+				abort: vi.fn(),
+			} as unknown as Submission;
+		});
+
+		await expect(withDeadline(session.steer("doomed steer"), 500)).resolves.toBe("queued");
+		failRun(new Error("storage died mid-run"));
+		await vi.waitFor(() =>
+			expect(runner.emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ event: "input", error: expect.stringContaining("storage died") }),
+			),
+		);
 	});
 });

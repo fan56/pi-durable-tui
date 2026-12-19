@@ -6,6 +6,72 @@ This is a fork layer on top of [`earendil-works/pi`](https://github.com/earendil
 Upstream releases are tracked in that repository's changelog, which ships inside
 each release archive as `UPSTREAM-CHANGELOG.md`.
 
+## [0.15.0] — 2026-12-19
+
+### Added
+
+- **`--mode rpc` runs the upstream RPC mode on durable sessions.** The JSONL
+  JSON-RPC protocol over stdin/stdout now speaks to a durable session, with
+  extensions bound to the rpc-mode context. When `--mode rpc` and `-p` are
+  given together, the mode resolves like upstream and rpc wins.
+- **`/tree` navigates by forking into a new durable session.** Selecting an
+  entry in the session tree and confirming branches a new durable session at
+  that position and switches to it; the original session is fully preserved.
+  Selecting a user message starts the new session without that message and
+  everything after it, and prefills the editor with the original text (only
+  when the editor is empty); selecting an assistant reply keeps the new
+  session through that reply. Known differences from upstream's in-place
+  navigation: a selected custom message stays in the new session and the
+  editor is not prefilled; the "Summarize branch?" choice does not produce a
+  branch summary; triggering `/tree` while a run is in progress is refused
+  with a notice to wait.
+
+### Fixed
+
+- **RPC mode.** Prompt responses return as soon as the input is accepted
+  instead of waiting for the whole turn to end; `steer` and `follow_up`
+  forward images and options; `@file` arguments are rejected like upstream;
+  stdout is taken over before extensions start, so the extension package
+  manager's output no longer mixes into the RPC protocol; the process waits
+  for the durable session to close before exiting.
+- **A failed switch whose rollback also fails no longer strands the process
+  on a destroyed session.** Interactive, print, and RPC modes all print the
+  recovery steps (reopen with `--session <id>`) and exit non-zero.
+- **`/tree` no longer breaks after the switch.** The post-switch path no
+  longer touches a stale extension context (it previously lost the marker
+  that cancels the upstream navigation), and the guard reads only durable's
+  own run state — it previously mistook the branch-summary controller created
+  by `navigateTree` itself for an in-progress compaction, cancelling every
+  `/tree`.
+- **Tool exposure is mapped precisely.** Model-only tools map to a
+  model-only surface and are no longer visible to scripts; hidden tools are
+  no longer mirrored; the degraded-mapping notice fires only for `codemode`
+  and `deferred` exposures instead of also warning about model-only tools.
+- **Idle steer and follow-up preflight the model and auth before committing**,
+  matching `prompt()`. Previously an RPC steer/follow-up answered success at
+  admission and only then failed when the model or credentials were broken.
+
+### Tests
+
+- The e2e suite grows to 44 scenarios with three new ones: `rpc`, `tree`, and
+  `imagepaste`. The image-paste scenario is skipped by default and runs only
+  when `E2E_CLIPBOARD=1`, the system clipboard is empty, or the clipboard
+  holds exactly the scenario's fixture image; it backs up and restores the
+  clipboard's text and PNG flavors. The harness isolates its tmux server
+  through `TMUX_TMPDIR` by default.
+- Two `packages/ai` tests swapped their OpenRouter fixture from the delisted
+  `z-ai/glm-4.5v` to `google/gemini-3.5-flash`.
+
+### Internal
+
+- Base code for a bridged-prompt extension and a request-time `systemPrompt`
+  projection is included but not wired in this release; no behavior change.
+
+Known limitations: with an `mcp.json` configured, the built-in MCP extension
+still needs `-e builtin:mcp` to load in this release — it is not loaded by
+default. Under durable, an idle steer starts a run directly (upstream only
+enqueues it).
+
 ## [0.14.0] — 2026-12-19
 
 ### Added

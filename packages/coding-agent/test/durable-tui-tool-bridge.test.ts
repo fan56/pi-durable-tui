@@ -25,6 +25,8 @@ type FakeTool = {
 	readonly parameters: Record<string, unknown>;
 	readonly exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
 	readonly sourcePath?: string;
+	readonly namespace?: { readonly name: string };
+	readonly reachesTools?: () => "all";
 	readonly execute: (...args: unknown[]) => Promise<unknown>;
 };
 
@@ -51,6 +53,8 @@ function fakeSession(tools: readonly FakeTool[] = []) {
 		parameters: tool.parameters,
 		exposure: tool.exposure ?? "direct",
 		sourceInfo: { path: tool.sourcePath ?? "extensions/test-extension.ts" },
+		...(tool.namespace === undefined ? {} : { namespace: tool.namespace }),
+		...(tool.reachesTools === undefined ? {} : { reachesTools: tool.reachesTools }),
 	}));
 	const emitToolCall = vi.fn(
 		async (_event: unknown): Promise<{ block?: boolean; reason?: string } | undefined> => undefined,
@@ -515,13 +519,40 @@ describe("tool bridge exposure handling", () => {
 
 			expect(extension.tools?.map((tool) => tool.name)).toEqual(["echo"]);
 			expect(bridge.knownToolNames.has("echo")).toBe(true);
+			// Default durable callers: neither side restricted.
+			expect(extension.tools?.[0]?.callers).toBeUndefined();
 			expect(errorSpy).not.toHaveBeenCalled();
 		} finally {
 			errorSpy.mockRestore();
 		}
 	});
 
-	test("mirrors non-direct tools and makes them callable", async () => {
+	test("maps model-only tools to callers [model] without a degraded notice", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge([
+				{
+					name: "orchestrator_handoff",
+					description: "hand off to an orchestrator",
+					parameters: { type: "object" },
+					exposure: "model-only",
+					execute: async () => ({ content: [] }),
+				},
+			]);
+
+			// Exact mapping: declared to the model (callers includes "model"),
+			// never callable from scripts (no "tools" caller). Not degradation.
+			expect(extension.tools?.map((tool) => tool.name)).toEqual(["orchestrator_handoff"]);
+			expect(extension.tools?.[0]?.callers).toEqual(["model"]);
+			expect(extension.tools?.[0]?.deferred).toBeUndefined();
+			expect(bridge.knownToolNames.has("orchestrator_handoff")).toBe(true);
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("mirrors codemode tools as degraded-direct and keeps them callable", async () => {
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const { extension, bridge } = setupBridge([
@@ -538,6 +569,8 @@ describe("tool bridge exposure handling", () => {
 
 			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__echo-test__add"]);
 			expect(bridge.knownToolNames.has("mcp__echo-test__add")).toBe(true);
+			// The degraded mirror registers like a direct tool: no callers restriction.
+			expect(extension.tools?.[0]?.callers).toBeUndefined();
 			const outcome = await executeTool(extension, "mcp__echo-test__add", { a: 17, b: 26 });
 			expect(outcome).toMatchObject({ output: [{ type: "text", text: '{"a":17,"b":26}' }] });
 		} finally {
@@ -545,10 +578,10 @@ describe("tool bridge exposure handling", () => {
 		}
 	});
 
-	test("prints one degraded-mapping notice with the non-direct count", () => {
+	test("prints one degraded-mapping notice counting only codemode/deferred tools", () => {
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
-			const { bridge } = setupBridge([
+			const { extension, bridge } = setupBridge([
 				{
 					name: "mcp__server__codemode_tool",
 					description: "codemode tool",
@@ -564,6 +597,13 @@ describe("tool bridge exposure handling", () => {
 					execute: async () => ({ content: [] }),
 				},
 				{
+					name: "orchestrator_handoff",
+					description: "model-only tool",
+					parameters: { type: "object" },
+					exposure: "model-only",
+					execute: async () => ({ content: [] }),
+				},
+				{
 					name: "mcp__server__direct_tool",
 					description: "direct tool",
 					parameters: { type: "object" },
@@ -573,11 +613,19 @@ describe("tool bridge exposure handling", () => {
 			]);
 			bridge.sync();
 
+			// The latch holds across syncs: exactly one notice per bridge.
 			expect(errorSpy).toHaveBeenCalledTimes(1);
 			const line = errorSpy.mock.calls[0]?.map(String).join(" ") ?? "";
-			expect(line).toContain("2");
-			expect(line).toContain("non-direct");
+			// The count covers only the degraded mirrors (codemode/deferred);
+			// model-only maps precisely and is not degradation.
+			expect(line).toContain("2 tool(s) as direct");
+			expect(line).toContain("mcp__server__codemode_tool (codemode)");
+			expect(line).toContain("mcp__server__deferred_tool (deferred)");
 			expect(line).toContain("degraded");
+			expect(line).not.toContain("orchestrator_handoff");
+			// Model-only still maps exactly amid degraded mirrors.
+			const handoff = extension.tools?.find((tool) => tool.name === "orchestrator_handoff");
+			expect(handoff?.callers).toEqual(["model"]);
 		} finally {
 			errorSpy.mockRestore();
 		}
@@ -603,12 +651,83 @@ describe("tool bridge exposure handling", () => {
 				},
 			]);
 
+			// Hidden stays out of the model-visible surface entirely.
 			expect(extension.tools?.map((tool) => tool.name)).toEqual(["mcp__server__codemode_tool"]);
 			expect(bridge.knownToolNames.has("mcp__server__hidden_tool")).toBe(false);
-			// The degraded-mapping count excludes hidden tools.
+			// The notice counts only the codemode mirror, naming it with its exposure.
 			expect(errorSpy).toHaveBeenCalledTimes(1);
 			const line = errorSpy.mock.calls[0]?.map(String).join(" ") ?? "";
-			expect(line).toContain("1 non-direct");
+			expect(line).toContain("1 tool(s) as direct");
+			expect(line).toContain("mcp__server__codemode_tool (codemode)");
+			expect(line).not.toContain("hidden_tool (");
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("mirrors nothing and stays silent when only hidden tools exist", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const { extension, bridge } = setupBridge([
+				{
+					name: "mcp__server__hidden_tool",
+					description: "disabled/demoted tool",
+					parameters: { type: "object" },
+					exposure: "hidden",
+					execute: async () => ({ content: [] }),
+				},
+			]);
+
+			expect(extension.tools).toEqual([]);
+			expect(bridge.knownToolNames.size).toBe(0);
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test("keeps the identity fields the tool-surface proxy merges metadata onto", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// durable-agent-session.ts's getAllTools proxy re-attaches the stable
+			// session's exposure/namespace/reachesTools to each mirrored
+			// registration by name; the bridge must therefore keep mirroring every
+			// non-hidden tool with name/description/parameters intact, whatever
+			// its exposure.
+			const { extension, bridge } = setupBridge([
+				{
+					name: "mcp__server__codemode_tool",
+					description: "codemode tool",
+					parameters: { type: "object", properties: { a: { type: "number" } } },
+					exposure: "codemode",
+					namespace: { name: "mcp__server" },
+					execute: async () => ({ content: [] }),
+				},
+				{
+					name: "orchestrator_handoff",
+					description: "model-only tool",
+					parameters: { type: "object" },
+					exposure: "model-only",
+					execute: async () => ({ content: [] }),
+				},
+				{
+					name: "mcp__server__deferred_tool",
+					description: "deferred tool",
+					parameters: { type: "object" },
+					exposure: "deferred",
+					reachesTools: () => "all",
+					execute: async () => ({ content: [] }),
+				},
+			]);
+
+			expect(extension.tools?.map((tool) => [tool.name, tool.description, tool.parameters])).toEqual([
+				["mcp__server__codemode_tool", "codemode tool", { type: "object", properties: { a: { type: "number" } } }],
+				["orchestrator_handoff", "model-only tool", { type: "object" }],
+				["mcp__server__deferred_tool", "deferred tool", { type: "object" }],
+			]);
+			for (const name of ["mcp__server__codemode_tool", "orchestrator_handoff", "mcp__server__deferred_tool"]) {
+				expect(bridge.knownToolNames.has(name)).toBe(true);
+			}
 		} finally {
 			errorSpy.mockRestore();
 		}

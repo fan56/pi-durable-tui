@@ -215,14 +215,44 @@ export type PendingSwitch =
 	  }
 	| { kind: "fork"; plan: ForkPlan; seedAgent?: SeedAgentConfig };
 
+/**
+ * Outcome of the /tree fork-and-switch approximation (§4.3). `switched` is
+ * decided by the location id actually installed after the fork: the runtime
+ * factory's fail-soft rollback restores the previous location, so a soft
+ * failure reports `switched: false, rolledBack: true` instead of a throw.
+ */
+export interface TreeForkSwitchResult {
+	switched: boolean;
+	/** The fork failed after teardown and the previous session was restored. */
+	rolledBack?: boolean;
+	/** Prefill text for the editor (upstream /tree behavior for user messages). */
+	editorText?: string;
+}
+
+/** Dependencies main.ts injects for /tree's fork-and-switch (§4.3). */
+export interface TreeForkSwitchDeps {
+	/**
+	 * Upstream runtime fork. Reusing /fork's flow means the one-shot fork token
+	 * is registered by the `session_before_fork` guard and consumed by the
+	 * runtime factory on `reason: "fork"` — the same path as /fork (§4.0.1).
+	 */
+	fork?(entryId: string, position: ForkPosition): Promise<{ cancelled: boolean; selectedText?: string }>;
+}
+
 /** Fork host mounted on the seam (§4.0.2). */
 export interface DurableTuiForkHost {
 	/** Build a fork plan before teardown; throws on any failure. */
 	planFork(entryId: string, position: ForkPosition): Promise<ForkPlan>;
 	/** Current session directory id, recorded as the fork's parent id. */
 	readonly currentLocationId: string;
-	/** /tree approximation phase 2: fork and switch. derived: not spelled out in ticket 016. */
-	forkAndSwitch?(entryId: string, position: ForkPosition): Promise<void>;
+	/**
+	 * /tree approximation: resolve the fork position from the durable entry
+	 * kind — user messages fork before themselves (upstream moves the leaf to
+	 * the parent and prefills the editor), every other entry becomes the cut.
+	 */
+	treePositionFor?(entryId: string): Promise<ForkPosition>;
+	/** /tree approximation phase 2: fork at the entry and switch (§4.3). */
+	forkAndSwitch?(entryId: string, position: ForkPosition): Promise<TreeForkSwitchResult>;
 }
 
 /** Token store on the seam, backed by session-import-seam.ts (WP6a). */
@@ -230,6 +260,18 @@ export interface PendingSwitchStore {
 	set(token: PendingSwitch): void;
 	take(): PendingSwitch | undefined;
 	clear(): void;
+}
+
+/**
+ * The durable run flags the in-flight gates read (durable-agent-session's
+ * `DurableFacadeRunState`, narrowed to the fields a gate needs — structural, so
+ * the live object satisfies it without an import cycle).
+ */
+export interface DurableTuiRunState {
+	/** A durable prompt run is in flight (auto-compaction runs inside it). */
+	running: boolean;
+	/** A durable manual /compact is in flight. */
+	compacting: boolean;
 }
 
 /** Live session tracked across switches for carrier resolution and fallback (§4.0). */
@@ -244,6 +286,13 @@ export interface DurableTuiCurrentSession {
 	durableEntryIdFor(sessionEntryId: string): EntryId | undefined;
 	/** Live facade current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
+	/**
+	 * Live durable run state. Deliberately durable-only: the proxy session's
+	 * isCompacting merges upstream state, and upstream navigateTree flags its
+	 * own branch summary as "compacting" before session_before_tree fires, so
+	 * reading the proxy there cancels every /tree (session-guard).
+	 */
+	runState(): DurableTuiRunState;
 }
 
 /** The existing `globalThis.__durableTui` seam, extended (main.ts / extensions-manager.ts). */
@@ -296,6 +345,8 @@ export interface DurableTuiSessionFacadeAdditions {
 	durableEntryIdFor(sessionEntryId: string): EntryId | undefined;
 	/** Current agent config for fork seedAgent (WP7a). */
 	agentConfig(): Promise<SeedAgentConfig>;
+	/** Live durable run state (see DurableTuiRunState). */
+	runState(): DurableTuiRunState;
 }
 
 /** Facade return including the ticket 016 additions. */
