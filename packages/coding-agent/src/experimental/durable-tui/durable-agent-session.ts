@@ -92,6 +92,11 @@ import {
 	findInitialAgentModel,
 } from "./harness-setup.ts";
 import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-session.ts";
+import {
+	createPendingNamespaceHolder,
+	createPendingNamespaceSync,
+	type PendingNamespaceHolder,
+} from "./pending-namespaces.ts";
 import type { SystemPromptSources } from "./prompt.ts";
 import {
 	type BeforeAgentStartMessage,
@@ -211,6 +216,16 @@ export async function createDurableTuiSession(
 	let harnessClose: (() => Promise<void>) | undefined;
 	let envsCleanup: (() => Promise<void>) | undefined;
 	try {
+		// Pending-namespace sync (ticket 020 A-WP5b): the holder sits between the
+		// inline factory (built here, constructed by the loader inside the
+		// services below) and the tool bridge (created further down). The bridge
+		// is not available yet, so the holder's change hook goes through an
+		// indirection that is bound right after the bridge exists.
+		let onPendingNamespacesChanged: (() => void) | undefined;
+		const pendingNamespaceHolder: PendingNamespaceHolder = createPendingNamespaceHolder({
+			onChange: () => onPendingNamespacesChanged?.(),
+		});
+		const pendingNamespaceFactory = createPendingNamespaceSync(pendingNamespaceHolder);
 		// The TUI-facing half: real services (settings, models, extensions,
 		// themes) and a real AgentSession whose in-process agent never runs.
 		// The built-in MCP extension rides on extensionFactories like upstream
@@ -218,6 +233,8 @@ export async function createDurableTuiSession(
 		// resource loader turns the factory into `builtin:mcp`, which package
 		// resolution enables unless settings exclude it (-builtin:mcp) and
 		// --no-extensions skips entirely (upstream resource-loader semantics).
+		// The fork's own pending-sync factory rides the same pass (non-builtin:
+		// `<inline:...>`, loaded unconditionally, also under --no-extensions).
 		const services = await createAgentSessionServices({
 			cwd: location.cwd,
 			resourceLoaderOptions: {
@@ -225,7 +242,7 @@ export async function createDurableTuiSession(
 				...(options.extraExtensions === undefined || options.extraExtensions.length === 0
 					? {}
 					: { additionalExtensionPaths: options.extraExtensions }),
-				extensionFactories: durableBuiltInExtensionFactories,
+				extensionFactories: [...durableBuiltInExtensionFactories, pendingNamespaceFactory],
 				// CLI --system-prompt / --append-system-prompt, the same loader options
 				// upstream main.ts passes; the loader's getSystemPrompt() /
 				// getAppendSystemPrompt() report them, so the A-WP2c sources see them.
@@ -944,11 +961,17 @@ export async function createDurableTuiSession(
 			// bridge maps codemode/deferred exposures precisely (A-WP5a) instead
 			// of degrading them to direct mirrors.
 			discoveryToolsAvailable: true,
+			// Still-pending MCP namespaces (A-WP5b): the bridge reads the holder's
+			// snapshot on every sync, and a snapshot change re-syncs it — that is
+			// what clears `pending` when a server's tools arrive or its connection
+			// fails mid-run.
+			pendingNamespaces: () => pendingNamespaceHolder.current(),
 			hooks: {
 				emitToolCall: seam.emitToolCall.bind(seam),
 				emitToolResult: seam.emitToolResult.bind(seam),
 			},
 		});
+		onPendingNamespacesChanged = () => toolBridge.sync();
 		internals.onToolRegistryRefresh(() => toolBridge.sync());
 		/** Re-sync the mirror; the active-set key gates redundant reinstalls. */
 		let lastSyncedActiveKey = "";

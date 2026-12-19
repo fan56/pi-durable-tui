@@ -57,6 +57,7 @@ import type { ExtensionToolContext, ToolCallEvent, ToolDefinition } from "../../
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
 import type { DurableRuntimeSeam, SeamToolCall } from "./durable-runtime-seam.ts";
 import { type ExposureFields, mapToolExposure } from "./exposure-mapping.ts";
+import type { PendingNamespaceInfo } from "./pending-namespaces.ts";
 
 const BRIDGE_EXTENSION_NAME = "pi-bridge-stable-tools";
 /** Builtin extensions whose tools run fine on the minimal bridge context. */
@@ -84,6 +85,19 @@ export interface StableToolBridgeOptions {
 	 * here: the bridge must not depend on the facade.
 	 */
 	discoveryToolsAvailable?: boolean;
+	/**
+	 * The stable side's still-pending namespaces (ticket 020 A-WP5b, G5b), as
+	 * read from `pi.getPendingNamespaces()` inside the runtime (C-3) by the
+	 * fork's pending-sync factory (pending-namespaces.ts). Each sync declares
+	 * every snapshot entry whose `<name>__` tools are not in the stable tool
+	 * set yet as `{ name, description, pending: true }` on the bridge
+	 * extension's `namespaces`, so durable's codemode lists the namespace as
+	 * connecting and a script may call `<name>__<tool>` before the tools
+	 * arrive — durable parks the call while the namespace stays pending and
+	 * re-resolves on the reinstall that clears the flag (its wait is capped at
+	 * a minute, durable/harness/tool.ts). Omit for no pending declarations.
+	 */
+	pendingNamespaces?: () => readonly PendingNamespaceInfo[];
 }
 
 export interface StableToolBridge {
@@ -329,9 +343,17 @@ export function createStableToolBridge(options: StableToolBridgeOptions): Stable
 					mirroredToolNames.add(name);
 					tools.push(adapt(definition, mapping.fields));
 				}
+				// Still-pending namespaces (A-WP5b), dropped once their tools show
+				// up: the holder's snapshot can trail the table by a tick, but a
+				// settled namespace's `<name>__` tools are registered before its
+				// `ready` resolves, so tool presence decides pending here.
+				const namespaces = (options.pendingNamespaces?.() ?? [])
+					.filter((pending) => !infos.some((info) => info.name.startsWith(`${pending.name}__`)))
+					.map((pending) => ({ name: pending.name, description: pending.description, pending: true }));
 				registry.install({
 					...bridge,
 					tools,
+					...(namespaces.length > 0 ? { namespaces } : {}),
 				});
 				if (degraded.length > 0 && !warnedDegraded) {
 					warnedDegraded = true;
