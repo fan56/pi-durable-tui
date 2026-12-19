@@ -537,7 +537,7 @@ WP9 场景：
 
 ## 10. 执行状态
 
-状态：WP0–WP9 已完成（WP9 在途）。
+状态：WP0–WP9 与修复轮均已完成。
 
 | WP | 状态 | 提交 |
 | --- | --- | --- |
@@ -557,13 +557,27 @@ WP9 场景：
 | WP7a facade 暴露 fork 所需 | 已完成 | `8e8946754`（实现）、`3abae17a4`（单测） |
 | WP7b `/fork` 接线与 `/tree` 文案 | 已完成 | `4ebbdf4d5` |
 | WP8 文档 | 已完成 | 本提交 |
-| WP9 e2e | 在途 | — |
+| WP9 e2e | 已完成 | `d19b16f0b` |
+
+修复轮：
+
+| 项 | 状态 | 提交 |
+| --- | --- | --- |
+| FX1 发布形态入口执行 `main()` | 已完成 | `a908e5f5d` |
+| FX2 导入/分叉保留段的 compaction head 锚定 | 已完成 | `41e59a91e` |
+| FX3 关闭与失败回退时序（非锁步骤失败不退出、先删目录后释放锁） | 已完成 | `cbc2cfb51`、`44e40f220` |
+| FX4 幂等查找的生效 cwd 与归一化 | 已完成 | `a9d592f43`、`98e2b8dda` |
+| FX5 切换会话后的扩展（运行期追加来源随新 facade 加载、当前 session 引用） | 已完成 | `2f7b6074e` |
+| FX6 `/import` 副本清理守卫与无建目录副作用、缺失 cwd 重试标志复位 | 已完成 | `fc186d4d9`、`e6a44ca94`、`001b0263d` |
+| FX7 `/fork` 与 `/clone` 条目 id 命名空间、元数据叶子回落最近已映射条目 | 已完成 | `59ad4f414`、`33e824cc8`、`3a4c29e62`、`8900bb37e` |
+| FX8 `/quit` 释放锁与 `/sessions` 容忍孤儿锁 | 已完成 | `8a710546f` |
 
 ## 11. 已知的遗留项
 
 - **`/tree` 第二阶段（`forkAndSwitch`）未做**：`/tree` 仍只拒绝并提示指向 `/fork`；`DurableTuiForkHost` 上留有可选的 `forkAndSwitch?` 签名。
 - **回退后的成功文案**：工厂失败回退到原会话后，上游仍显示 `Forked to new session` / `Cloned to new session` / `Resumed session` / `Session imported from: <path>`，用户先看到回退 warning 再看到成功状态。
 - **诊断去重**：运行时诊断按「类型 + 文案」去重，同一进程里两次相同文案的导入提示第二次不显示。
-- **`sourcePath` 在 `/import` 事件里拿不到**：`import` 令牌没有 `sourcePath`，副本清理只依赖 `destinationExistedBefore === false`、登记路径守卫与非源文件守卫；`sourceAlreadyStored` 的事件路径已存在，改走 `/resume` 流程（可按内容哈希复用，未命中时可能叠加一次导入确认），不清理该文件。
+- **`sourcePath` 在 `/import` 事件里拿不到**：`import` 令牌没有 `sourcePath`，副本清理的守卫以「事件前目标不存在（`destinationExistedBefore === false`）+ 位于该 cwd 的原版默认会话目录直接子项内」为准，登记时冻结解析后的目标路径；`sourceAlreadyStored` 的事件路径已存在，改走 `/resume` 流程（可按内容哈希复用，未命中时可能叠加一次导入确认），不清理该文件。
 - **空切片按票放行**：`planFork` 允许空切片生成空 `ForkPlan`（等价 `/new` 加一条 `parent` 记录），不视为错误。
+- **`context_edit` 对 `bashExecution` / `branch_summary` 不生效**：替换内容对这两类目标不生效（它们映射为普通用户消息后按原角色无法替换）；`replacement: null` 仍会丢弃目标。
 - **其他与票面的出入**：§4.1.4 的「源内容变了」info 诊断（`Source changed since it was imported; imported as a new session`）未实现，源内容变化时按新内容哈希走首次导入流程（重新确认并新建会话，只有通用 `Imported N…` / `Not imported: …` 提示）；确认框实现文案为 `Import stock session` / `This is a stock pi session. Import a durable copy and switch to it? The original session file will not be modified.`（与 §4.1.7 措辞不同）。

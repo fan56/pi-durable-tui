@@ -1,4 +1,4 @@
-# durable-tui (v0.13.0)
+# durable-tui (v0.14.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -38,7 +38,10 @@ over env). Sessions live under
 `~/.pi/agent/experimental/durable-tui-sessions/<cwd-hash>/`, one directory per
 session (`session.sqlite` + `session.json` sidecar), locked by an atomic
 `<session-dir>.lock` directory with an orphan-healing refresher (`lock.ts`,
-self-contained mkdir lock — `proper-lockfile` is no longer used).
+self-contained mkdir lock — `proper-lockfile` is no longer used). `/quit`
+releases the lock synchronously on dispose; the `/sessions` precheck only
+treats a lock refreshed within the orphan threshold as active, and older
+orphan locks are healed when the factory acquires the lock.
 `~/.pi/agent` otherwise stays untouched.
 
 ## Layout
@@ -103,13 +106,13 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 
 - 原版命令先确认 `Import session` / `Replace current session with <path>?`，再把源文件复制到当前会话目录（重名加 `-1`、`-2`……），并在复制前发 `session_before_switch("resume", <副本路径>)`。
 - 事件触发时上游副本尚不存在，守卫登记一次性 `import` 令牌，不再二次确认；工厂用上游已打开的 manager 重新计划，写入并切换到新 durable 会话。原版最终状态为 `Session imported from: <path>`。
-- 切换成功后（失败回退时也）删除上游留下的副本，守卫：事件前目标不存在（`destinationExistedBefore === false`）、不是用户的源文件、目标直接位于该 cwd 的原版默认会话目录（`getDefaultSessionDir(cwd)`）之内；守卫在事件登记时冻结解析后的目标路径（`resolvedTargetPath`），不在默认会话目录内则拒绝删除。清理失败只记日志。若进程在「复制之后、清理之前」崩溃，会残留一个副本，该副本会出现在 `/resume` 列表里。
+- 切换成功后（失败回退时也）删除上游留下的副本，守卫：事件前目标不存在（`destinationExistedBefore === false`）、目标直接位于该 cwd 的原版默认会话目录之内；守卫在事件登记时冻结解析后的目标路径（`resolvedTargetPath`），默认目录路径按原版规则计算且不触发建目录副作用。清理失败只记日志。若进程在「复制之后、清理之前」崩溃，会残留一个副本，该副本会出现在 `/resume` 列表里。
 - 源文件本来就在默认会话目录且同名（`sourceAlreadyStored`）时上游不复制；守卫把该已有路径按 `/resume` 目标处理（命中内容哈希则复用，否则弹导入确认），源文件保留。事件里拿不到源路径，所以这种情况下可能在上游确认之外再看到一次导入确认。
 - 源文件不存在时上游在发事件前就抛 `SessionImportFileNotFoundError`。内容为空/缺 header 等情况在工厂里失败，回退到原会话并显示 warning。
 
 ### `/fork` 与 `/clone`
 
-- `/fork` 使用原版用户消息选择器，数据来自当前 facade 的内存转录，因此只列**当前活动转录**里的用户消息（原文件里已被压缩掉的历史和其它分支不在列表里）；`/clone` 在当前叶子处分叉。
+- `/fork` 使用原版用户消息选择器，数据来自当前 facade 的内存转录，因此只列**当前活动转录**里的用户消息（原文件里已被压缩掉的历史和其它分支不在列表里）；`/clone` 在当前叶子处分叉，叶子是元数据条目（模型切换、会话改名等）时沿内存父链回落到最近一条已映射的活动条目。
 - `before` 要求所选条目是 `pi.user`，保留它之前的条目；`at` 保留到该条目（含）。切片按活动视图的数组下标（head 标记在前、其后是更早的保留条目），不按数值 id；`pi.compaction.head` 与 `edits[].target` 按位置重写到切片内。没有消息的空切片是合法空会话（等价 `/new` 加一条 `parent` 记录）。
 - 切换宿主在父会话的当前 cwd 下新建 durable 目录，`session.json` 记录 `parent: { id, entryId, position }`，继承父会话 `title`（不继承 `name`），并用父会话**当前**的模型与思考档初始化新会话。父会话本身不变。
 - 切换后原版 TUI 行为不变：`/fork` 回填所选消息文本并显示 `Forked to new session`，`/clone` 清空编辑器并显示 `Cloned to new session`。
@@ -150,7 +153,8 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 - `/tree` 仍然只拒绝并提示，文案指向 `/fork`（第二阶段 `forkAndSwitch` 未做）。
 - `/resume` 与 `/sessions` 是两个选择器：前者是原版普通会话选择器（现可导入），后者列出 durable 会话。
 - 诊断按「类型 + 文案」去重，同一进程里两次内容相同的导入提示，第二次不显示。
-- `/import` 的 `session_before_switch` 事件拿不到源路径，`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
+- `/import` 的 `session_before_switch` 事件拿不到源路径：副本清理的守卫以「事件前目标不存在 + 直接位于该 cwd 的原版默认会话目录内」为准（登记时冻结解析后的目标路径），`sourceAlreadyStored` 按 `/resume` 路径处理；副本清理只在切换成功或回退时执行。
+- 空切片按票放行：`planFork` 允许空切片生成空 `ForkPlan`（等价 `/new` 加一条 `parent` 记录），不视为错误。
 - 幂等查找按生效 cwd（源 header 的 cwd 存在时用它，否则当前 cwd）的 durable 会话根进行：源 cwd 存在时，同一源文件即使从另一个 cwd `/resume` 也会复用该根下的同一会话；只有源 cwd 不存在且从不同当前 cwd 继续导入时才会各得一个会话。
 - `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
 - `/fork` 选择器只列当前活动转录里的用户消息；在保留段第一条用户消息之前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档、任务、compaction 之前的历史与累计用量。
