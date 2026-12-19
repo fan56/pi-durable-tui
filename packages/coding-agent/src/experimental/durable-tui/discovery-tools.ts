@@ -18,9 +18,10 @@ import type { CodemodeSandboxOptions, CodemodeWasmModule } from "@earendil-works
 import { CodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import type { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import type { Extension } from "@earendil-works/pi-durable";
-import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.ts";
+import { gateSectionsOnOfferedTool } from "./discovery-prompt-gate.ts";
 
 /**
  * Upstream contract (`packages/coding-agent/src/extensions/codemode/tool.ts`): a codemode call names
@@ -92,11 +93,20 @@ export function createDiscoveryTools(options: DiscoveryToolsOptions = {}): Disco
 	};
 	const sandbox = new CodemodeSandbox(sandboxOptions);
 	return {
-		codemode: createCodemodeExtension({
-			sandbox,
-			inlineBudget: options.inlineBudget,
-			models: options.models,
-		}),
+		// The durable extension's section key and tool name are both `codemode`
+		// (packages/durable/src/codemode/codemode.ts `section("codemode", ...)`): the gate
+		// keeps the `<codemode>` section out of the system prompt while the tool sits in
+		// the provision's default-OFF remove list, and renders byte-identically while it
+		// is offered (see discovery-prompt-gate.ts).
+		codemode: gateSectionsOnOfferedTool(
+			createCodemodeExtension({
+				sandbox,
+				inlineBudget: options.inlineBudget,
+				models: options.models,
+			}),
+			CODEMODE_TOOL_NAME,
+			CODEMODE_TOOL_NAME,
+		),
 		toolSearch: createToolSearchExtension(),
 		sandbox,
 	};
