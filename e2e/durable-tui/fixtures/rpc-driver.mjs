@@ -92,7 +92,11 @@ child.on("exit", (code, signal) => {
 	childExitInfo = { code, signal };
 });
 const exited = () =>
-	spawnError !== null || childExitInfo !== null || child.exitCode !== null || child.signalCode !== null;
+	spawnError !== null ||
+	stdinWriteError !== null ||
+	childExitInfo !== null ||
+	child.exitCode !== null ||
+	child.signalCode !== null;
 const deathDetail = () => {
 	if (spawnError !== null) return `spawn error: ${spawnError}`;
 	if (stdinWriteError !== null) return `stdin write error: ${stdinWriteError}`;
@@ -319,7 +323,15 @@ async function run() {
 	child.stdin.end();
 	const exitInfo = await new Promise((resolve) => {
 		if (exited()) {
-			resolve(childExitInfo.signal !== null && childExitInfo.signal !== undefined ? `signal:${childExitInfo.signal}` : childExitInfo.code);
+			// childExitInfo can still be null here (spawn error or the exit event
+			// has not been delivered yet) — never dereference it unguarded.
+			resolve(
+				childExitInfo !== null && childExitInfo.signal !== null && childExitInfo.signal !== undefined
+					? `signal:${childExitInfo.signal}`
+					: childExitInfo !== null
+						? childExitInfo.code
+						: "child process gone before stdin close",
+			);
 			return;
 		}
 		const timer = setTimeout(() => resolve("timeout"), Math.min(30_000, remainingMs()) || 1);

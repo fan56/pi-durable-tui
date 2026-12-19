@@ -65,6 +65,19 @@ LAB="$E2E_ROOT/lab"
 AGENT_DIR="$LAB/agent"
 mkdir -p "$LAB"
 LAB_REAL="$(cd "$LAB" && pwd -P)"
+# tmux isolation must be guaranteed by the harness itself: without TMUX_TMPDIR
+# tmux talks to the user's default server (which carries unrelated sessions we
+# must never touch), so default to a private dir under $E2E_ROOT.
+if [ -z "${TMUX_TMPDIR:-}" ]; then
+	TMUX_TMPDIR="$E2E_ROOT/tmux"
+	export TMUX_TMPDIR
+	mkdir -p "$TMUX_TMPDIR"
+fi
+# Clipboard backup lives OUTSIDE $E2E_ROOT so an interrupt (Ctrl-C/SIGTERM)
+# cannot destroy the only copy of the user's clipboard content before it is
+# restored. Cleanup removes it only after a successful restore.
+CLIP_BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-durable-e2e-clip.XXXXXX")"
+CLIP_WROTE_MARKER="$CLIP_BACKUP_DIR/wrote-clipboard"
 SESSIONS_ROOT=""
 PASS=0
 FAIL=0
@@ -267,7 +280,23 @@ skip_scenario() { # skip_scenario <name> <reason>
 	echo "SKIP  $1 ($2)"
 }
 
+restore_user_clipboard_if_written() {
+	# Only touch the clipboard when this run actually wrote to it (marker set
+	# by the imagepaste gate). Restore failure keeps the backup dir alive and
+	# prints its path — never destroy the only copy of the user's content.
+	if [ ! -f "$CLIP_WROTE_MARKER" ]; then
+		rm -rf "$CLIP_BACKUP_DIR"
+		return 0
+	fi
+	if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		rm -rf "$CLIP_BACKUP_DIR"
+	else
+		echo "WARNING: clipboard restore failed; backup kept at $CLIP_BACKUP_DIR (clipboard.png / clipboard-text.txt)"
+	fi
+}
+
 cleanup() {
+	restore_user_clipboard_if_written
 	kill_all_tuis
 	if [ -n "$SESSIONS_ROOT" ] && [ -d "$SESSIONS_ROOT" ]; then
 		rm -rf "$SESSIONS_ROOT"
@@ -279,6 +308,9 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM
+trap 'cleanup; trap - EXIT; exit 129' HUP
 
 # --- lab setup ---------------------------------------------------------------
 
@@ -1276,16 +1308,21 @@ s_tree() {
 	tui_expect tree 30 "Summarize branch?" || return 1
 	tui_keys tree Enter   # first option is "No summary"
 	tui_expect tree 60 "tree navigation forked a new session" || return 1
+	# upstream's successful in-place checkout shows "Navigated to selected
+	# point"; the durable approximation must fork a new session instead
+	if pane_logical tree | grep -qF "Navigated to selected point"; then return 1; fi
 	tui_wait_idle tree 60 || return 1
 	# child context ends with round 1: later tokens are gone (session switched)
 	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
 	tui_keys tree "Reply with only the TREE- markers you have seen in this conversation, comma separated, and end your reply with the word DONE-A."; sleep 1; tui_keys tree Enter
 	tui_expect2 tree 150 "DONE-A" || return 1
 	tui_wait_idle tree 150 || return 1
-	# the probe reply is the last DONE-A line and must list round 1's marker only
+	# whole-pane assertion AFTER the probe: the child transcript must contain
+	# round 1 only — a leaked marker anywhere on screen is a failure, no matter
+	# how the lines wrap. The DONE-A line itself must still name round 1.
+	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
 	reply_line="$(pane_logical tree | grep -F "DONE-A" | tail -1)"
 	printf '%s' "$reply_line" | grep -F "TREE-ONE" >/dev/null || return 1
-	if printf '%s' "$reply_line" | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
 	check_fork_sidecar "$LAB_REAL" at || return 1
 
 	# --- back to the original session (it must be preserved) ---
@@ -1307,6 +1344,7 @@ s_tree() {
 	tui_expect tree 30 "Summarize branch?" || return 1
 	tui_keys tree Enter   # "No summary"
 	tui_expect tree 60 "tree navigation forked a new session" || return 1
+	if pane_logical tree | grep -qF "Navigated to selected point"; then return 1; fi
 	tui_wait_idle tree 60 || return 1
 	# child context cuts before round 2; the editor is prefilled with the
 	# selected user message text, so TREE-TWO shows up in the editor only
@@ -1317,9 +1355,12 @@ s_tree() {
 	tui_keys tree "Reply with only the TREE- markers you have seen in this conversation, comma separated, and end your reply with the word DONE-B."; sleep 1; tui_keys tree Enter
 	tui_expect2 tree 150 "DONE-B" || return 1
 	tui_wait_idle tree 150 || return 1
+	# whole-pane assertion AFTER the probe: child B cuts before round 2, so
+	# TREE-TWO/TREE-THREE must not appear anywhere on screen (the editor was
+	# cleared of the prefill before the probe was sent)
+	if pane_logical tree | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
 	reply_line="$(pane_logical tree | grep -F "DONE-B" | tail -1)"
 	printf '%s' "$reply_line" | grep -F "TREE-ONE" >/dev/null || return 1
-	if printf '%s' "$reply_line" | grep -qE "TREE-TWO|TREE-THREE"; then return 1; fi
 	check_fork_sidecar "$LAB_REAL" before || return 1
 
 	# --- subcase C: Esc in the tree selector cancels and stays in the session ---
@@ -1330,6 +1371,9 @@ s_tree() {
 	tui_keys tree Escape; sleep 2
 	if [ "$(pane tree | grep -cF 'tree navigation forked')" != "$before_esc" ]; then return 1; fi
 	tui_expect tree 20 "TREE-ONE" || return 1   # still in child B's transcript
+	# stderr must stay clean across all three subcases: no extension errors,
+	# no stale-context leaks, no error lines from the navigation flow
+	if grep -Eq 'Extension "|stale|[Ee]rror' "$LAB/tree.err" 2>/dev/null; then return 1; fi
 	return 0
 }
 
@@ -1382,19 +1426,19 @@ imagepaste_clip_backup() {
 	return 0
 }
 
-# imagepaste_clip_restore <dir> — put the saved flavors back (PNG preferred),
-# or leave an empty clipboard empty. The backup files are kept: the gate's
-# probe path and s_imagepaste's final cleanup delete them explicitly when
-# done with them.
+# imagepaste_clip_restore <dir> — put the saved flavors back (PNG preferred).
+# Returns non-zero when the restore failed so the caller can keep the backup.
+# An originally-empty clipboard is left empty: writing "" would leave a
+# zero-length string flavor behind, which the gate would then treat as
+# "other content" and SKIP the next run.
 imagepaste_clip_restore() {
-	local dir="$1"
+	local dir="$1" rc=0
 	if [ -s "$dir/clipboard.png" ]; then
-		osascript -e "set the clipboard to (read (POSIX file \"$dir/clipboard.png\") as «class PNGf»)" >/dev/null 2>&1 || true
+		osascript -e "set the clipboard to (read (POSIX file \"$dir/clipboard.png\") as «class PNGf»)" >/dev/null 2>&1 || rc=1
 	elif [ -s "$dir/clipboard-text.txt" ]; then
-		pbcopy <"$dir/clipboard-text.txt" 2>/dev/null || true
-	else
-		osascript -e 'set the clipboard to ""' >/dev/null 2>&1 || true
+		pbcopy <"$dir/clipboard-text.txt" 2>/dev/null || rc=1
 	fi
+	return "$rc"
 }
 
 # imagepaste_gate <dir> — decide whether imagepaste may run; prints a SKIP
@@ -1420,7 +1464,9 @@ end try' 2>/dev/null)"
 		return
 	fi
 	local eligible=0
-	if [ -n "${E2E_CLIPBOARD:-}" ]; then
+	if [ "${E2E_CLIPBOARD:-}" = "1" ]; then
+		# Only the exact value "1" is an explicit opt-in to overwrite the
+		# clipboard; any other value (including 0) must NOT enable the scenario.
 		eligible=1
 	elif [ "$info" = "EMPTY" ]; then
 		eligible=1
@@ -1439,18 +1485,24 @@ end try' 2>/dev/null)"
 	# Eligible: prove the pasteboard really carries data (a headless desktop
 	# may answer plain osascript but fail the data calls), then put the saved
 	# content back. The probe never sees other user content: the clipboard is
-	# empty or holds the fixture bytes here.
-	imagepaste_clip_backup "$dir"
+	# empty or holds the fixture bytes here. The backup lives in $CLIP_BACKUP_DIR
+	# (outside $E2E_ROOT) so an interrupt cannot destroy it; the marker file
+	# tells cleanup this run actually wrote the clipboard.
+	imagepaste_clip_backup "$CLIP_BACKUP_DIR"
+	touch "$CLIP_WROTE_MARKER"
 	osascript -e 'set the clipboard to "E2E-CLIP-PROBE-7734"' >/dev/null 2>&1 || true
 	if [ "$(pbpaste 2>/dev/null)" != "E2E-CLIP-PROBE-7734" ]; then
-		imagepaste_clip_restore "$dir"
-		rm -f "$dir/clipboard.png" "$dir/clipboard-text.txt"
+		if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+			rm -f "$CLIP_WROTE_MARKER"
+		fi
 		echo "system clipboard is not writable/readable"
 		return
 	fi
 	# probe done; put the saved content back and keep the backup files for
 	# s_imagepaste's final restore
-	imagepaste_clip_restore "$dir"
+	if ! imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		echo "WARNING: probe restore failed; cleanup will retry from $CLIP_BACKUP_DIR"
+	fi
 	return
 }
 
@@ -1464,16 +1516,26 @@ s_imagepaste() {
 	# path into the editor; the model answers in a fixed ANSWER=<bg>,<shape>
 	# format so assertions never depend on wrapping or whole-screen counting.
 	# imagepaste_gate already saved the pre-existing clipboard flavors in
-	# $LAB/ipaste-clip: restore them and delete the pasted temp files no
+	# $CLIP_BACKUP_DIR: restore them and delete the pasted temp files no
 	# matter how the body ends.
 	local rc=0
-	mkdir -p "$LAB/ipaste-clip"
 	if ! s_imagepaste_body; then rc=1; fi
-	imagepaste_clip_restore "$LAB/ipaste-clip"
-	rm -f "$LAB/ipaste-clip/clipboard.png" "$LAB/ipaste-clip/clipboard-text.txt"
+	if imagepaste_clip_restore "$CLIP_BACKUP_DIR"; then
+		rm -f "$CLIP_WROTE_MARKER"
+	else
+		echo "WARNING: clipboard restore failed; backup kept at $CLIP_BACKUP_DIR (cleanup will retry)"
+	fi
 	if [ -s "$LAB/ipaste-tempfiles.txt" ]; then
+		local os_tmpdir
+		os_tmpdir="$(node -e 'process.stdout.write(require("os").tmpdir())')"
 		while IFS= read -r f; do
-			[ -n "$f" ] && rm -f "$f"
+			# Only delete paths under the system temp dir, never anything the
+			# screen text may have tricked us into collecting.
+			[ -n "$f" ] || continue
+			case "$f" in
+				"$os_tmpdir"/*) rm -f "$f" ;;
+				*) echo "skip deleting non-temp path: $f" ;;
+			esac
 		done <"$LAB/ipaste-tempfiles.txt"
 	fi
 	return $rc
@@ -1503,13 +1565,18 @@ s_imagepaste_body() {
 	osascript -e "set the clipboard to (read (POSIX file \"$IMAGE_FIXTURE\") as «class PNGf»)" >/dev/null 2>&1 || return 1
 	tui_keys ipaste "请看这张图："; sleep 1
 	tui_keys ipaste C-v
-	tui_expect ipaste 20 'pi-clipboard-[0-9a-f-]+\.png' || return 1
-	collect_ipaste_paths ipaste
-	local pasted2
-	pasted2="$(pane_logical ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | tail -1)"
+	# The second path is inserted asynchronously; the first paste's path is
+	# still on screen, so poll until a NEW path appears (or bail on timeout).
+	local pasted2="" pwaited=0
+	while [ "$pwaited" -lt 20 ]; do
+		pasted2="$(pane_logical ipaste | grep -oE '/[^[:space:]]*pi-clipboard-[0-9a-f-]+\.png' | tail -1)"
+		[ -n "$pasted2" ] && [ "$pasted2" != "$pasted" ] && break
+		sleep 1; pwaited=$((pwaited + 1))
+	done
 	[ -n "$pasted2" ] || return 1
 	[ "$pasted2" != "$pasted" ] || return 1
 	[ -f "$pasted2" ] || return 1
+	collect_ipaste_paths ipaste
 	tui_keys ipaste " 只回复两行：第一行格式为 ANSWER=<背景颜色英文小写>,<中心形状英文小写>，第二行只有 TAIL2-OK"; sleep 1; tui_keys ipaste Enter
 	tui_expect2 ipaste 150 "TAIL2-OK" || return 1
 	tui_wait_idle ipaste 120 || return 1
@@ -1588,8 +1655,7 @@ want clone && scenario clone s_clone cln
 want switchregress && scenario switchregress s_switchregress swr
 want tree && scenario tree s_tree tree
 if want imagepaste; then
-	mkdir -p "$LAB/ipaste-clip"
-	ipaste_skip="$(imagepaste_gate "$LAB/ipaste-clip")"
+	ipaste_skip="$(imagepaste_gate "$CLIP_BACKUP_DIR")"
 	if [ -n "$ipaste_skip" ]; then
 		skip_scenario imagepaste "$ipaste_skip"
 	else

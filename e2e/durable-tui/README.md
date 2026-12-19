@@ -18,6 +18,7 @@ E2E_ENTRY=packages/coding-agent/dist/bundle/durable-tui.js e2e/durable-tui/run.s
 - `E2E_SWITCH_MODEL`（默认 `glm-5.4`）：`mswitch` 场景 `/model` 切换的目标模型（需该 provider 可用且支持 thinking 的模型）
 - `E2E_ENTRY`：覆盖入口（相对仓库根或绝对路径）。默认跑源码入口 `packages/coding-agent/src/experimental/durable-tui/main.ts`（走 source-resolver）；指向 `packages/coding-agent/dist/bundle/durable-tui.js` 或解包后的 `pi-durable-tui` 可跑 release 产物
 - `DEEPSEEK_API_KEY`：兼容旧用法（可选；默认走 `~/.pi/agent/auth.json` 共享凭据）
+- `E2E_CLIPBOARD`：仅当值**严格等于 `1`** 时 imagepaste 才允许占用并改写系统剪贴板（任何其他值——包括 `0`——都不开启）。剪贴板为空或恰好是场景 fixture 时无需设置
 
 前置：
 
@@ -93,8 +94,8 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | fork | 两轮对话后 `/fork` 选第一条用户消息（Up + Enter，`before`）→ 新会话为空（第二轮暗号不可见、清空预填编辑器后第一轮也不可见），可继续对话；`/sessions` 列出父会话，子 sidecar `parent.position=before` |
 | clone | 两轮对话后 `/clone`（`at` 叶子）→ 新会话保留全部历史（两轮暗号可见）并可继续对话；sidecar `parent.position=at` |
 | switchregress | 切换会话回归：`/new` 后 `/sessions` 切回旧会话暗号可见，切完 `/extensions` 仍能打开清单（启动加载的扩展） |
-| tree | 三轮 TREE-ONE/TWO/THREE 对话后 `/tree` 选择器（小写文本过滤 + `›` 光标行定位，`Summarize branch?` 选 No summary）：A 选第 1 轮 assistant 回复 → `tree navigation forked a new session` 提示、新会话上下文止于该回复（追问只答 TREE-ONE，TAIL 标记 DONE-A）、sidecar `parent.position=at`；`/sessions` 切回原会话（TREE-THREE 仍在）；B 选第 2 轮 user 消息 → 上下文不含该消息及之后、编辑器预填其原文、清空后追问含 TREE-ONE 不含 TREE-TWO/THREE（DONE-B）、sidecar `parent.position=before`；C 选择器里 Esc 取消：回到原会话、无新提示。断言用 `pane_logical`（相邻行拼接）抗折行，判定新回复靠模型回复末尾固定标记（DONE-A/DONE-B），不数整屏出现次数 |
-| imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型以固定格式 `ANSWER=<背景颜色英文小写>,<中心形状英文小写>` 回复（提示语用 ANSWER=blue,triangle 作示例占位，回显不可能满足断言）；再测先输入文字再 Ctrl+V、后接文字，路径插在光标处、第二个临时文件存在，第二轮以 ANSWER 行 + 固定尾部标记 TAIL2-OK 判定新回复（不数整屏出现次数）。**默认不跑**：仅当显式 `E2E_CLIPBOARD=1`、当前剪贴板为空、或剪贴板里恰好就是本场景的 `fixtures/imagepaste-redcircle.png`（PNGf 逐字节比较）时才运行；其余情况 SKIP（不覆盖用户剪贴板内容）。运行前会做剪贴板读写探针（写探针文本读回验证），结束时恢复备份的原剪贴板内容（文本 + PNG 两个 flavor，图文同存时以 PNG 为准）并按抓屏记录的路径删除本轮产生的 `pi-clipboard-*.png` 临时文件 |
+| tree | 三轮 TREE-ONE/TWO/THREE 对话后 `/tree` 选择器（小写文本过滤 + `›` 光标行定位，`Summarize branch?` 选 No summary）：A 选第 1 轮 assistant 回复 → `tree navigation forked a new session` 提示（且整屏无上游 `Navigated to selected point`）、新会话上下文止于该回复（探针发送后的整屏 pane 不含 TREE-TWO/TREE-THREE，DONE-A 回复行含 TREE-ONE）、sidecar `parent.position=at`；`/sessions` 切回原会话（TREE-THREE 仍在）；B 选第 2 轮 user 消息 → 上下文不含该消息及之后（清空预填后整屏 pane 不含 TREE-TWO/TREE-THREE）、编辑器预填其原文、追问 DONE-B 回复行含 TREE-ONE、sidecar `parent.position=before`；C 在子会话 B 里 `/tree` 打开选择器后 Esc 取消：留在子会话 B（forked 提示计数不变、TREE-ONE 仍可见）、无新提示。场景收尾校验 `tree.err` 无 `Extension "`/stale/error 行 |
+| imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型以固定格式 `ANSWER=<背景颜色英文小写>,<中心形状英文小写>` 回复（提示语用 ANSWER=blue,triangle 作示例占位，回显不可能满足断言）；再测先输入文字再 Ctrl+V、后接文字，轮询等待第二个临时路径（≠ 第一个路径）出现且两个临时文件都存在，第二轮以 ANSWER 行 + 固定尾部标记 TAIL2-OK 判定新回复。**默认不跑**：仅当显式 `E2E_CLIPBOARD=1`（值严格等于 1）、当前剪贴板为空、或剪贴板里恰好就是本场景的 `fixtures/imagepaste-redcircle.png`（PNGf 逐字节比较）时才运行；其余情况 SKIP（不覆盖用户剪贴板内容）。运行前会做剪贴板读写探针（写探针文本读回验证），结束时恢复备份的原剪贴板内容（只保留纯文本与 PNG 两个 flavor，图文同存时以 PNG 为准；其它 flavor 不保留；原剪贴板为空时保持为空），并按抓屏记录的路径删除本轮产生的 `pi-clipboard-*.png` 临时文件（仅删 os.tmpdir() 下的路径）。剪贴板备份存在套件临时根之外的独立目录：中断（Ctrl-C/SIGTERM）也会先恢复剪贴板再清理，恢复失败时保留备份并打印路径 |
 
 `defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。`rpc` 依赖 `fixtures/rpc-driver.mjs`（node 子进程驱动，无 tmux 依赖，纯对话级断言，无 SKIP 分支）。
 
