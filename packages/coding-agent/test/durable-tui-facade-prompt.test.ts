@@ -1088,6 +1088,57 @@ describe("durable-tui facade prompt: idle preparation and preflight", () => {
 		expect(submitted).toEqual([]);
 	});
 
+	// Review P2: idle steer/followUp start a run when claimed, so the model/auth
+	// preflight must reject at admission — not after the caller (RPC steer /
+	// follow_up) already saw success.
+	test("idle steer rejects with the no-model guidance at admission", async () => {
+		const { session, runner, beforeStart, submitted, target } = await setupFacade();
+		target.model = undefined;
+
+		await expect(session.steer("hello")).rejects.toThrow(/No model selected\./);
+
+		expect(beforeStart.triggers).toEqual([]);
+		expect(runner.emitBeforeAgentStart).not.toHaveBeenCalled();
+		expect(submitted).toEqual([]);
+	});
+
+	test("idle followUp rejects with the no-model guidance at admission", async () => {
+		const { session, runner, beforeStart, submitted, target } = await setupFacade();
+		target.model = undefined;
+
+		await expect(session.followUp("hello")).rejects.toThrow(/No model selected\./);
+
+		expect(beforeStart.triggers).toEqual([]);
+		expect(runner.emitBeforeAgentStart).not.toHaveBeenCalled();
+		expect(submitted).toEqual([]);
+	});
+
+	test("busy steer without a model still queues at admission without the preflight", async () => {
+		const { session, root, submitted, target, pushView } = await setupFacade();
+		target.model = undefined;
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(async (draft: SubmissionDraft) => {
+			submitted.push(draft);
+			return {
+				id: "sub-busy",
+				wait: vi.fn(() => never),
+				status: vi.fn(),
+				abort: vi.fn(async () => "aborted" as const),
+			} as unknown as Submission;
+		});
+		pushView({
+			conversation: { id: "conv-1" },
+			entries: [],
+			docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+		});
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+
+		await expect(session.steer("busy steer")).resolves.toBe("queued");
+
+		expect(submitted.map((draft) => (draft as { type: string; whenBusy?: string }).whenBusy)).toEqual(["steer"]);
+		expect(submitted.every((draft) => (draft as { type: string }).type === "input")).toBe(true);
+	});
+
 	test("reports orphaned injected context when a before_agent_start write fails midway", async () => {
 		const { session, runner, beforeStart, root, submitted } = await setupFacade();
 		beforeStart.messages = [

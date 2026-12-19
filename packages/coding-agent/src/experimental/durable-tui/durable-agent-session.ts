@@ -1396,6 +1396,11 @@ export async function createDurableTuiSession(
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
+							// Mirror prompt(): a claimed idle steer starts a run, so the
+							// model/auth preflight must reject here — at admission — instead
+							// of admitting the input and failing after the caller saw
+							// success. Busy queueing never waits on this gate.
+							await assertModelAndAuth();
 							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
@@ -1476,6 +1481,11 @@ export async function createDurableTuiSession(
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
+							// Mirror prompt(): a claimed idle followUp starts a run, so the
+							// model/auth preflight must reject here — at admission — instead
+							// of admitting the input and failing after the caller saw
+							// success. Busy queueing never waits on this gate.
+							await assertModelAndAuth();
 							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
