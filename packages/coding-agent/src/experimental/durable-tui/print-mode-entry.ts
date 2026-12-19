@@ -19,6 +19,7 @@
 
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import chalk from "chalk";
 import { type Args, parseArgs } from "../../cli/args.ts";
 import { processFileArguments } from "../../cli/file-processor.ts";
 import { buildInitialMessage } from "../../cli/initial-message.ts";
@@ -72,6 +73,18 @@ export function resolveEntryDecision(entryArgs: DurableEntryArgs | null): Durabl
 	const flags = printEntryFlags(entryArgs.parsed, entryArgs.withExtensions);
 	if (entryArgs.kind === "rpc") return { path: "rpc", rpcArgs: entryArgs, flags };
 	return { path: "print", printArgs: entryArgs, flags };
+}
+
+/**
+ * Upstream main.ts rejects @file arguments for RPC mode before any boot;
+ * mirror the check here (same message and exit code) so the durable entry
+ * errors the same way instead of silently dropping the files. Print mode
+ * accepts @file content, so the guard is rpc-only.
+ */
+export function rejectRpcFileArgs(decision: DurableEntryDecision): void {
+	if (decision.path !== "rpc" || decision.rpcArgs.parsed.fileArgs.length === 0) return;
+	console.error(chalk.red("Error: @file arguments are not supported in RPC mode"));
+	process.exit(1);
 }
 
 /** Maps upstream parsed flags to the durable session's boot flags. */

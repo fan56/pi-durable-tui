@@ -40,6 +40,7 @@ import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
 	type DurableEntryFlags,
 	parsePrintArgs,
+	rejectRpcFileArgs,
 	resolveEntryDecision,
 	resolveSiblingExtensionPath,
 	runDurablePrintMode,
@@ -352,6 +353,8 @@ export async function main(): Promise<void> {
 	// (extension boot diagnostics, package installs) to stderr before anything
 	// runs. Upstream main.ts does the same before runtime creation.
 	if (entry.path !== "interactive") takeOverStdout();
+	// Upstream main.ts rejects @file arguments for RPC mode before any boot.
+	rejectRpcFileArgs(entry);
 	const cwd = realpathSync(process.cwd());
 	// Carry pre-rename sessions (durable-p1-sessions) over before anything reads
 	// the sessions root — --list, clean boots, and full-mode boots all attach.

@@ -41,12 +41,20 @@ export interface DurableRuntimeSeam {
 	 * are reported through the extension runner. When idle, mirrors the stable
 	 * prompt: resolves when the started run finishes. Admission errors reject.
 	 */
-	submitInput(input: {
-		text: string;
-		images?: readonly ImageContent[];
-		/** How a busy conversation queues the input; omitted behaves like the prompt override. */
-		whenBusy?: "steer" | "followUp";
-	}): Promise<void>;
+	submitInput(
+		input: {
+			text: string;
+			images?: readonly ImageContent[];
+			/** How a busy conversation queues the input; omitted behaves like the prompt override. */
+			whenBusy?: "steer" | "followUp";
+		},
+		/**
+		 * Fires once the input is admitted to the durable inbox (before the
+		 * started run settles, like the stable prompt's preflight hook); not
+		 * called when admission rejects.
+		 */
+		onAdmitted?: () => void,
+	): Promise<void>;
 
 	/** Display-only entry (not model context): appended immediately, even mid-run. */
 	submitWrite(entry: { kind: string; data?: JsonValue }): Promise<void>;

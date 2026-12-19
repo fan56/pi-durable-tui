@@ -1,9 +1,13 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { restoreStdout } from "../src/core/output-guard.ts";
 import {
 	parsePrintArgs,
 	printEntryFlags,
+	rejectRpcFileArgs,
 	resolveEntryDecision,
 	runDurableRpcMode,
 } from "../src/experimental/durable-tui/print-mode-entry.ts";
@@ -117,6 +121,73 @@ describe("parsePrintArgs rpc mode", () => {
 			withExtensions: false,
 			extraExtensions: [],
 		});
+	});
+
+	it("preserves @file arguments in the rpc parse for the entry guard", async () => {
+		const rpcArgs = await parsePrintArgs(["--mode", "rpc", "@photo.png"]);
+		expect(rpcArgs?.kind).toBe("rpc");
+		expect(rpcArgs?.parsed.fileArgs).toEqual(["photo.png"]);
+	});
+
+	it("keeps plain @ mentions in the message text instead of fileArgs", async () => {
+		const rpcArgs = await parsePrintArgs(["--mode", "rpc", "hello @bob not a file"]);
+		expect(rpcArgs?.kind).toBe("rpc");
+		expect(rpcArgs?.parsed.fileArgs).toEqual([]);
+		expect(rpcArgs?.parsed.messages).toEqual(["hello @bob not a file"]);
+	});
+});
+
+describe("rejectRpcFileArgs", () => {
+	it("exits 1 with the upstream message when rpc mode gets @file arguments", async () => {
+		const decision = resolveEntryDecision(await parsePrintArgs(["--mode", "rpc", "@photo.png"]));
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+			throw new Error(`exit:${code}`);
+		}) as never);
+
+		expect(() => rejectRpcFileArgs(decision)).toThrow("exit:1");
+		expect(exitSpy).toHaveBeenCalledWith(1);
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining("Error: @file arguments are not supported in RPC mode"),
+		);
+	});
+
+	it("keeps rpc mode running without @file arguments", async () => {
+		const decision = resolveEntryDecision(await parsePrintArgs(["--mode", "rpc"]));
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+		expect(() => rejectRpcFileArgs(decision)).not.toThrow();
+		expect(exitSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+	});
+
+	it("leaves print mode alone: @file content is accepted there", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-durable-tui-rpc-entry-"));
+		try {
+			const filePath = join(dir, "note.txt");
+			writeFileSync(filePath, "file body");
+			const decision = resolveEntryDecision(await parsePrintArgs(["-p", `@${filePath}`]));
+			expect(decision.path).toBe("print");
+			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+			const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+			expect(() => rejectRpcFileArgs(decision)).not.toThrow();
+			expect(exitSpy).not.toHaveBeenCalled();
+			expect(errorSpy).not.toHaveBeenCalled();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("does nothing for the interactive path", () => {
+		const decision = resolveEntryDecision(null);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+		expect(() => rejectRpcFileArgs(decision)).not.toThrow();
+		expect(exitSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
 	});
 });
 

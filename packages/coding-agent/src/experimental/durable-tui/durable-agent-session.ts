@@ -586,6 +586,43 @@ export async function createDurableTuiSession(
 				throw error;
 			}
 		};
+		/**
+		 * Submit input and resolve at admission, like the stable steer()/
+		 * followUp(): the started run settles in the background, and a late
+		 * settlement failure surfaces through the extension runner (the same
+		 * contract as busy-queued inputs). Admission errors reject to the caller.
+		 */
+		const submitInputUntilAdmitted = async (input: {
+			text: string;
+			images?: readonly ImageContent[];
+			whenBusy: "steer" | "followUp";
+		}): Promise<void> => {
+			let admitted = false;
+			let rejectAdmission!: (error: unknown) => void;
+			const admissionRejection = new Promise<never>((_resolve, reject) => {
+				rejectAdmission = reject;
+			});
+			let resolveAdmission!: () => void;
+			const admittedPromise = new Promise<void>((resolve) => {
+				resolveAdmission = () => {
+					admitted = true;
+					resolve();
+				};
+			});
+			const submitPromise = seam.submitInput(input, resolveAdmission);
+			void submitPromise.catch((error) => {
+				if (admitted) {
+					session.extensionRunner.emitError({
+						extensionPath: "<durable-tui>",
+						event: "input",
+						error: errorMessageOf(error),
+					});
+				} else {
+					rejectAdmission(error);
+				}
+			});
+			await Promise.race([admittedPromise, admissionRejection]);
+		};
 		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
 			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
 			const preflightResult = promptOptions?.preflightResult;
@@ -659,13 +696,19 @@ export async function createDurableTuiSession(
 				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
 				queuedDisposition = queuedByRace || runState.running || prep.queued;
 				try {
-					submitPromise = seam.submitInput({
-						text: expandedText,
-						...(images === undefined ? {} : { images }),
-						whenBusy: queuedByRace
-							? (promptOptions?.streamingBehavior ?? "steer")
-							: promptOptions?.streamingBehavior,
-					});
+					submitPromise = seam.submitInput(
+						{
+							text: expandedText,
+							...(images === undefined ? {} : { images }),
+							whenBusy: queuedByRace
+								? (promptOptions?.streamingBehavior ?? "steer")
+								: promptOptions?.streamingBehavior,
+						},
+						// Upstream fires the preflight hook while starting the run
+						// (agent-session _startRun's onStarted), not at run end; the
+						// seam fires at admission. A rejected admission never fires it.
+						() => preflightResult?.(queuedDisposition ? "queued" : "started"),
+					);
 					if (prep.claimed) preparationSubmissions++;
 				} finally {
 					prep.release();
@@ -673,7 +716,6 @@ export async function createDurableTuiSession(
 			};
 			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
 			await submitInputChecked(submitPromise, writtenInjection);
-			preflightResult?.(queuedDisposition ? "queued" : "started");
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.
@@ -1312,20 +1354,25 @@ export async function createDurableTuiSession(
 
 		const overrides: Record<string, unknown> = {
 			prompt: promptOverride,
-			steer: async (text: string): Promise<QueuedInputDisposition> => {
+			steer: async (
+				text: string,
+				images?: ImageContent[],
+				options?: { source?: InputSource },
+			): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
 				const handled = await runInputHandlers(
 					text,
-					undefined,
-					"interactive",
+					images,
+					options?.source ?? "interactive",
 					runState.running ? "steer" : undefined,
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
+				const forwardedImages = handled.images ?? images;
 				const queueNested = async (): Promise<QueuedInputDisposition> => {
 					await seam.queueNestedInput({
 						text: expandedText,
-						...(handled.images === undefined ? {} : { images: handled.images }),
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
 						whenBusy: "steer",
 					});
 					return "queued";
@@ -1335,7 +1382,7 @@ export async function createDurableTuiSession(
 					// Busy queueing never waits on the idle preparation gate.
 					const submitPromise = seam.submitInput({
 						text: expandedText,
-						...(handled.images === undefined ? {} : { images: handled.images }),
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
 						whenBusy: "steer",
 					});
 					await submitInputChecked(submitPromise, 0);
@@ -1344,11 +1391,12 @@ export async function createDurableTuiSession(
 				const prep = await acquireIdlePreparation();
 				if (prep.nested || prep.queued) return queueNested();
 				let writtenInjection = 0;
+				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
-							const outcome = await runBeforeStart("steer", expandedText, handled.images);
+							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1357,35 +1405,54 @@ export async function createDurableTuiSession(
 						prep.release();
 						throw error;
 					}
-					try {
-						submitPromise = seam.submitInput({
-							text: expandedText,
-							...(handled.images === undefined ? {} : { images: handled.images }),
-							whenBusy: "steer",
-						});
-						if (prep.claimed) preparationSubmissions++;
-					} finally {
-						prep.release();
+					const input = {
+						text: expandedText,
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
+						whenBusy: "steer" as const,
+					};
+					if (runState.running) {
+						// Raced into a live run: the busy path resolves at admission.
+						try {
+							submitPromise = seam.submitInput(input);
+							if (prep.claimed) preparationSubmissions++;
+						} finally {
+							prep.release();
+						}
+						return;
 					}
+					// True idle start: resolve at admission like the stable steer();
+					// the started run settles in the background.
+					admission = submitInputUntilAdmitted(input);
+					preparationSubmissions++;
+					prep.release();
 				};
 				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				if (admission !== undefined) {
+					await admission;
+					return "queued";
+				}
 				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
-			followUp: async (text: string): Promise<QueuedInputDisposition> => {
+			followUp: async (
+				text: string,
+				images?: ImageContent[],
+				options?: { source?: InputSource },
+			): Promise<QueuedInputDisposition> => {
 				await rejectQueuedExtensionCommand(text);
 				const handled = await runInputHandlers(
 					text,
-					undefined,
-					"interactive",
+					images,
+					options?.source ?? "interactive",
 					runState.running ? "followUp" : undefined,
 				);
 				if (handled === undefined) return "handled";
 				const expandedText = expandInputText(handled.text, true);
+				const forwardedImages = handled.images ?? images;
 				const queueNested = async (): Promise<QueuedInputDisposition> => {
 					await seam.queueNestedInput({
 						text: expandedText,
-						...(handled.images === undefined ? {} : { images: handled.images }),
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
 						whenBusy: "followUp",
 					});
 					return "queued";
@@ -1395,7 +1462,7 @@ export async function createDurableTuiSession(
 					// Busy queueing never waits on the idle preparation gate.
 					const submitPromise = seam.submitInput({
 						text: expandedText,
-						...(handled.images === undefined ? {} : { images: handled.images }),
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
 						whenBusy: "followUp",
 					});
 					await submitInputChecked(submitPromise, 0);
@@ -1404,11 +1471,12 @@ export async function createDurableTuiSession(
 				const prep = await acquireIdlePreparation();
 				if (prep.nested || prep.queued) return queueNested();
 				let writtenInjection = 0;
+				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
-							const outcome = await runBeforeStart("followUp", expandedText, handled.images);
+							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1417,18 +1485,32 @@ export async function createDurableTuiSession(
 						prep.release();
 						throw error;
 					}
-					try {
-						submitPromise = seam.submitInput({
-							text: expandedText,
-							...(handled.images === undefined ? {} : { images: handled.images }),
-							whenBusy: "followUp",
-						});
-						if (prep.claimed) preparationSubmissions++;
-					} finally {
-						prep.release();
+					const input = {
+						text: expandedText,
+						...(forwardedImages === undefined ? {} : { images: forwardedImages }),
+						whenBusy: "followUp" as const,
+					};
+					if (runState.running) {
+						// Raced into a live run: the busy path resolves at admission.
+						try {
+							submitPromise = seam.submitInput(input);
+							if (prep.claimed) preparationSubmissions++;
+						} finally {
+							prep.release();
+						}
+						return;
 					}
+					// True idle start: resolve at admission like the stable
+					// followUp(); the started run settles in the background.
+					admission = submitInputUntilAdmitted(input);
+					preparationSubmissions++;
+					prep.release();
 				};
 				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				if (admission !== undefined) {
+					await admission;
+					return "queued";
+				}
 				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
@@ -1898,6 +1980,7 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		behavior: "steer" | "followUp",
 		entry: InputEntry | undefined,
 		recordTitle: boolean,
+		onAdmitted?: () => void,
 	): Promise<void> => {
 		// The parent's queue display mirrors user input only: a custom-message
 		// entry is placed as a custom message and, like upstream sendCustomMessage,
@@ -1936,6 +2019,7 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		if (recordTitle) deps.recordTitle(text);
 		// Queued input returns at admission, like the stable steer()/followUp();
 		// durable settles it only when the run ends, and failures surface later.
+		onAdmitted?.();
 		const queued: QueuedInput = { text, submission, behavior, mirrored: !isCustomMessage };
 		deps.pendingQueuedInputs.push(queued);
 		watchQueuedSettlement(queued, submission);
@@ -1946,6 +2030,7 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		text: string,
 		entry: InputEntry | undefined,
 		recordTitle: boolean,
+		onAdmitted?: () => void,
 	): Promise<void> => {
 		const wasRunning = runState.running;
 		const previousAbortRequested = runState.abortRequested;
@@ -1972,6 +2057,10 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			throw error;
 		}
 		if (recordTitle) deps.recordTitle(text);
+		// The submission is admitted: the run starts from here, while the wait
+		// below stretches to the run's end. Admission-time observers (the
+		// prompt preflight hook) fire now, not at settlement.
+		onAdmitted?.();
 		let settledRun = false;
 		try {
 			const settled = await submission.wait(context);
@@ -2012,6 +2101,7 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 		text: string,
 		whenBusy: "steer" | "followUp" | undefined,
 		entry: InputEntry | undefined,
+		onAdmitted?: () => void,
 	): Promise<void> => {
 		if (runState.compacting) {
 			throw new Error(
@@ -2019,10 +2109,10 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 			);
 		}
 		if (runState.running) {
-			await queueInput(content, text, resolveWhenBusy(whenBusy), entry, true);
+			await queueInput(content, text, resolveWhenBusy(whenBusy), entry, true, onAdmitted);
 			return;
 		}
-		await submitIdle(content, text, entry, true);
+		await submitIdle(content, text, entry, true, onAdmitted);
 	};
 
 	const writeContextMessage = async (data: JsonObject, content: UserInput): Promise<number> => {
@@ -2042,8 +2132,14 @@ export function createRuntimeSeam(deps: DurableRuntimeSeamDeps): DurableFacadeSe
 	};
 
 	return {
-		async submitInput(input) {
-			await submitPreparedInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined);
+		async submitInput(input, onAdmitted) {
+			await submitPreparedInput(
+				buildInputContent(input.text, input.images),
+				input.text,
+				input.whenBusy,
+				undefined,
+				onAdmitted,
+			);
 		},
 		async queueNestedInput(input) {
 			await queueInput(buildInputContent(input.text, input.images), input.text, input.whenBusy, undefined, true);
