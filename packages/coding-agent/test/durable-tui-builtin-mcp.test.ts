@@ -117,6 +117,7 @@ class FakeAgentSession {
 	_tryExecuteExtensionCommand = vi.fn(async () => false);
 	_runInputHandlers = vi.fn(async (text: string) => ({ text, images: undefined }));
 	dispose = vi.fn(async () => undefined);
+	reload = vi.fn(async (_options?: { beforeSessionStart?: () => void | Promise<void> }) => undefined);
 	sessionManager = {
 		appendCustomEntry: vi.fn(() => "entry-1"),
 		getEntry: vi.fn(() => undefined),
@@ -182,7 +183,11 @@ function buildFacadeFixtures(): void {
 	h.sessionManager = { appendCompaction: vi.fn(() => "entry-1") };
 }
 
-async function createFacade(options: { noExtensions?: boolean; extraExtensions?: string[] }): Promise<void> {
+async function createFacade(options: {
+	noExtensions?: boolean;
+	extraExtensions?: string[];
+	builtinMcpCliPathGate?: boolean;
+}): Promise<void> {
 	const tui = await createDurableTuiSession({ cwd: h.location.cwd, ...options });
 	await tui.close();
 }
@@ -210,9 +215,13 @@ function lastServicesOptions(): {
 }
 
 describe("durable facade built-in MCP wiring", () => {
+	const defaultLocationCwd = "/tmp/pi-durable-tui-builtin-mcp-test/project";
 	beforeEach(() => {
 		h.servicesOptions.length = 0;
 		buildFacadeFixtures();
+	});
+	afterEach(() => {
+		h.location.cwd = defaultLocationCwd;
 	});
 
 	test("default boot passes the built-in mcp factory plus the fork's pending-sync factory, upstream discovery untouched", async () => {
@@ -255,6 +264,85 @@ describe("durable facade built-in MCP wiring", () => {
 		]);
 	});
 
+	test("filtered boot gate: the session cwd's settings leave builtin:mcp enabled, so it rides the CLI path", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-durable-gate-cwd-"));
+		try {
+			h.location.cwd = join(root, "project");
+			await createFacade({ builtinMcpCliPathGate: true });
+			const options = lastServicesOptions();
+			expect(options.resourceLoaderOptions?.additionalExtensionPaths).toEqual(["builtin:mcp"]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("filtered boot gate: a -builtin:mcp in the session cwd's project settings drops the CLI path", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-durable-gate-off-"));
+		try {
+			const cwd = join(root, "project");
+			mkdirSync(join(cwd, ".pi"), { recursive: true });
+			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+			h.location.cwd = cwd;
+			await createFacade({ builtinMcpCliPathGate: true });
+			const options = lastServicesOptions();
+			expect(options.resourceLoaderOptions?.additionalExtensionPaths).toBeUndefined();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("filtered boot gate: two sessions in the same process decide independently per their own cwd (P2-4)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-durable-gate-two-"));
+		try {
+			const enabledCwd = join(root, "enabled");
+			const disabledCwd = join(root, "disabled");
+			mkdirSync(join(disabledCwd, ".pi"), { recursive: true });
+			writeFileSync(join(disabledCwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+			h.location.cwd = enabledCwd;
+			await createFacade({ builtinMcpCliPathGate: true });
+			// Fresh facade fixtures: the headless contract binds once per session.
+			buildFacadeFixtures();
+			h.location.cwd = disabledCwd;
+			await createFacade({ builtinMcpCliPathGate: true });
+			const first = h.servicesOptions.at(-2) as { resourceLoaderOptions?: { additionalExtensionPaths?: string[] } };
+			const second = h.servicesOptions.at(-1) as { resourceLoaderOptions?: { additionalExtensionPaths?: string[] } };
+			expect(first.resourceLoaderOptions?.additionalExtensionPaths).toEqual(["builtin:mcp"]);
+			expect(second.resourceLoaderOptions?.additionalExtensionPaths).toBeUndefined();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("filtered boot gate: /reload re-decides the CLI path from the current settings (P2-4)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-durable-gate-reload-"));
+		try {
+			const cwd = join(root, "project");
+			mkdirSync(join(cwd, ".pi"), { recursive: true });
+			const settingsPath = join(cwd, ".pi", "settings.json");
+			writeFileSync(settingsPath, JSON.stringify({ extensions: ["-builtin:mcp"] }));
+			h.location.cwd = cwd;
+			// Simulate a loader whose CLI path list still carries builtin:mcp from
+			// an earlier state (the real loader is mocked away here); the reload
+			// override must resync it from the current settings before reloading.
+			const loaderPaths = ["builtin:mcp", "/tmp/kept-ext"];
+			(h.services as { resourceLoader: unknown }).resourceLoader = { additionalExtensionPaths: loaderPaths };
+			const tui = await createDurableTuiSession({ cwd, builtinMcpCliPathGate: true });
+			const session = tui.session as unknown as { reload: (options?: unknown) => Promise<void> };
+			await session.reload();
+			expect(loaderPaths).toEqual(["/tmp/kept-ext"]);
+			// The reload reaches the raw session.
+			const fakeSession = h.session as unknown as { reload: ReturnType<typeof vi.fn> };
+			expect(fakeSession.reload).toHaveBeenCalledTimes(1);
+			// Settings flip back on: the next reload restores the CLI path, first.
+			writeFileSync(settingsPath, JSON.stringify({ extensions: ["+builtin:mcp"] }));
+			await session.reload();
+			expect(loaderPaths).toEqual(["builtin:mcp", "/tmp/kept-ext"]);
+			await tui.close();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("the tool bridge reads the pending-namespace holder snapshot (A-WP5b)", async () => {
 		await createFacade({});
 		const bridgeOptions = vi.mocked(createStableToolBridge).mock.calls.at(-1)?.[0];
@@ -288,12 +376,20 @@ describe("built-in MCP settings gate", () => {
 		expect(isBuiltinMcpEnabledBySettings(["-builtin:mcp"], ["!other", "+builtin:mcp"])).toBe(true);
 	});
 
-	test("filtered-boot decision only fires for the default mode with upstream discovery skipped and settings enabled", () => {
-		expect(shouldLoadBuiltInMcpViaCliPath("enabled", true, true)).toBe(true);
-		expect(shouldLoadBuiltInMcpViaCliPath("enabled", true, false)).toBe(false);
-		expect(shouldLoadBuiltInMcpViaCliPath("none", true, true)).toBe(false);
-		expect(shouldLoadBuiltInMcpViaCliPath("all", false, true)).toBe(false);
-		expect(shouldLoadBuiltInMcpViaCliPath("enabled", false, true)).toBe(false);
+	test("the per-session CLI-path gate reads the current settings for the given cwd (P2-4)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-durable-gate-helper-"));
+		try {
+			const agentDir = join(root, "agent");
+			const enabledCwd = join(root, "enabled");
+			const disabledCwd = join(root, "disabled");
+			mkdirSync(agentDir, { recursive: true });
+			mkdirSync(join(disabledCwd, ".pi"), { recursive: true });
+			writeFileSync(join(disabledCwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+			expect(await shouldLoadBuiltInMcpViaCliPath(enabledCwd, agentDir)).toBe(true);
+			expect(await shouldLoadBuiltInMcpViaCliPath(disabledCwd, agentDir)).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	test("reads extension patterns from global and project settings", async () => {

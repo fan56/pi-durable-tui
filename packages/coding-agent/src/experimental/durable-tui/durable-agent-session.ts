@@ -44,6 +44,7 @@ import { AgentDoc, ConversationBusy, Harness } from "@earendil-works/pi-durable"
 import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
+import { getAgentDir } from "../../config.ts";
 import type {
 	AgentSession,
 	ModelCycleResult,
@@ -84,6 +85,7 @@ import {
 } from "./discovery-tools.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
+import { BUILTIN_MCP_PATH, shouldLoadBuiltInMcpViaCliPath } from "./extension-picker.ts";
 import {
 	configureHarnessHttp,
 	createCodingRegistry,
@@ -188,6 +190,14 @@ export interface DurableTuiSessionOptions {
 	model?: { provider?: string; model: string };
 	/** Skip loading user/project extensions entirely (stable --no-extensions). */
 	noExtensions?: boolean;
+	/**
+	 * Filtered boot submode only (default mode plus a non-empty disabled list, set
+	 * by main()): the built-in MCP extension rides a CLI path, so its presence is
+	 * decided here per session — this session's cwd and the *current* settings,
+	 * like upstream discovery re-reading on every resource-loader rebuild (P2-4).
+	 * User --no-extensions keeps upstream semantics and never sets this.
+	 */
+	builtinMcpCliPathGate?: boolean;
 	/** Extra extension paths to load (stable -e), on top of the defaults. */
 	extraExtensions?: string[];
 	/** CLI --system-prompt: replaces the discovered SYSTEM.md for this session (upstream loader option). */
@@ -235,6 +245,13 @@ export async function createDurableTuiSession(
 	let harnessClose: (() => Promise<void>) | undefined;
 	let envsCleanup: (() => Promise<void>) | undefined;
 	try {
+		// Filtered boot submode (P2-4): decide the builtin:mcp CLI path HERE, per
+		// session — this location's cwd and the settings as they are right now.
+		// Upstream discovery re-reads settings on every resource-loader rebuild,
+		// so a boot-time answer (the old main() gate) froze the boot cwd's
+		// settings for every later switch to another project.
+		const loadBuiltinMcpViaCliPath =
+			options.builtinMcpCliPathGate === true && (await shouldLoadBuiltInMcpViaCliPath(location.cwd, getAgentDir()));
 		// Pending-namespace sync (ticket 020 A-WP5b): the holder sits between the
 		// inline factory (built here, constructed by the loader inside the
 		// services below) and the tool bridge (created further down). The bridge
@@ -252,15 +269,20 @@ export async function createDurableTuiSession(
 		// resource loader turns the factory into `builtin:mcp`, which package
 		// resolution enables unless settings exclude it (-builtin:mcp) and
 		// --no-extensions skips entirely (upstream resource-loader semantics).
+		// Under the filtered boot submode (builtinMcpCliPathGate) it additionally
+		// rides a CLI path — those bypass the settings gate, so the gate above
+		// already applied this cwd's settings; reload re-decides (see below).
 		// The fork's own pending-sync factory rides the same pass (non-builtin:
 		// `<inline:...>`, loaded unconditionally, also under --no-extensions).
+		const cliExtensionPaths = [
+			...(loadBuiltinMcpViaCliPath ? [BUILTIN_MCP_PATH] : []),
+			...(options.extraExtensions ?? []),
+		];
 		const services = await createAgentSessionServices({
 			cwd: location.cwd,
 			resourceLoaderOptions: {
 				...(options.noExtensions ? { noExtensions: true } : {}),
-				...(options.extraExtensions === undefined || options.extraExtensions.length === 0
-					? {}
-					: { additionalExtensionPaths: options.extraExtensions }),
+				...(cliExtensionPaths.length === 0 ? {} : { additionalExtensionPaths: cliExtensionPaths }),
 				extensionFactories: [...durableBuiltInExtensionFactories, pendingNamespaceFactory],
 				// CLI --system-prompt / --append-system-prompt, the same loader options
 				// upstream main.ts passes; the loader's getSystemPrompt() /
@@ -2223,6 +2245,30 @@ export async function createDurableTuiSession(
 				}
 				loader.additionalExtensionPaths.push(...paths);
 			},
+			// Filtered boot submode (P2-4): /reload re-resolves
+			// additionalExtensionPaths but a CLI path's presence would stay frozen
+			// at facade creation, while upstream discovery re-reads settings on
+			// every reload. Resync the builtin:mcp CLI path from the *current*
+			// settings before handing the reload to the raw session.
+			...(options.builtinMcpCliPathGate === true
+				? {
+						reload: async (reloadOptions?: Parameters<AgentSession["reload"]>[0]): Promise<unknown> => {
+							const loader = services.resourceLoader as unknown as {
+								additionalExtensionPaths?: string[];
+							};
+							if (Array.isArray(loader.additionalExtensionPaths)) {
+								const enabled = await shouldLoadBuiltInMcpViaCliPath(location.cwd, getAgentDir());
+								const withoutBuiltin = loader.additionalExtensionPaths.filter(
+									(path) => path !== BUILTIN_MCP_PATH,
+								);
+								loader.additionalExtensionPaths.length = 0;
+								if (enabled) loader.additionalExtensionPaths.push(BUILTIN_MCP_PATH);
+								loader.additionalExtensionPaths.push(...withoutBuiltin);
+							}
+							return session.reload(reloadOptions);
+						},
+					}
+				: {}),
 			dispose: (): void => {
 				session.dispose();
 				void closeDurable().catch((error) => console.error("[durable-tui] close failed:", error));

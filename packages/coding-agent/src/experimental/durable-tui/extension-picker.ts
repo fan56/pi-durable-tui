@@ -29,7 +29,6 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { minimatch } from "minimatch";
 import { CONFIG_DIR_NAME, getAgentDir } from "../../config.ts";
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
-import type { ExtensionBootMode } from "./extensions-manager.ts";
 
 /** Filesystem operations used by the picker; tests inject fakes. */
 export interface ExtensionPickerFs {
@@ -377,13 +376,18 @@ export function isBuiltinMcpEnabledBySettings(
 	);
 }
 
-/** Whether filtered boot must carry `builtin:mcp` on a CLI path: only in the default mode with a non-empty disabled list, and only when settings leave it enabled. */
-export function shouldLoadBuiltInMcpViaCliPath(
-	extensionMode: ExtensionBootMode,
-	skipUpstreamExtensions: boolean,
-	settingsEnabled: boolean,
-): boolean {
-	return extensionMode === "enabled" && skipUpstreamExtensions && settingsEnabled;
+/**
+ * Whether a filtered-boot session must carry `builtin:mcp` on a CLI path: the
+ * session's *current* settings, read for this cwd. Upstream discovery re-reads
+ * settings on every resource-loader rebuild, so the decision has to be made per
+ * session (P2-4) — a boot-time answer would freeze the boot cwd's settings for
+ * every later switch. The boot-mode facts (default mode with upstream discovery
+ * skipped) are the caller's: main() collapses them into the facade's
+ * `builtinMcpCliPathGate` flag, which only the filtered boot submode sets.
+ */
+export async function shouldLoadBuiltInMcpViaCliPath(cwd: string, agentDir: string = getAgentDir()): Promise<boolean> {
+	const patterns = await readBuiltinMcpSettingsPatterns(cwd, agentDir);
+	return isBuiltinMcpEnabledBySettings(patterns.global, patterns.project);
 }
 
 /** Reads the settings `extensions` patterns the boot-time builtin gate checks (global agent settings + project `.pi/settings.json`; missing files yield empty lists). */

@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
-import { getAgentDir, VERSION } from "../../config.ts";
+import { VERSION } from "../../config.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
 import { takeOverStdout } from "../../core/output-guard.ts";
 import type { FullscreenExitOutput } from "../../core/settings-manager.ts";
@@ -36,14 +36,7 @@ import { InteractiveMode, type InteractiveModeOptions } from "../../modes/intera
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
-import {
-	isBuiltinMcpEnabledBySettings,
-	loadEnabledPackages,
-	readBuiltinMcpSettingsPatterns,
-	readGlobalPackages,
-	resolveExtensionBootPlan,
-	shouldLoadBuiltInMcpViaCliPath,
-} from "./extension-picker.ts";
+import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
 	createFatalSwitchTeardownFinisher,
@@ -481,19 +474,13 @@ export async function main(): Promise<void> {
 	// built-in MCP extension must still load here — the manifest's disabled list
 	// manages settings packages only, never built-ins — so it rides on the CLI
 	// path mechanism, the same route upstream uses for `-e builtin:<name>`
-	// (which always enables), but only when settings leave it enabled (the same
-	// `-builtin:mcp` check upstream discovery applies). A user's explicit
-	// --no-extensions keeps upstream semantics: no built-in extensions at all.
-	const builtinMcpSettingsEnabled = await (async () => {
-		if (extensionMode !== "enabled" || !skipUpstreamExtensions) return false;
-		const patterns = await readBuiltinMcpSettingsPatterns(cwd, getAgentDir());
-		return isBuiltinMcpEnabledBySettings(patterns.global, patterns.project);
-	})();
-	const loadBuiltInMcpViaCliPath = shouldLoadBuiltInMcpViaCliPath(
-		extensionMode,
-		skipUpstreamExtensions,
-		builtinMcpSettingsEnabled,
-	);
+	// (which always enables). Because a CLI path bypasses the settings gate, the
+	// gate itself is evaluated per session inside createDurableTuiSession (the
+	// same `-builtin:mcp` check upstream discovery applies, re-read per session
+	// cwd and per current settings — P2-4): only the boot-mode facts live here.
+	// A user's explicit --no-extensions keeps upstream semantics: no built-in
+	// extensions at all.
+	const builtinMcpCliPathGate = extensionMode === "enabled" && skipUpstreamExtensions;
 
 	// Switch-host base options are reused for every later switch; cwd and the
 	// per-switch fields (sessionId, importPlan, seedAgent, sidecar,
@@ -505,6 +492,10 @@ export async function main(): Promise<void> {
 		// Only a filtered boot set asks upstream to skip settings packages; the
 		// default with nothing disabled and --with-extensions leave it on.
 		...(skipUpstreamExtensions ? { noExtensions: true } : {}),
+		// Only the filtered boot submode evaluates the builtin:mcp settings gate
+		// per session (see above); default/all boots leave upstream discovery in
+		// charge and --no-extensions loads no built-ins at all.
+		...(builtinMcpCliPathGate ? { builtinMcpCliPathGate: true } : {}),
 		// CLI system prompt flags, the same loader options upstream main.ts passes.
 		...(bootFlags.systemPrompt === undefined ? {} : { systemPrompt: bootFlags.systemPrompt }),
 		...(bootFlags.appendSystemPrompt.length === 0 ? {} : { appendSystemPrompt: bootFlags.appendSystemPrompt }),
@@ -517,7 +508,6 @@ export async function main(): Promise<void> {
 		// as sibling .js. Try the sibling of the running file first, then both
 		// extensions, so one build artifact serves both layouts.
 		extraExtensions: [
-			...(loadBuiltInMcpViaCliPath ? ["builtin:mcp"] : []),
 			...bootFlags.extraExtensions,
 			...packageBootSources,
 			resolveSiblingExtension("./sessions-extension"),
