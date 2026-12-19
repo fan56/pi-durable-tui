@@ -80,7 +80,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | extnpm | `/extensions` 清单出现 npm 包两行：`[x] awesome-pi-themes`、`[x] pi-orchestrator` |
 | extpick | 默认无清单全启用（stderr N loaded, 0 skipped）→ `/extensions` 清单 N+完成+取消 = N+2 行、`[x] pi-powerline-footer` → 取消勾选保存 schema 2 `{disabled:[...]}` 禁用清单（仅下次启动生效，不触发 reload） |
 | extboot | 默认启动读取 extpick 的禁用清单：stderr 为 `extensions: N-1 loaded, 1 skipped`，被禁用的 powerline footer 不加载 |
-| hiddenmsg | 探针扩展 `before_agent_start` 返回 display:false 隐藏消息：模型能引用其末词（隐藏上下文可见），界面 pane 不出现 `PROBE-CTX` 文本 |
+| hiddenmsg | 探针扩展 `before_agent_start` 返回 display:false 隐藏消息：模型能引用其末词（隐藏上下文可见），界面 pane 不出现渲染的自定义消息标签 `[e2e-probe-hidden-PROBE-CTX]`。标记放在 customType 上（模型不可见，thinking 复述备注文本不会误触发），备注正文本身不含标记 |
 | toolresult | 探针扩展收到 `tool_result`（marker 记录 toolName=bash、isError=false）且 pane 出现 ✓ bash 审计行；`context_with_system` 事件也到达 |
 | skill | 项目 `.pi/skills/e2e-probe-skill` 经 `/skill:e2e-probe-skill` 展开，模型回复 skill 正文记号 SKILL-TOKEN-5f3a |
 | print | `-p "Reply with exactly PRINT-OK"` 一次性模式：退出码 0 且 stdout 含 PRINT-OK |

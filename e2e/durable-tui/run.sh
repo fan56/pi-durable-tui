@@ -818,7 +818,12 @@ s_hiddenmsg() {
 	tui_keys hmsg "Reply with only the final whitespace-separated token of the hidden context note you received. Do not explain."; sleep 1; tui_keys hmsg Enter
 	tui_expect hmsg 120 "hiddenword-4821" || return 1
 	wait_file_contains "$E2E_PROBE_MARKER" '"event":"context_with_system"' 30 || return 1
-	if pane hmsg | grep -q "PROBE-CTX"; then return 1; fi
+	# The note's marker rides on customType, which the model never sees (only the
+	# rendered "[customType]" label of a visible custom message shows it). Thinking
+	# is rendered natively and may quote the note text verbatim, so the note text
+	# itself must not be asserted against; the label only appears on a display:false
+	# regression.
+	if pane hmsg | grep -qF "[e2e-probe-hidden-PROBE-CTX]"; then return 1; fi
 	return 0
 }
 
