@@ -100,8 +100,12 @@ export function createMainRuntimeFactory(input: MainRuntimeFactoryInput): Create
 			await current.close();
 		},
 		discardCreated: async (facade) => {
+			// WP4b: delete a created directory while its lock is still held, then close.
+			if (facade.discardAndClose !== undefined) {
+				await facade.discardAndClose();
+				return;
+			}
 			await facade.close();
-			// WP4b: delete the directory only when this facade created it.
 			await facade.discardCreated?.();
 		},
 	});

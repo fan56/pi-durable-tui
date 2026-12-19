@@ -302,16 +302,25 @@ export function createRuntimeFactory(deps: SessionSwitchHostDeps): CreateAgentSe
 			return toRuntimeResult(facade, diagnostics);
 		} catch (error) {
 			if (created !== undefined) {
-				try {
-					await created.close();
-				} catch (closeError) {
-					console.error("[durable-tui] closing failed switch facade failed:", closeError);
-				}
 				if (createdNewDirectory) {
 					try {
-						await deps.discardCreated?.(created, createdCwd ?? normalizeSessionCwd(options.cwd));
+						const cwd = createdCwd ?? normalizeSessionCwd(options.cwd);
+						if (deps.discardCreated !== undefined) {
+							await deps.discardCreated(created, cwd);
+						} else if (created.discardAndClose !== undefined) {
+							await created.discardAndClose();
+						} else {
+							await created.close();
+							await created.discardCreated?.();
+						}
 					} catch (discardError) {
 						console.error("[durable-tui] discarding created session failed:", discardError);
+					}
+				} else {
+					try {
+						await created.close();
+					} catch (closeError) {
+						console.error("[durable-tui] closing failed switch facade failed:", closeError);
 					}
 				}
 				created = undefined;

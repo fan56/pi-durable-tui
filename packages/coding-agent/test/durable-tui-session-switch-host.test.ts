@@ -263,6 +263,23 @@ describe("durable-tui session switch host", () => {
 		expect(onLocationChange).toHaveBeenCalledWith(ID_B);
 	});
 
+	test("discards a newly created facade through discardAndClose when a post-create step fails", async () => {
+		const seamInfo = makeSeam();
+		const discardAndClose = vi.fn(async () => {});
+		const nextFacade = { ...makeFacade({ locationId: ID_B, cwd: STARTUP_CWD }), discardAndClose };
+		const create = vi.fn(async (_options: DurableTuiSessionFacadeOptions) => nextFacade);
+		const onLocationChange = vi.fn(() => {
+			throw new Error("location failed");
+		});
+		const deps = makeDeps(seamInfo, { createDurableTuiSession: create, onLocationChange });
+		const factory = createRuntimeFactory(deps);
+
+		await expect(factory(makeRuntimeOptions({ cwd: STARTUP_CWD }))).rejects.toThrow("location failed");
+
+		expect(discardAndClose).toHaveBeenCalledTimes(1);
+		expect(nextFacade.close).not.toHaveBeenCalled();
+	});
+
 	test("discards a token whose target path does not match and follows the original branch", async () => {
 		const { previous } = makePrevious({ locationId: ID_A, cwd: EFFECTIVE_CWD });
 		const seamInfo = makeSeam({ current: previous });

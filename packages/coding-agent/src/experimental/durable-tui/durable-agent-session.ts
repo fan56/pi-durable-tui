@@ -154,6 +154,8 @@ export interface DurableTuiSession {
 	close(): Promise<void>;
 	/** Delete this facade's directory when this facade created it (WP4b). */
 	discardCreated?(): Promise<void>;
+	/** Delete a created directory while the lock is held, then close (WP4b). */
+	discardAndClose?(): Promise<void>;
 }
 
 /** One queued input plus the submission handle that can withdraw it and its queue mirror linkage. */
@@ -1682,7 +1684,7 @@ export async function createDurableTuiSession(
 			extensionRuntime.setActiveTools = (toolNames) => proxy.setActiveToolsByName(toolNames);
 		}
 
-		function closeDurable(): Promise<void> {
+		function closeDurable(discard = false): Promise<void> {
 			if (closePromise !== undefined) return closePromise;
 			closed = true;
 			closePromise = (async () => {
@@ -1696,6 +1698,15 @@ export async function createDurableTuiSession(
 						await step();
 					} catch (error) {
 						console.error(`[durable-tui] close step ${label} failed:`, error);
+					}
+				}
+				if (discard && location.created) {
+					// Remove the directory while the lock still excludes other
+					// processes, so no concurrent `-c` can attach to it.
+					try {
+						await discardCreatedLocation(location);
+					} catch (error) {
+						console.error("[durable-tui] discarding created session failed:", error);
 					}
 				}
 				// Only a failed lock release leaves the directory unusable for
@@ -1729,10 +1740,11 @@ export async function createDurableTuiSession(
 				};
 			},
 			throwingRuntimeFactory,
-			close: closeDurable,
+			close: () => closeDurable(),
 			discardCreated: async (): Promise<void> => {
 				await discardCreatedLocation(location);
 			},
+			discardAndClose: (): Promise<void> => closeDurable(true),
 		};
 	} catch (error) {
 		// Best-effort teardown: a later step may have failed after the harness opened.

@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -975,6 +984,38 @@ describe("durable-tui facade close and failed creation cleanup", () => {
 
 		await expect(created.close()).rejects.toThrow("release boom");
 		expect(location.release).toHaveBeenCalledTimes(1);
+	});
+
+	test("discardAndClose removes the created directory before releasing the lock", async () => {
+		const agentDir = process.env.PI_CODING_AGENT_DIR;
+		if (agentDir === undefined) throw new Error("expected PI_CODING_AGENT_DIR");
+		h.realLocation = false;
+		const partitionDir = join(agentDir, "experimental", "durable-tui-sessions", "0123456789abcdef01234567");
+		const directory = join(partitionDir, SESSION_ID_A);
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(join(directory, "session.sqlite"), "", "utf8");
+		const lockDir = `${directory}.lock`;
+		mkdirSync(lockDir);
+		const location = makeLocation(partitionDir, SESSION_ID_A, true);
+		let directoryExistedAtRelease: boolean | undefined;
+		let lockExistedAtRelease: boolean | undefined;
+		location.release = vi.fn(async () => {
+			directoryExistedAtRelease = existsSync(directory);
+			lockExistedAtRelease = existsSync(lockDir);
+			rmSync(lockDir, { recursive: true, force: true });
+		});
+		const created = await openFacade(location);
+		createdSessions.pop();
+		const harness = h.harness as { close: ReturnType<typeof vi.fn> };
+
+		await created.discardAndClose?.();
+
+		expect(harness.close).toHaveBeenCalledTimes(1);
+		expect(directoryExistedAtRelease).toBe(false);
+		expect(lockExistedAtRelease).toBe(true);
+		expect(location.release).toHaveBeenCalledTimes(1);
+		expect(existsSync(directory)).toBe(false);
+		expect(existsSync(lockDir)).toBe(false);
 	});
 
 	test("a post-create failure removes the new directory and frees it for recreation", async () => {
