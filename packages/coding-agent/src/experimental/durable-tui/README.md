@@ -64,7 +64,7 @@ orphan locks are healed when the factory acquires the lock.
 | `headless-session.ts` | the externally-driven headless session contract: the single typed place reaching AgentSession private seams (ticket 009 resolution 7) |
 | `harness-setup.ts` | durable Harness wiring: coding registry, execution envs, model/settings resolution (moved from the removed upstream experimental durable dir) |
 | `event-adapter.ts` | durable `AgentEvent` → pi-agent-core `AgentEvent`; folds streamed deltas, buffers tool output, normalizes string user content, drops positional system messages |
-| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified |
+| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified. Exposure mapping (ticket 020 `exposure-mapping.ts`): `model-only` → `callers: ["model"]`，`codemode` → `callers: ["tools"]` + namespace，`deferred` → `deferred: true` + namespace（命名空间按 D-5a：description 缺省补空串、aliases 丢弃）——前三者精确、无提示；发现工具（durable `codemode` / `tool_search`，门面已装，经 `discoveryToolsAvailable` 传入）不可用时 codemode / deferred 回退为 direct 降级镜像并打一条 stderr 提示；`hidden` 不镜像 |
 | `transcript-rebuild.ts` | durable active entries → `SessionManager` entry chain, so `--continue` renders history |
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
