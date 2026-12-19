@@ -43,6 +43,11 @@ export default function (pi) {
 			const entry = {
 				event: "context_with_system",
 				system: head === undefined ? null : contentText(head.content),
+				// Durable carries the rendered prompt as `sections` (content stays "");
+				// record both so the probe shows wherever the text lives.
+				sections: head !== undefined && head.sections !== null && typeof head.sections === "object"
+					? head.sections
+					: null,
 				toolsAdded: Array.isArray(head?.toolsAdded)
 					? head.toolsAdded.map((tool) => String(tool?.name ?? tool))
 					: null,
