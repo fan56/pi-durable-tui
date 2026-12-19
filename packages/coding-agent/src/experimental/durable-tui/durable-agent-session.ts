@@ -465,25 +465,36 @@ export async function createDurableTuiSession(
 		// idle-preparation gate installs overrides, so at most one is live and this single
 		// token mirrors the holder's single entry.
 		let systemPromptOverrideToken: SystemPromptOverrideToken | undefined;
-		/** Rule 1: after `runBeforeAgentStart` returns and before any of its messages are written, key the run's override. */
-		const applySystemPromptOverride = (outcome: BeforeAgentStartOutcome | undefined): void => {
-			if (outcome?.systemPrompt === undefined) return;
+		/**
+		 * Rule 1: after `runBeforeAgentStart` returns and before any of its messages are written,
+		 * key the run's override. Returns the token that keys this installation so the
+		 * preparation can later clear exactly it (rule 3's queued-turn and pre-start-failure
+		 * paths); `undefined` when no override was installed.
+		 */
+		const applySystemPromptOverride = (
+			outcome: BeforeAgentStartOutcome | undefined,
+		): SystemPromptOverrideToken | undefined => {
+			if (outcome?.systemPrompt === undefined) return undefined;
 			const token: SystemPromptOverrideToken = {};
 			systemPromptOverrideToken = token;
 			systemPromptOverride.set(token, outcome.systemPrompt);
+			return token;
 		};
 		/**
-		 * Clear the override keyed to `token` (default: the live one). Used by rule 3 (the input
-		 * turned into a queued follow-up), pre-start submission failures, abort, and the run's
-		 * own settle — each clears only its own key, so a stale settle with an outdated token is
-		 * a no-op against a newer run's override.
+		 * Clear the override keyed to `token`; `undefined` clears nothing. Preparation-scoped
+		 * cleanup (the input turned into a queued follow-up, pre-start failure) passes the token
+		 * its own apply returned — never a default — so a queued input can never drop the LIVE
+		 * run's override (ticket 020 §4.2 rule 3: only the preparation's own override is
+		 * discarded; the live run keeps its until its own settle, rule 2).
 		 */
-		const discardSystemPromptOverride = (
-			token: SystemPromptOverrideToken | undefined = systemPromptOverrideToken,
-		): void => {
+		const discardSystemPromptOverride = (token: SystemPromptOverrideToken | undefined): void => {
 			if (token === undefined) return;
 			if (systemPromptOverrideToken === token) systemPromptOverrideToken = undefined;
 			systemPromptOverride.clear(token);
+		};
+		/** Run-end cleanup (the latest run's settle, abort): clear whichever override is live now. */
+		const discardLiveSystemPromptOverride = (): void => {
+			discardSystemPromptOverride(systemPromptOverrideToken);
 		};
 		const pendingQueuedInputs: QueuedInput[] = [];
 		/** Visible custom messages already written to the session; their durable echo must not replay. */
@@ -824,6 +835,11 @@ export async function createDurableTuiSession(
 			let writtenInjection = 0;
 			let submitPromise: Promise<void> = Promise.resolve();
 			let queuedDisposition = false;
+			// This preparation's own override token (rule 1). The queued-turn and
+			// pre-start-failure cleanups below clear exactly this token and never a
+			// default: a preparation that installed nothing (claimed === false) must not
+			// drop the live run's override (ticket 020 §4.2 rule 3).
+			let ownOverrideToken: SystemPromptOverrideToken | undefined;
 			const prepareAndSubmit = async (): Promise<void> => {
 				try {
 					if (prep.claimed) {
@@ -832,7 +848,7 @@ export async function createDurableTuiSession(
 						const outcome = await runBeforeStart("prompt", expandedText, images);
 						// Ticket 020 §4.2 rule 1: install before the messages are written; rule 3
 						// discards it again below when this input turns out to be queued.
-						applySystemPromptOverride(outcome);
+						ownOverrideToken = applySystemPromptOverride(outcome);
 						if (outcome !== undefined && outcome.messages.length > 0) {
 							writtenInjection = await writeBeforeStartMessages(outcome.messages);
 						}
@@ -848,9 +864,9 @@ export async function createDurableTuiSession(
 				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
 				queuedDisposition = queuedByRace || runState.running || prep.queued;
 				// Rule 3: the input rides a live run instead of starting its own, so it must
-				// not leave this preparation's override behind (the queued follow-up starts
-				// its run without a before_agent_start pass and uses the plain prompt).
-				if (queuedDisposition) discardSystemPromptOverride();
+				// not leave this preparation's own override behind. The live run's override
+				// (keyed to a different token) stays until that run's own settle (rule 2).
+				if (queuedDisposition) discardSystemPromptOverride(ownOverrideToken);
 				try {
 					submitPromise = seam.submitInput(
 						{
@@ -875,9 +891,9 @@ export async function createDurableTuiSession(
 				await submitInputChecked(submitPromise, writtenInjection);
 			} catch (error) {
 				// Pre-start failure (write failure, rejected admission, run that never
-				// started): drop this preparation's own override; a later run's override
-				// is keyed to a different token and stays untouched.
-				discardSystemPromptOverride();
+				// started): drop this preparation's own override only; a later run's
+				// override is keyed to a different token and stays untouched.
+				discardSystemPromptOverride(ownOverrideToken);
 				throw error;
 			}
 		};
@@ -1339,16 +1355,17 @@ export async function createDurableTuiSession(
 		let viewHasLiveRun = false;
 
 		/**
-		 * Settle the current run. `overrideToken` narrows which override this settle may drop:
-		 * the watch chain settles the latest run and passes the live token, while a stale
-		 * continuation settle passes the token captured when the continuation started, so a
-		 * newer run's override (keyed to a different token) can never be dropped here
-		 * (ticket 020 §4.2 rule 2). Runs without any override have no token and clear nothing.
+		 * Settle the current run. `clearOverride` decides which override this settle may drop:
+		 * the watch chain settles the latest run and clears whichever override is live (the
+		 * default), while a stale continuation settle clears only the token captured when the
+		 * continuation started — so an old chain's late settle can never drop a newer run's
+		 * override, and a chain that never had an override clears nothing
+		 * (ticket 020 §4.2 rule 2).
 		 */
-		const settleRun = async (overrideToken?: SystemPromptOverrideToken): Promise<void> => {
+		const settleRun = async (clearOverride: () => void = discardLiveSystemPromptOverride): Promise<void> => {
 			// Synchronous, before any await: a new run's preparation can only start once
 			// `running` is false below, and by then this settle's clear has already run.
-			discardSystemPromptOverride(overrideToken);
+			clearOverride();
 			runState.running = false;
 			consecutiveContinuations = 0;
 			continuationPending = false;
@@ -1363,9 +1380,12 @@ export async function createDurableTuiSession(
 		// that ends `nothing_to_answer` may never surface a terminal view.
 		const trackContinuationSubmission = (submission: Submission): void => {
 			pendingContinuationSubmission = submission;
-			// The continuation belongs to the run that requested it: pin the override token
-			// now, so this settle clears exactly that run's override even when the settle is
-			// processed late, after a newer run already installed its own.
+			// The continuation belongs to the run that requested it: pin the live override
+			// token now, so this settle clears exactly that run's override even when the
+			// settle is processed late, after a newer run already installed its own. When no
+			// override is live (nothing was installed, or the chain had none), the pin is
+			// undefined and this settle clears nothing — it must not fall back to whatever
+			// override is live by then (ticket 020 §4.2 rule 2).
 			const continuationOverrideToken = systemPromptOverrideToken;
 			void Promise.resolve()
 				.then(() => submission.wait(context))
@@ -1383,7 +1403,7 @@ export async function createDurableTuiSession(
 							if (reason !== "aborted") {
 								reportBoundaryError(`agent_before_settle continuation ended unanswered: ${reason}`);
 							}
-							await settleRun(continuationOverrideToken);
+							await settleRun(() => discardSystemPromptOverride(continuationOverrideToken));
 						}
 					},
 					(error) => {
@@ -1633,12 +1653,16 @@ export async function createDurableTuiSession(
 				let writtenInjection = 0;
 				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
+				// This preparation's own override token (rule 1); the race and pre-start
+				// failure cleanups clear exactly it and never a default, so they cannot drop
+				// the live run's override (ticket 020 §4.2 rule 3).
+				let ownOverrideToken: SystemPromptOverrideToken | undefined;
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
 							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
 							// Ticket 020 §4.2 rule 1: install before the messages are written.
-							applySystemPromptOverride(outcome);
+							ownOverrideToken = applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1654,8 +1678,8 @@ export async function createDurableTuiSession(
 					};
 					if (runState.running) {
 						// Raced into a live run: the busy path resolves at admission. Rule 3:
-						// drop this preparation's override, the input rides the live run.
-						discardSystemPromptOverride();
+						// drop this preparation's OWN override, the input rides the live run.
+						discardSystemPromptOverride(ownOverrideToken);
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1679,7 +1703,7 @@ export async function createDurableTuiSession(
 					await submitInputChecked(submitPromise, writtenInjection);
 				} catch (error) {
 					// Pre-start failure: drop this preparation's own override.
-					discardSystemPromptOverride();
+					discardSystemPromptOverride(ownOverrideToken);
 					throw error;
 				}
 				return "queued";
@@ -1723,12 +1747,16 @@ export async function createDurableTuiSession(
 				let writtenInjection = 0;
 				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
+				// This preparation's own override token (rule 1); the race and pre-start
+				// failure cleanups clear exactly it and never a default, so they cannot drop
+				// the live run's override (ticket 020 §4.2 rule 3).
+				let ownOverrideToken: SystemPromptOverrideToken | undefined;
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
 							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
 							// Ticket 020 §4.2 rule 1: install before the messages are written.
-							applySystemPromptOverride(outcome);
+							ownOverrideToken = applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1744,8 +1772,8 @@ export async function createDurableTuiSession(
 					};
 					if (runState.running) {
 						// Raced into a live run: the busy path resolves at admission. Rule 3:
-						// drop this preparation's override, the input rides the live run.
-						discardSystemPromptOverride();
+						// drop this preparation's OWN override, the input rides the live run.
+						discardSystemPromptOverride(ownOverrideToken);
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1769,7 +1797,7 @@ export async function createDurableTuiSession(
 					await submitInputChecked(submitPromise, writtenInjection);
 				} catch (error) {
 					// Pre-start failure: drop this preparation's own override.
-					discardSystemPromptOverride();
+					discardSystemPromptOverride(ownOverrideToken);
 					throw error;
 				}
 				return "queued";
@@ -1781,7 +1809,7 @@ export async function createDurableTuiSession(
 				// covers an abort that lands before the run starts (the submission settles
 				// without any agent_end, so the settle path would never fire). A later
 				// settle's clear is a no-op against an already-dropped token.
-				discardSystemPromptOverride();
+				discardLiveSystemPromptOverride();
 				await root.abort(context);
 			},
 			abortCompaction: (): void => {
