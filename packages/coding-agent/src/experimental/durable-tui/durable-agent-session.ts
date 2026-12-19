@@ -73,6 +73,7 @@ import { type CompactionEntry, type FileEntry, type SessionEntry, SessionManager
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { sleep } from "../../utils/sleep.ts";
+import { createBridgePromptExtension } from "./bridge-prompt.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
 import {
@@ -83,6 +84,7 @@ import {
 	findInitialAgentModel,
 } from "./harness-setup.ts";
 import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-session.ts";
+import type { SystemPromptSources } from "./prompt.ts";
 import {
 	type BeforeAgentStartMessage,
 	expandPromptTemplate,
@@ -213,8 +215,27 @@ export async function createDurableTuiSession(
 		const envs = new ExecutionEnvs(location.cwd);
 		envsCleanup = () => envs.cleanup(context);
 		configureHarnessHttp(services.settingsManager);
+		// One sources object for every prompt consumer (ticket 020 A-WP2c):
+		// `pi-prompt` and the bridge-prompt extension must render from the same
+		// inputs, so this exact object goes to both. Getters read per render:
+		// SYSTEM.md / APPEND_SYSTEM.md live in the resource loader (upstream
+		// `_rebuildSystemPrompt()` joins the APPEND paragraphs with "\n\n"),
+		// and the model follows /model switches because it is read off the
+		// stable session at render time (`target` is set further down).
+		const systemPromptSources: SystemPromptSources = {
+			getSystemPrompt: () => services.resourceLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => {
+				const paragraphs = services.resourceLoader.getAppendSystemPrompt();
+				return paragraphs.length > 0 ? paragraphs.join("\n\n") : undefined;
+			},
+			getModel: () => {
+				const model = target?.model;
+				return model === undefined ? undefined : { id: model.id, name: model.name, provider: model.provider };
+			},
+		};
 		const registry = createCodingRegistry(services.settingsManager, location.cwd, {
 			contextEventsRunner: () => target?.extensionRunner,
+			systemPromptSources,
 		});
 		registry.install(Subagent);
 		const harness: Harness = await Harness.open(
@@ -320,6 +341,21 @@ export async function createDurableTuiSession(
 		});
 		target = created.session;
 		const session = target;
+		// Bridged tools' promptSnippet / promptGuidelines reach the system prompt
+		// (ticket 020 A-WP2b). The STABLE session goes in, not the proxy: the
+		// proxy's getToolDefinition override returns durable ToolRegistrations
+		// without those fields, so a proxy here would silently strip every
+		// bridged snippet. settings / fallbackCwd / sources are the exact objects
+		// createCodingRegistry gave createPiPrompt, so the wrapped `tools` and
+		// `rules` sections render from the same inputs as the unwrapped ones.
+		registry.install(
+			createBridgePromptExtension({
+				session,
+				settings: services.settingsManager,
+				fallbackCwd: location.cwd,
+				sources: systemPromptSources,
+			}),
+		);
 		const internals: HeadlessSessionContract = bindHeadlessInternals(target);
 		setCurrentTuiSessionId(location.id);
 		await writeInitialMeta(location, location.created ? options.sidecar : undefined);

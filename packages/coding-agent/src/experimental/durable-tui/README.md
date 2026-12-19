@@ -84,6 +84,7 @@ orphan locks are healed when the factory acquires the lock.
 | `activity-panel.ts` | v0.7: the activity panel — one viewport above the editor alternating live model thinking (🧠) and live tool output (🔧 + elapsed), auto-hiding on settle; ships always-on with the entry |
 | `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions`; `resolveExtensionBootPlan` decides upstream discovery vs. explicit enabled paths |
 | `prompt.ts` | durable prompt extension: system prompt sections and context files (moved from the removed upstream experimental durable dir) |
+| `bridge-prompt.ts` | 票 020 A2：包装 `pi-prompt` 的 `tools` 与 `rules` 两段，把桥接工具的 `promptSnippet` / `promptGuidelines` 带进系统提示。已知耦合：`wrapSection` 完全接管 `tools` / `rules` 两个 key，第三方扩展若也提供同名 section，其内容会被静默覆盖（票 020 §8 登记） |
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
 | `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
