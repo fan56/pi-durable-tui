@@ -1,6 +1,6 @@
 # durable-tui e2e
 
-tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。44 个场景。
+tmux 驱动真 TUI 的端到端验收套件：起真进程、走真模型（默认 `zai-coding-cn/glm-5.3-flash`）、按场景按键注入 + 屏幕/stderr 断言。50 个场景。
 
 ## 跑法
 
@@ -53,7 +53,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | 场景 | 断言 |
 |---|---|
 | boot | 干净基础版启动（`-ne`）、footer 显示配置模型（默认 glm-5.3-flash）、一问一答 |
-| tool | bash 工具调用渲染 + 输出回传 |
+| tool | bash 工具调用行（🔧/✓ bash）+ 回复含 `uuidgen` 输出形状的 UUID（8-4-4-4-12 十六进制、不区分大小写）：命令在工具内部计算，输出不可预知，模型无法跳过 bash 抄答案 |
 | mcp | 内置 MCP 服务器连接（无 deferred 警告）、模型直调 `mcp__echo-test__add(17,26)`=43 |
 | mcpcmd | `/mcp` 命令派发到扩展（面板显示 connected），且不泄漏给模型当 prompt |
 | compact | 模型输出结束记号 `FERRYEND22`（prompt 中逐字母拼写，不依赖 prompt 回显）、回合结束后手动 `/compact` 摘要条目渲染（Compacted from N tokens）、二连触发 Already compacted |
@@ -95,7 +95,13 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | clone | 两轮对话后 `/clone`（`at` 叶子）→ 新会话保留全部历史（两轮暗号可见）并可继续对话；sidecar `parent.position=at` |
 | switchregress | 切换会话回归：`/new` 后 `/sessions` 切回旧会话暗号可见，切完 `/extensions` 仍能打开清单（启动加载的扩展） |
 | tree | 三轮 TREE-ONE/TWO/THREE 对话后 `/tree` 选择器（小写文本过滤 + `›` 光标行定位，`Summarize branch?` 选 No summary）：A 选第 1 轮 assistant 回复 → `tree navigation forked a new session` 提示（且整屏无上游 `Navigated to selected point`）、新会话上下文止于该回复（探针发送后的整屏 pane 不含 TREE-TWO/TREE-THREE，DONE-A 回复行含 TREE-ONE）、sidecar `parent.position=at`；`/sessions` 切回原会话（TREE-THREE 仍在）；B 选第 2 轮 user 消息 → 上下文不含该消息及之后（清空预填后整屏 pane 不含 TREE-TWO/TREE-THREE）、编辑器预填其原文、追问 DONE-B 回复行含 TREE-ONE、sidecar `parent.position=before`；C 在子会话 B 里 `/tree` 打开选择器后 Esc 取消：留在子会话 B（forked 提示计数不变、TREE-ONE 仍可见）、无新提示。场景收尾校验 `tree.err` 无 `Extension "`/stale/error 行 |
-| imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型以固定格式 `ANSWER=<背景颜色英文小写>,<中心形状英文小写>` 回复（提示语用 ANSWER=blue,triangle 作示例占位，回显不可能满足断言）；再测先输入文字再 Ctrl+V、后接文字，轮询等待第二个临时路径（≠ 第一个路径）出现且两个临时文件都存在，第二轮以 ANSWER 行 + 固定尾部标记 TAIL2-OK 判定新回复。**默认不跑**：仅当显式 `E2E_CLIPBOARD=1`（值严格等于 1）、当前剪贴板为空、或剪贴板里恰好就是本场景的 `fixtures/imagepaste-redcircle.png`（PNGf 逐字节比较）时才运行；其余情况 SKIP（不覆盖用户剪贴板内容）。运行前会做剪贴板读写探针（写探针文本读回验证），结束时恢复备份的原剪贴板内容（只保留纯文本与 PNG 两个 flavor，图文同存时以 PNG 为准；其它 flavor 不保留；原剪贴板为空时保持为空），并按抓屏记录的路径删除本轮产生的 `pi-clipboard-*.png` 临时文件（仅删 os.tmpdir() 下的路径）。剪贴板备份存在套件临时根之外的独立目录：中断（Ctrl-C/SIGTERM）也会先恢复剪贴板再清理，恢复失败时保留备份并打印路径 |
+| mcpdefault | 默认启动（不带 `-ne`、不带 `-e`）+ 项目 mcp.json（exposure: direct）：内置 MCP 扩展自动加载，模型直调 `mcp__echo-test__echo` 且输出 `echo: mcpdefault-e2e` 回传；stderr 无 `degraded mapping` 降级提示；对照：同配置加 `--no-extensions` 启动后 pane 无任何 echo-test |
+| codemode | mcp.json exposure: codemode、默认启动：pane 无上游 `cannot be called` 警告、stderr 无 `degraded mapping`；模型经 codemode 脚本调用 secret 工具（活动行出现 `🔧/✓ codemode`）并以服务器端暗号 `GRIMOIRE-VIII-QUARTZ-8157` 作答；整屏无 `mcp__echo-test__secret` 直接工具调用行 |
+| deferred | mcp.json exposure: deferred、默认启动：pane 无 `cannot be called`、stderr 无 `degraded mapping`；模型先经 `tool_search` 找到工具（活动行出现 `🔧/✓ tool_search`）再直调 `mcp__echo-test__add(17,26)` 得 43 |
+| promptoverride | 探针扩展（`-e`）在 `before_agent_start` 返回 `systemPrompt`（环境变量 `E2E_PROBE_SYSTEM_PROMPT` 注入，要求每条回复以 `OVERRIDE-DONE-7731` 结尾）：bash 工具调用成功（`✓ bash` + 输出回传）、回复末行以该标记结束；第二轮提问仅验证会话可继续（不断言内容）；`/quit` 后用 node:sqlite 只读打开最新会话的 session.sqlite 断言转录 entries 里没有覆盖文本（参照 id `E2E-SYSOVERRIDE-9271` 不落库） |
+| pcodemode | print 模式（`-p`）+ mcp.json exposure: codemode：一次性进程内 codemode 脚本调 secret 成功，stdout 含暗号 `GRIMOIRE-VIII-QUARTZ-8157`，无 `cannot be called`、stderr 无 `degraded mapping` |
+| ppromptov | print 模式（`-p`）+ 探针扩展 systemPrompt 覆盖：bash 输出 `PROMPTOV-PRINT-4411` 回传，stdout 末行以 `OVERRIDE-DONE-7731` 结束，stdout 不含覆盖文本参照 id | |
+| imagepaste | Ctrl+V 粘贴系统剪贴板图片：原生剪贴板模块读出 PNG 写入临时文件，编辑器出现 `pi-clipboard-<uuid>.png` 路径，发送后模型以固定格式 `ANSWER=<背景颜色英文小写>,<中心形状英文小写>` 回复（提示语用 ANSWER=blue,triangle 作示例占位，回显不可能满足断言）；再测先输入文字再 Ctrl+V、后接文字，轮询等待第二个临时路径（≠ 第一个路径）出现且两个临时文件都存在，第二轮以 ANSWER 行 + 固定尾部标记 TAIL2-OK 判定新回复。**默认不跑**：仅当显式 `E2E_CLIPBOARD=1`（值严格等于 1）、当前剪贴板为空、或剪贴板里恰好就是本场景的 `fixtures/imagepaste-redcircle.png`（PNGf 逐字节比较）时才运行；其余情况 SKIP（不覆盖用户剪贴板内容）。运行前会做剪贴板读写探针（写探针文本读回验证），结束时恢复备份的原剪贴板内容（只保留纯文本与 PNG 两个 flavor，图文同存时以 PNG 为准；其它 flavor 不保留；原剪贴板为空时恢复为空——用 NSPasteboard clearContents 真正清空 pasteboard，不写入任何 flavor），并按抓屏记录的路径删除本轮产生的 `pi-clipboard-*.png` 临时文件（仅删 os.tmpdir() 下的路径）。剪贴板备份存在套件临时根之外的独立目录：中断（Ctrl-C/SIGTERM）也会先恢复剪贴板再清理，恢复失败时保留备份并打印路径 |
 
 `defaultload`/`extnpm`/`extpick`/`extboot` 依赖全局 settings.json 的 `packages`（容器默认不挂载全局 settings，自动 SKIP）。`extboot` 依赖同一轮里 `extpick` 先写出禁用清单（单独跑 `extboot` 会 SKIP）。`hiddenmsg`/`toolresult` 依赖 `fixtures/probe-extension.ts`（`-e` 注入）。`rpc` 依赖 `fixtures/rpc-driver.mjs`（node 子进程驱动，无 tmux 依赖，纯对话级断言，无 SKIP 分支）。
 
@@ -114,4 +120,4 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 - `/model <id>` 直接输入精确模型 id（Escape 关补全后 Enter）；provider 模型列表或可用性变化时用 `E2E_SWITCH_MODEL` 覆盖
 - 思考档位断言依赖默认模型的 `thinkingLevelMap`（zai-coding-cn/glm-5.3-flash：low/high/max；起始 off 被 clamp 到 low）；换模型需同步核对 `packages/ai/src/providers/data/` 或 `~/.pi/agent/models-store.json`
 - 默认启动（不带 `-ne`）会加载真实全局扩展包，某些包会在 pane 打印主题碰撞等警告；扩展场景断言只匹配目标行与 stderr 计数
-- `imagepaste` 默认不跑，满足任一条件才运行：显式 `E2E_CLIPBOARD=1`；剪贴板为空；剪贴板里恰好是本场景 fixture（PNGf 逐字节比较）。运行会短暂占用剪贴板：gate 先备份文本 + PNG flavor 并做一次写探针（写探针文本读回验证，真正检测剪贴板可读写，而非只探测 osascript 存活），场景结束时恢复备份（图文同存时以 PNG 为准）并删除本轮产生的 `pi-clipboard-*.png` 临时文件（路径从抓屏结果收集）。剪贴板不可读/不可写/存有其他内容时 SKIP，不计 FAIL
+- `imagepaste` 默认不跑，满足任一条件才运行：显式 `E2E_CLIPBOARD=1`；剪贴板为空；剪贴板里恰好是本场景 fixture（PNGf 逐字节比较）。运行会短暂占用剪贴板：gate 先备份文本 + PNG flavor 并做一次写探针（写探针文本读回验证，真正检测剪贴板可读写，而非只探测 osascript 存活），场景结束时恢复备份（图文同存时以 PNG 为准；原剪贴板为空时恢复为空——clearContents 清空 pasteboard）并删除本轮产生的 `pi-clipboard-*.png` 临时文件（路径从抓屏结果收集）。剪贴板不可读/不可写/存有其他内容时 SKIP，不计 FAIL

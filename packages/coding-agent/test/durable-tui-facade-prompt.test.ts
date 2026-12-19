@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, SystemMessage, TextContent, Tool, UserMessage } from "@earendil-works/pi-ai";
 import type { Submission, SubmissionDraft, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
@@ -121,6 +121,49 @@ function makeTemplate(name: string, content: string): PromptTemplate {
 		sourceInfo: createSyntheticSourceInfo(`/tmp/${name}.md`, { source: "local" }),
 		filePath: `/tmp/${name}.md`,
 	};
+}
+
+// Fixtures for the systemPrompt override projection tests (ticket 020 B-WP2b): the facade
+// installs the real `pi-system-prompt-override` extension on the (mocked) registry, so the
+// tests drive its `beforeRequest` handler to observe the holder the facade keeps.
+const runningView = {
+	conversation: { id: "conv-1" },
+	entries: [],
+	docs: { "pi.live": { run: { taskId: "t1", inputs: [], turns: 0 } } },
+};
+const settledView = { conversation: { id: "conv-1" }, entries: [], docs: {} };
+const overrideTool = (name: string): Tool => ({ name, description: `${name} tool`, parameters: {} });
+const baseSystemMessage: SystemMessage = {
+	role: "system",
+	content: "<base>base</base>",
+	sections: { persona: "<persona>executor</persona>" },
+	toolsAdded: [overrideTool("read"), overrideTool("bash")],
+	timestamp: 1,
+};
+const userMessage: UserMessage = { role: "user", content: "hello", timestamp: 2 };
+
+type OverrideProjection = { readonly messages: readonly Message[] } | undefined;
+type OverrideRequestHandler = (request: { readonly messages: readonly Message[] }) => Promise<OverrideProjection>;
+
+/** The content of the projected head system message. */
+function headContent(projected: OverrideProjection): unknown {
+	const head = projected?.messages[0] as { role: string; content?: unknown } | undefined;
+	if (head?.role !== "system") throw new Error("projection did not produce a system head");
+	return head.content;
+}
+
+/** Locate the installed `pi-system-prompt-override` extension's beforeRequest handler. */
+function overrideBeforeRequest(): OverrideRequestHandler {
+	const calls = h.registry.install.mock.calls;
+	for (let index = calls.length - 1; index >= 0; index--) {
+		const extension = calls[index]?.[0] as
+			| { name?: string; hooks?: { handlers?: Record<string, OverrideRequestHandler> }[] }
+			| undefined;
+		if (extension?.name !== "pi-system-prompt-override") continue;
+		const handler = extension.hooks?.[0]?.handlers?.beforeRequest;
+		if (handler !== undefined) return handler;
+	}
+	throw new Error("system prompt override extension is not installed");
 }
 
 function normalizeUserContent(content: string | (TextContent | ImageContent)[] | undefined): string | null {
@@ -768,16 +811,110 @@ describe("durable-tui facade prompt: before_agent_start", () => {
 			},
 		]);
 	});
+});
 
-	test("notifies once when a handler systemPrompt override is ignored", async () => {
-		const { session, beforeStart, notify } = await setupFacade();
+/** System-prompt-override projection tests (ticket 020 §4.2, B-WP2b). */
+describe("durable-tui facade systemPrompt override wiring", () => {
+	test("sets the holder override for the run whose before_agent_start handler returned a system prompt", async () => {
+		const { session, beforeStart } = await setupFacade();
 		beforeStart.systemPrompt = "handler prompt";
 
 		await session.prompt("one");
-		await session.prompt("two");
 
-		expect(notify).toHaveBeenCalledTimes(1);
-		expect(notify).toHaveBeenCalledWith("before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效", "warning");
+		const projected = await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] });
+		expect(headContent(projected)).toBe("handler prompt");
+		// The projection is the upstream shape: one head system message with the
+		// current tool declarations, sections dropped, non-system messages kept.
+		const projectedMessages = projected?.messages ?? [];
+		expect(projectedMessages).toHaveLength(2);
+		const head = projectedMessages[0] as { sections?: unknown };
+		expect(head.sections).toBeUndefined();
+		expect(projectedMessages[1]).toBe(userMessage);
+	});
+
+	test("does not set an override when handlers leave the base prompt untouched", async () => {
+		const { session } = await setupFacade();
+
+		await session.prompt("plain");
+
+		expect(await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] })).toBeUndefined();
+	});
+
+	test("clears the override when the run settles normally", async () => {
+		const { session, beforeStart, target, pushView } = await setupFacade();
+		beforeStart.systemPrompt = "handler prompt";
+		await session.prompt("one");
+
+		// Start the run (agent_start), then end it (agent_end -> settleRun).
+		pushView(runningView);
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+		pushView(settledView);
+		await vi.waitFor(() =>
+			expect(
+				(target._handleAgentEvent.mock.calls as [{ type?: string }][]).some(
+					([event]) => event.type === "agent_end",
+				),
+			).toBe(true),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		expect(await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] })).toBeUndefined();
+	});
+
+	test("clears the override when the submission fails before the run starts", async () => {
+		const { session, root, beforeStart } = await setupFacade();
+		beforeStart.systemPrompt = "handler prompt";
+		root.submit.mockRejectedValueOnce(new Error("storage down"));
+
+		await expect(session.prompt("doomed")).rejects.toThrow("storage down");
+
+		expect(await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] })).toBeUndefined();
+	});
+
+	test("clears the override when the run is aborted", async () => {
+		const { session, root, beforeStart } = await setupFacade();
+		beforeStart.systemPrompt = "handler prompt";
+		const never = new Promise<never>(() => {});
+		root.submit.mockImplementation(
+			async () =>
+				({
+					id: "sub-hold",
+					wait: vi.fn(() => never),
+					status: vi.fn(),
+					abort: vi.fn(),
+				}) as unknown as Submission,
+		);
+
+		const pending = session.prompt("abort me");
+		pending.catch(() => undefined);
+		await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+
+		await session.abort();
+
+		// Abort is one of the run's ends (ticket 020 §4.2 rule 2): the override is
+		// dropped right away, including when the abort lands before any agent_end.
+		expect(await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] })).toBeUndefined();
+	});
+
+	test("discards the override when the input turns into a queued follow-up mid-preparation", async () => {
+		const { session, runner, beforeStart, pushView } = await setupFacade();
+		beforeStart.systemPrompt = "queued override";
+		runner.emitBeforeAgentStart.mockImplementation(async (trigger: unknown, options: unknown) => {
+			beforeStart.triggers.push(trigger);
+			pushView(runningView);
+			await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+			const normalized = normalizeBuildSystemPromptOptions(
+				options as Parameters<typeof normalizeBuildSystemPromptOptions>[0],
+			);
+			if (beforeStart.systemPrompt !== undefined) normalized.forceSystemPrompt = beforeStart.systemPrompt;
+			return { messages: beforeStart.messages, systemPromptOptions: normalized };
+		});
+
+		await expect(session.prompt("raced prompt")).resolves.toBeUndefined();
+
+		// The queued run starts without a before_agent_start pass, so this
+		// preparation's override must not linger (ticket 020 §4.2 rule 3).
+		expect(await overrideBeforeRequest()({ messages: [baseSystemMessage, userMessage] })).toBeUndefined();
 	});
 });
 

@@ -20,7 +20,7 @@ const CONTRIBUTIONS = {
 };
 
 /** pi's section order; `buildSystemPromptSections()` omits the ones without content. */
-const KEYS = ["preamble", "tools", "rules", "docs", "project_context", "skills", "cwd"] as const;
+const KEYS = ["preamble", "tools", "rules", "docs", "addendum", "project_context", "skills", "model", "cwd"] as const;
 
 /** Context files and skills one directory's prompt build renders. */
 export interface PiPromptResources {

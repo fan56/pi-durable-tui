@@ -18,6 +18,12 @@ import type {
 } from "../src/core/extensions/types.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import {
+	CODEMODE_REACHES_TOOLS,
+	createDiscoveryTools,
+	DISCOVERY_TOOL_EXPOSURE,
+	TOOL_SEARCH_REACHES_TOOLS,
+} from "../src/experimental/durable-tui/discovery-tools.ts";
+import {
 	createDurableTuiSession,
 	createRuntimeSeam,
 	type DurableFacadeRunState,
@@ -50,7 +56,13 @@ const h = vi.hoisted(() => ({
 		release: vi.fn(async () => undefined),
 	},
 	registry: {
-		install: vi.fn(),
+		/** Extensions the facade installed, in install order (replace-by-name like the real registry). */
+		installedExtensions: [] as Array<{ name: string; tools?: readonly unknown[] }>,
+		install: vi.fn((extension: { name: string; tools?: readonly unknown[] }) => {
+			const index = h.registry.installedExtensions.findIndex((installed) => installed.name === extension.name);
+			if (index === -1) h.registry.installedExtensions.push(extension);
+			else h.registry.installedExtensions[index] = extension;
+		}),
 		subscribe: vi.fn(),
 		snapshot: vi.fn(() => ({ tools: () => [] as unknown[] })),
 	},
@@ -94,8 +106,14 @@ vi.mock("../src/experimental/durable-tui/session-meta.ts", () => ({
 	updateMeta: vi.fn(async () => undefined),
 	writeInitialMeta: vi.fn(async () => undefined),
 }));
+/** Names the (mocked) tool bridge last mirrored; tests may seed it. */
+const bridgeMirroredToolNames = new Set<string>();
 vi.mock("../src/experimental/durable-tui/tool-bridge.ts", () => ({
-	createStableToolBridge: vi.fn(() => ({ sync: vi.fn(), knownToolNames: new Set<string>() })),
+	createStableToolBridge: vi.fn(() => ({
+		sync: vi.fn(),
+		knownToolNames: new Set<string>(),
+		mirroredToolNames: bridgeMirroredToolNames,
+	})),
 }));
 vi.mock("../src/experimental/durable-tui/transcript-rebuild.ts", () => ({
 	rebuildTranscript: vi.fn(() => ({ fileEntries: [], idMap: new Map(), stats: { mapped: 0, skipped: 0 } })),
@@ -217,13 +235,50 @@ const durableTools = [
 	{ name: "subagent", description: "durable subagent", parameters: { type: "object", properties: {} } },
 ] as unknown as ToolRegistration[];
 
-async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegistration[] } = {}): Promise<{
+/**
+ * Real durable discovery tool registrations (from a fresh createDiscoveryTools
+ * build), for fixtures that need `codemode` / `tool_search` in the agent's tool
+ * set. Only the two model tools; the codemode extension's internal
+ * `pi.codemode.models.*` tools stay out of the fixture.
+ */
+function discoveryFixtureTools(): ToolRegistration[] {
+	const discovery = createDiscoveryTools();
+	const pick = (extension: { tools?: readonly unknown[] }, name: string): ToolRegistration => {
+		const tool = (extension.tools ?? []).find((candidate) => (candidate as { name: string }).name === name);
+		if (tool === undefined) throw new Error(`discovery tool ${name} not registered`);
+		return tool as ToolRegistration;
+	};
+	return [pick(discovery.codemode, "codemode"), pick(discovery.toolSearch, "tool_search")];
+}
+
+/** The tool names of the last `{ tools: { remove } }` configure the fake root recorded. */
+function lastRemovedNames(root: { configure: ReturnType<typeof vi.fn> }): string[] {
+	const calls = root.configure.mock.calls as Array<[{ tools?: { remove?: Array<{ name: string }> } }]>;
+	const withRemovals = calls.filter(([change]) => change?.tools?.remove !== undefined);
+	const last = withRemovals.at(-1);
+	if (last === undefined) throw new Error("no tools remove configure recorded");
+	return (last[0].tools?.remove ?? []).map((tool) => tool.name);
+}
+
+async function setupFacade(
+	options: {
+		stableInfos?: ToolInfo[];
+		tools?: ToolRegistration[];
+		/** Simulate a harness whose agent state has not exposed `callable` yet. */
+		omitAgentCallable?: boolean;
+		/** Boot an existing (resumed) conversation instead of a created one. */
+		created?: boolean;
+		/** The stored `pi.agent` tools filter the (mocked) doc read reports. */
+		storedFilter?: { remove: string[] } | string[];
+	} = {},
+): Promise<{
 	created: DurableTuiSession;
 	session: FakeFacadeSession;
 	runner: FakeRunner;
 	root: {
 		configure: ReturnType<typeof vi.fn>;
 		agent: ReturnType<typeof vi.fn>;
+		commit: ReturnType<typeof vi.fn>;
 		submit: ReturnType<typeof vi.fn>;
 		compact: ReturnType<typeof vi.fn>;
 		entries: ReturnType<typeof vi.fn>;
@@ -311,10 +366,30 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 		configure: vi.fn(async (change: { tools?: { remove?: readonly { name: string }[] } }) => {
 			if (change.tools?.remove !== undefined) toolState.removed = change.tools.remove.map((tool) => tool.name);
 		}),
+		// The `pi.agent` doc read: the callback reads the doc and returns the
+		// stored tools filter, like the real commit resolves to.
+		commit: vi.fn(async (change: (tx: { doc: (token: unknown, id: string) => Promise<unknown> }) => unknown) =>
+			change({ doc: async () => ({ tools: options.storedFilter }) }),
+		),
 		agent: vi.fn(async () => ({
 			model: undefined,
 			thinkingLevel: undefined,
-			tools: tools.filter((tool) => !toolState.removed.includes(tool.name)),
+			// Durable's resolveAgent keeps deferred tools off the model face.
+			tools: tools.filter(
+				(tool) => (tool as { deferred?: unknown }).deferred !== true && !toolState.removed.includes(tool.name),
+			),
+			// Durable resolves `callable` among the enabled tools that do not
+			// declare themselves model-only (callers: ["model"]).
+			...(options.omitAgentCallable
+				? {}
+				: {
+						callable: tools.filter((tool) => {
+							if ((tool as { deferred?: unknown }).deferred === true) return false;
+							if (toolState.removed.includes(tool.name)) return false;
+							const callers = (tool as { callers?: readonly string[] }).callers;
+							return callers === undefined || callers.includes("tools");
+						}),
+					}),
 		})),
 		context: vi.fn(async () => ({ entries: [] })),
 		watch: vi.fn(async () => ({
@@ -355,9 +430,22 @@ async function setupFacade(options: { stableInfos?: ToolInfo[]; tools?: ToolRegi
 	h.root = root;
 	h.harness = harness;
 	h.services = services;
+	// The registry snapshot: the fixture's tool pairs (standing in for the
+	// coding tools createCodingRegistry installs) plus the extensions the
+	// facade itself installed, in install order. The real Subagent extension is
+	// excluded: its `subagent` tool is what the fixture's synthetic pair stands
+	// in for, and the fixture's fake agent() only knows fixture objects.
 	h.registry.snapshot.mockImplementation(() => ({
-		tools: () => tools.map((tool) => ({ extension: { name: "test" }, tool })),
+		tools: () => [
+			...tools.map((tool) => ({ extension: { name: "test" }, tool })),
+			...h.registry.installedExtensions
+				.filter((installed) => installed.name !== "subagent")
+				.flatMap((installed) => (installed.tools ?? []).map((tool) => ({ extension: installed, tool }))),
+		],
 	}));
+	// Boot mode: `created: false` resumes, which is what exercises the stored
+	// filter merge; `created` resets the shared location for the next test.
+	h.location.created = options.created ?? true;
 	const created = await createDurableTuiSession({ cwd: h.location.cwd, continueSession: false });
 	await vi.waitFor(() => expect(root.agent).toHaveBeenCalled());
 	return {
@@ -405,6 +493,8 @@ async function driveRun(runner: FakeRunner, onEvents?: () => void): Promise<void
 beforeEach(() => {
 	vi.clearAllMocks();
 	h.watchCallback = undefined;
+	h.registry.installedExtensions.length = 0;
+	bridgeMirroredToolNames.clear();
 });
 
 describe("durable-tui runtime seam: item 1 regressions", () => {
@@ -567,22 +657,212 @@ describe("durable-tui facade tools", () => {
 		});
 	});
 
+	test("keeps precisely-mapped codemode/deferred bridged tools on the configured surface", async () => {
+		// Ticket 020 A-WP5a: the bridge registers codemode exposures as
+		// `callers: ["tools"]` and deferred as `deferred: true`, so both leave
+		// the model face — but `pi.getAllTools()` reports configured tools,
+		// active or not (the MCP extension derives its `listed` namespaces and
+		// its `reachesTools` lookups from this surface). The facade re-attaches
+		// stable metadata for the tools the bridge actually mirrored and skips
+		// the ones it did not.
+		const stableInfos = [
+			{
+				name: "mcp__server__codemode_tool",
+				description: "stable codemode tool",
+				parameters: { type: "object" },
+				exposure: "codemode",
+				namespace: { name: "mcp__server", description: "A server" },
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+			{
+				name: "mcp__server__deferred_tool",
+				description: "stable deferred tool",
+				parameters: { type: "object" },
+				exposure: "deferred",
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+			{
+				name: "mcp__server__unbridged_tool",
+				description: "filtered out, never mirrored",
+				parameters: { type: "object" },
+				exposure: "direct",
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+		] as unknown as ToolInfo[];
+		bridgeMirroredToolNames.add("mcp__server__codemode_tool");
+		bridgeMirroredToolNames.add("mcp__server__deferred_tool");
+		const { created, runner } = await setupFacade({ stableInfos });
+
+		const tools = created.session.getAllTools();
+		expect(runner.runtime.getAllTools()).toEqual(tools);
+		const byName = new Map(tools.map((tool) => [tool.name, tool]));
+		// Not in the model face (the active set), but on the configured surface.
+		expect(created.session.getActiveToolNames()).not.toContain("mcp__server__codemode_tool");
+		expect(byName.get("mcp__server__codemode_tool")).toMatchObject({
+			name: "mcp__server__codemode_tool",
+			description: "stable codemode tool",
+			exposure: "codemode",
+			namespace: { name: "mcp__server", description: "A server" },
+			sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+		});
+		expect(byName.get("mcp__server__deferred_tool")).toMatchObject({ exposure: "deferred" });
+		// A stable tool the bridge did not mirror stays off the durable surface.
+		expect(byName.has("mcp__server__unbridged_tool")).toBe(false);
+	});
+
 	test("setActiveToolsByName removes tools and re-enables them on a later call", async () => {
 		const { created, runner, root } = await setupFacade();
-		const handoff = durableTools[1] as ToolRegistration;
 		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
 		expect(runner.runtime.getActiveTools()).toEqual(["read", "orchestrator_handoff", "subagent"]);
 		root.configure.mockClear();
 
 		runner.runtime.setActiveTools(["read", "subagent"]);
 		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent"]));
-		expect(root.configure).toHaveBeenLastCalledWith({ tools: { remove: [handoff] } }, BACKGROUND_CONTEXT);
+		// The discovery tools are registered but inactive, so they join the
+		// removal list of every active-set change that does not name them.
+		expect(lastRemovedNames(root)).toEqual(["orchestrator_handoff", "codemode", "tool_search"]);
 
 		runner.runtime.setActiveTools(["read", "orchestrator_handoff", "subagent"]);
 		await vi.waitFor(() =>
 			expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]),
 		);
-		expect(root.configure).toHaveBeenLastCalledWith({ tools: { remove: [] } }, BACKGROUND_CONTEXT);
+		// Re-enabling `orchestrator_handoff` drops it from the removals while the
+		// discovery tools stay default-removed.
+		expect(lastRemovedNames(root)).toEqual(["codemode", "tool_search"]);
+	});
+
+	test("getCallableToolNames excludes model-only tools while getActiveToolNames keeps them", async () => {
+		const tools = [
+			durableTools[0],
+			{ ...durableTools[1], callers: ["model"] },
+			durableTools[2],
+		] as unknown as ToolRegistration[];
+		const { created } = await setupFacade({ tools });
+
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+	});
+
+	test("setActiveToolsByName refreshes the callable cache along with the active set", async () => {
+		const tools = [
+			durableTools[0],
+			{ ...durableTools[1], callers: ["model"] },
+			durableTools[2],
+		] as unknown as ToolRegistration[];
+		const { created, runner } = await setupFacade({ tools });
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+
+		// Removing the direct `subagent` tool must also drop it from the
+		// callable surface once the activation change settles.
+		runner.runtime.setActiveTools(["read", "subagent"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent"]));
+		expect(created.session.getCallableToolNames()).toEqual(["read", "subagent"]);
+
+		// Activating the model-only tool widens the active set but never the
+		// script-callable surface.
+		runner.runtime.setActiveTools(["read", "orchestrator_handoff"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff"]));
+		expect(created.session.getCallableToolNames()).toEqual(["read"]);
+	});
+
+	test("getCallableToolNames reports an empty surface while the callable cache has not resolved", async () => {
+		const { created } = await setupFacade({ omitAgentCallable: true });
+
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		// Unresolved callable state must not degrade into the model-visible
+		// active list: scripts resolve nothing until the cache is populated.
+		expect(created.session.getCallableToolNames()).toEqual([]);
+	});
+});
+
+describe("durable-tui discovery tools (ticket 020 A-WP4)", () => {
+	test("installs the discovery extensions after the facade's base registry install", async () => {
+		await setupFacade();
+
+		// The mocked createCodingRegistry hides the in-registry installs, so the
+		// observed order starts at the facade's own first install (Subagent).
+		// createCodingRegistry installs `pi-context-events` before returning, so
+		// "after Subagent" is also "after pi-context-events". The durable
+		// tool-search EXTENSION is named "tool-search"; its TOOL is "tool_search".
+		const names = h.registry.install.mock.calls.map(([extension]) => (extension as { name: string }).name);
+		expect(names.slice(0, 3)).toEqual(["subagent", "codemode", "tool-search"]);
+	});
+
+	test("getAllTools reports the discovery tools with model-only exposure and the verbatim reachesTools contracts", async () => {
+		const { created, runner } = await setupFacade();
+
+		const tools = created.session.getAllTools();
+		expect(runner.runtime.getAllTools()).toEqual(tools);
+		const codemode = tools.find((info) => info.name === "codemode");
+		const toolSearch = tools.find((info) => info.name === "tool_search");
+		expect(codemode).toBeDefined();
+		expect(toolSearch).toBeDefined();
+
+		// Exposure and the exact contract function objects (ticket 020 G4/U-9):
+		// wrong values would only make the MCP extension over- or under-wait.
+		expect(codemode?.exposure).toBe(DISCOVERY_TOOL_EXPOSURE);
+		expect(codemode?.reachesTools).toBe(CODEMODE_REACHES_TOOLS);
+		expect(codemode?.reachesTools?.({})).toEqual([]);
+		expect(toolSearch?.exposure).toBe(DISCOVERY_TOOL_EXPOSURE);
+		expect(toolSearch?.reachesTools).toBe(TOOL_SEARCH_REACHES_TOOLS);
+		expect(toolSearch?.reachesTools?.({})).toBe("all");
+		expect(codemode?.sourceInfo).toMatchObject({ path: "builtin:codemode", source: "builtin" });
+		expect(toolSearch?.sourceInfo).toMatchObject({ path: "builtin:tool_search", source: "builtin" });
+
+		// The codemode extension's internal script tools carry no discovery metadata.
+		expect(tools.some((info) => info.name.startsWith("pi.codemode.models."))).toBe(false);
+	});
+
+	test("the discovery tools are not in the default provision set", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, root } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		// Registered but inactive (upstream `defaultActive: false` parity), so
+		// model requests carry neither declaration until MCP activates them.
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(created.session.getCallableToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+
+		// The boot configure wrote exactly the discovery default removal.
+		expect(lastRemovedNames(root)).toEqual(["codemode", "tool_search"]);
+	});
+
+	test("setActiveToolsByName puts an activated discovery tool into the provision set", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, runner, root } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		runner.runtime.setActiveTools(["read", "orchestrator_handoff", "subagent", "codemode"]);
+		await vi.waitFor(() =>
+			expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent", "codemode"]),
+		);
+		expect(runner.runtime.getActiveTools()).toEqual(["read", "orchestrator_handoff", "subagent", "codemode"]);
+		// Model-only tools never widen the script-callable surface, and the
+		// still-inactive tool_search stays removed.
+		expect(created.session.getCallableToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(lastRemovedNames(root)).toEqual(["tool_search"]);
+	});
+
+	test("a fake ensureDiscoveryActive consumer activates codemode through the extension runtime surface", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, runner } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		// Mimics `ensureDiscoveryActive` (src/extensions/mcp/index.ts): read the
+		// full configured surface through the runner (what `pi.getAllTools()`
+		// resolves to), require a truthy `reachesTools`, then extend the active
+		// set with `pi.setActiveTools(...)`.
+		const surface = runner.runtime.getAllTools() as ToolInfo[];
+		const hasReachingTool = (name: string) => surface.some((tool) => tool.name === name && tool.reachesTools);
+		expect(hasReachingTool("codemode")).toBe(true);
+		expect(hasReachingTool("tool_search")).toBe(true);
+
+		runner.runtime.setActiveTools([...(runner.runtime.getActiveTools() as string[]), "codemode"]);
+		await vi.waitFor(() => expect(runner.runtime.getActiveTools()).toContain("codemode"));
+		expect(created.session.getActiveToolNames()).toContain("codemode");
 	});
 });
 
@@ -1431,5 +1711,99 @@ describe("durable-tui facade agent_before_settle", () => {
 
 		expect(session._followUpMessages).toEqual(["keep"]);
 		expect(created.session.pendingMessageCount).toBe(1);
+	});
+});
+
+describe("durable-tui tools filter regressions (0.16.0 review)", () => {
+	function deferredRegistration(): ToolRegistration {
+		return {
+			name: "mcp__srv__later",
+			description: "a deferred MCP tool, loaded by tool_search",
+			parameters: { type: "object", properties: {} },
+			deferred: true,
+		} as unknown as ToolRegistration;
+	}
+
+	test("P1-1: setActiveToolsByName never writes an unloaded deferred tool into remove", async () => {
+		const deferred = deferredRegistration();
+		const { created, runner, root } = await setupFacade({ tools: [...durableTools, deferred] });
+		// The deferred tool is registered but not loaded: not in the active set.
+		expect(created.session.getActiveToolNames()).not.toContain("mcp__srv__later");
+		root.configure.mockClear();
+
+		runner.runtime.setActiveTools(["read", "subagent"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent"]));
+		const removed = lastRemovedNames(root);
+		expect(removed).toEqual(["orchestrator_handoff", "codemode", "tool_search"]);
+		// The deferred tool stays out of `{ remove }`: it is not loaded, so
+		// tool_search and codemode scripts could never reach it again.
+		expect(removed).not.toContain("mcp__srv__later");
+	});
+
+	test("P2-1: a stale caller list does not remove a tool registered after the caller's snapshot", async () => {
+		const { created, runner, root } = await setupFacade();
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+
+		// A peer extension registers a direct tool mid-start: the registry gains
+		// it and the durable state has it enabled, but the facade's cache (and
+		// so the caller's `getActiveTools()` snapshot below) does not yet.
+		const fresh = {
+			name: "fresh_tool",
+			description: "registered by a peer extension",
+			parameters: { type: "object", properties: {} },
+		} as unknown as ToolRegistration;
+		h.registry.install({ name: "peer-extension", tools: [fresh] });
+		const allTools = [...durableTools, fresh];
+		// Same shape as the fixture's agent(): the last configure's removals
+		// come off the model face, everything (now including `fresh_tool`) else
+		// stays enabled.
+		root.agent.mockImplementation(async () => {
+			const calls = root.configure.mock.calls as Array<[{ tools?: { remove?: readonly { name: string }[] } }]>;
+			const removed = new Set(calls.at(-1)?.[0]?.tools?.remove?.map((tool) => tool.name) ?? []);
+			return {
+				model: undefined,
+				thinkingLevel: undefined,
+				tools: allTools.filter((tool) => !removed.has(tool.name)),
+				callable: allTools.filter((tool) => !removed.has(tool.name)),
+			};
+		});
+
+		// The caller read the active set before the registration: stale names.
+		runner.runtime.setActiveTools(["read", "subagent"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent", "fresh_tool"]));
+		// `orchestrator_handoff` was in the caller's snapshot and is not named:
+		// removed. `fresh_tool` was not: kept enabled.
+		expect(lastRemovedNames(root)).toEqual(["orchestrator_handoff", "codemode", "tool_search"]);
+		expect(created.session.getActiveToolNames()).toContain("fresh_tool");
+	});
+
+	test("P1-2: boot keeps a stored removal of a tool that is not registered yet", async () => {
+		const { root } = await setupFacade({
+			created: false,
+			storedFilter: { remove: ["mcp__gone__tool", "orchestrator_handoff"] },
+		});
+		// The stored removal survives the boot rewrite even though
+		// `mcp__gone__tool` has no registration to reconstruct it from.
+		const removed = lastRemovedNames(root);
+		expect(removed).toContain("mcp__gone__tool");
+		expect(removed).toContain("orchestrator_handoff");
+		// The discovery defaults still apply on top of the stored filter.
+		expect(removed).toContain("codemode");
+		expect(removed).toContain("tool_search");
+	});
+
+	test("P1-2: a manually activated codemode stays active across a restart", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, root } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+			created: false,
+			// The previous session's filter: `codemode` activated (absent from the
+			// removals), `tool_search` never activated.
+			storedFilter: { remove: ["tool_search"] },
+		});
+		// The stored filter has no `codemode` removal and the resolved agent
+		// has it active: the boot merge must not append it again.
+		expect(lastRemovedNames(root)).toEqual(["tool_search"]);
+		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toContain("codemode"));
 	});
 });

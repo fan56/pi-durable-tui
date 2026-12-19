@@ -8,8 +8,8 @@
 // - Before submitting an idle input that starts a durable run, call
 //   `runBeforeAgentStart(runner, { trigger, prompt, images, systemPromptOptions })`; write
 //   each returned message as a pre-context custom message before the user input. When
-//   `systemPromptIgnored` is true, tell the user the handler's system prompt override is
-//   not applied for this run.
+//   `outcome.systemPrompt` is set, install it as this run's system prompt override (ticket 020
+//   §4.2; the facade wires it per run and clears it at the run's settle).
 
 import { readFileSync } from "node:fs";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -48,10 +48,14 @@ export interface BeforeAgentStartRequest {
 	systemPromptOptions: BuildSystemPromptOptions;
 }
 
-/** Outcome of `before_agent_start`: injected messages in handler order, and whether a system prompt override was dropped. */
+/** Outcome of `before_agent_start`: injected messages in handler order and the handler system
+ * prompt override (ticket 020 §4.2). */
 export interface BeforeAgentStartOutcome {
 	messages: BeforeAgentStartMessage[];
-	systemPromptIgnored: boolean;
+	/** Override text the handlers produced, matching upstream's `forceSystemPrompt` after the
+	 * dispatch merged every handler's returned `systemPrompt`. Omitted when no handler overrode
+	 * the base prompt. */
+	systemPrompt?: string;
 }
 
 /**
@@ -102,9 +106,21 @@ export async function runBeforeAgentStart(
 	const trigger = toUserTrigger(event);
 	const result = await runner.emitBeforeAgentStart(trigger, event.systemPromptOptions);
 	const handlerPrompt = result.systemPromptOptions.forceSystemPrompt;
+	// Merge rule, confirmed against upstream `emitBeforeAgentStart`
+	// (core/extensions/runner.ts:1444-1489): all handlers share one normalized options object
+	// (runner.ts:1444), every returned `systemPrompt` overwrites
+	// `currentOptions.forceSystemPrompt` (runner.ts:1472-1473), so the surviving override text is
+	// the last one a handler returned. Later handlers observe earlier overrides because
+	// `event.systemPrompt` re-renders `buildSystemPrompt(currentOptions)` at read time
+	// (runner.ts:1462-1463; a forced prompt is returned verbatim, core/system-prompt.ts:223) and
+	// `event.systemPromptOptions` is that same shared object (runner.ts:1465). Upstream's run
+	// keeps the final merged options (core/agent-session.ts:2104), so the effective override text
+	// is the final `forceSystemPrompt`. Expose it only when a handler actually overrode the
+	// input's base value; an untouched base prompt is pass-through, not a handler override.
+	const handlerOverrode = handlerPrompt !== undefined && handlerPrompt !== event.systemPromptOptions.forceSystemPrompt;
 	return {
 		messages: [...result.messages],
-		systemPromptIgnored: handlerPrompt !== undefined && handlerPrompt !== event.systemPromptOptions.forceSystemPrompt,
+		...(handlerOverrode ? { systemPrompt: handlerPrompt } : {}),
 	};
 }
 

@@ -40,8 +40,11 @@ import type {
 	ToolRegistration,
 	UserInput,
 } from "@earendil-works/pi-durable";
-import { ConversationBusy, Harness } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, Harness } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
+import { getAgentDir } from "../../config.ts";
 import type {
 	AgentSession,
 	ModelCycleResult,
@@ -71,9 +74,18 @@ import type {
 import { type CustomMessage, convertToLlm } from "../../core/messages.ts";
 import { type CompactionEntry, type FileEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
+import { builtInExtensions } from "../../extensions/index.ts";
 import { sleep } from "../../utils/sleep.ts";
+import { createBridgePromptExtension } from "./bridge-prompt.ts";
+import {
+	CODEMODE_REACHES_TOOLS,
+	createDiscoveryTools,
+	DISCOVERY_TOOL_EXPOSURE,
+	TOOL_SEARCH_REACHES_TOOLS,
+} from "./discovery-tools.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
+import { BUILTIN_MCP_PATH, shouldLoadBuiltInMcpViaCliPath } from "./extension-picker.ts";
 import {
 	configureHarnessHttp,
 	createCodingRegistry,
@@ -83,7 +95,14 @@ import {
 } from "./harness-setup.ts";
 import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-session.ts";
 import {
+	createPendingNamespaceHolder,
+	createPendingNamespaceSync,
+	type PendingNamespaceHolder,
+} from "./pending-namespaces.ts";
+import type { SystemPromptSources } from "./prompt.ts";
+import {
 	type BeforeAgentStartMessage,
+	type BeforeAgentStartOutcome,
 	expandPromptTemplate,
 	expandSkillCommand,
 	type PromptTrigger,
@@ -98,6 +117,11 @@ import { verifyImport, writeImportPlan } from "./session-import-write.ts";
 import { discardCreatedLocation, selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
+import {
+	createSystemPromptOverrideExtension,
+	createSystemPromptOverrideHolder,
+	type SystemPromptOverrideToken,
+} from "./system-prompt-override.ts";
 import { createStableToolBridge } from "./tool-bridge.ts";
 import { rebuildTranscript } from "./transcript-rebuild.ts";
 
@@ -126,6 +150,35 @@ const MAX_PENDING_VISIBLE_ECHOES = 64;
 /** Path-only session identity inside a durable session directory (the /sessions carrier convention). */
 const SESSION_CARRIER_NAME = "carrier.jsonl";
 
+/**
+ * The stored `pi.agent` tools filter, read straight from the doc. The resolved
+ * agent only reports the names that survived the filter, so a removal of a
+ * tool that is not registered right now (MCP tools register at
+ * `session_start`, after boot) is visible here and nowhere else. Detached from
+ * the transaction's draft with a JSON round trip, as plain `AgentState.tools`.
+ */
+async function readStoredToolsFilter(
+	root: Conversation,
+	context: Context,
+): Promise<string[] | { remove: string[] } | undefined> {
+	return root.commit(async (tx) => {
+		const state = await tx.doc(AgentDoc, root.id);
+		const filter = state.tools;
+		if (filter === undefined) return undefined;
+		return JSON.parse(JSON.stringify(filter)) as string[] | { remove: string[] };
+	}, context);
+}
+
+/**
+ * The one built-in extension the durable facade wires, matching upstream's
+ * `extensionFactories` pass (upstream main.ts). The other built-ins
+ * (`codemode`, `tool-search`, `llama.cpp`) register tools the durable tool
+ * bridge does not surface, so a model would see half-usable tools: they stay
+ * unwired until they are bridged. A settings `-builtin:mcp` entry still
+ * disables it wherever upstream discovery runs.
+ */
+const durableBuiltInExtensionFactories = builtInExtensions.filter((extension) => extension.name === "mcp");
+
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
 	cwd: string;
@@ -137,8 +190,20 @@ export interface DurableTuiSessionOptions {
 	model?: { provider?: string; model: string };
 	/** Skip loading user/project extensions entirely (stable --no-extensions). */
 	noExtensions?: boolean;
+	/**
+	 * Filtered boot submode only (default mode plus a non-empty disabled list, set
+	 * by main()): the built-in MCP extension rides a CLI path, so its presence is
+	 * decided here per session — this session's cwd and the *current* settings,
+	 * like upstream discovery re-reading on every resource-loader rebuild (P2-4).
+	 * User --no-extensions keeps upstream semantics and never sets this.
+	 */
+	builtinMcpCliPathGate?: boolean;
 	/** Extra extension paths to load (stable -e), on top of the defaults. */
 	extraExtensions?: string[];
+	/** CLI --system-prompt: replaces the discovered SYSTEM.md for this session (upstream loader option). */
+	systemPrompt?: string;
+	/** CLI --append-system-prompt: appended paragraphs on top of the discovered APPEND_SYSTEM.md files. */
+	appendSystemPrompt?: string[];
 }
 
 export interface DurableTuiSession {
@@ -180,30 +245,127 @@ export async function createDurableTuiSession(
 	let harnessClose: (() => Promise<void>) | undefined;
 	let envsCleanup: (() => Promise<void>) | undefined;
 	try {
+		// Filtered boot submode (P2-4): decide the builtin:mcp CLI path HERE, per
+		// session — this location's cwd and the settings as they are right now.
+		// Upstream discovery re-reads settings on every resource-loader rebuild,
+		// so a boot-time answer (the old main() gate) froze the boot cwd's
+		// settings for every later switch to another project.
+		const loadBuiltinMcpViaCliPath =
+			options.builtinMcpCliPathGate === true && (await shouldLoadBuiltInMcpViaCliPath(location.cwd, getAgentDir()));
+		// Pending-namespace sync (ticket 020 A-WP5b): the holder sits between the
+		// inline factory (built here, constructed by the loader inside the
+		// services below) and the tool bridge (created further down). The bridge
+		// is not available yet, so the holder's change hook goes through an
+		// indirection that is bound right after the bridge exists.
+		let onPendingNamespacesChanged: (() => void) | undefined;
+		const pendingNamespaceHolder: PendingNamespaceHolder = createPendingNamespaceHolder({
+			onChange: () => onPendingNamespacesChanged?.(),
+		});
+		const pendingNamespaceFactory = createPendingNamespaceSync(pendingNamespaceHolder);
 		// The TUI-facing half: real services (settings, models, extensions,
 		// themes) and a real AgentSession whose in-process agent never runs.
+		// The built-in MCP extension rides on extensionFactories like upstream
+		// (main.ts), so a configured mcp.json works without an explicit -e: the
+		// resource loader turns the factory into `builtin:mcp`, which package
+		// resolution enables unless settings exclude it (-builtin:mcp) and
+		// --no-extensions skips entirely (upstream resource-loader semantics).
+		// Under the filtered boot submode (builtinMcpCliPathGate) it additionally
+		// rides a CLI path — those bypass the settings gate, so the gate above
+		// already applied this cwd's settings; reload re-decides (see below).
+		// The fork's own pending-sync factory rides the same pass (non-builtin:
+		// `<inline:...>`, loaded unconditionally, also under --no-extensions).
+		const cliExtensionPaths = [
+			...(loadBuiltinMcpViaCliPath ? [BUILTIN_MCP_PATH] : []),
+			...(options.extraExtensions ?? []),
+		];
 		const services = await createAgentSessionServices({
 			cwd: location.cwd,
-			...(options.noExtensions === undefined && options.extraExtensions === undefined
-				? {}
-				: {
-						resourceLoaderOptions: {
-							...(options.noExtensions ? { noExtensions: true } : {}),
-							...(options.extraExtensions === undefined || options.extraExtensions.length === 0
-								? {}
-								: { additionalExtensionPaths: options.extraExtensions }),
-						},
-					}),
+			resourceLoaderOptions: {
+				...(options.noExtensions ? { noExtensions: true } : {}),
+				...(cliExtensionPaths.length === 0 ? {} : { additionalExtensionPaths: cliExtensionPaths }),
+				extensionFactories: [...durableBuiltInExtensionFactories, pendingNamespaceFactory],
+				// CLI --system-prompt / --append-system-prompt, the same loader options
+				// upstream main.ts passes; the loader's getSystemPrompt() /
+				// getAppendSystemPrompt() report them, so the A-WP2c sources see them.
+				...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
+				...(options.appendSystemPrompt === undefined || options.appendSystemPrompt.length === 0
+					? {}
+					: { appendSystemPrompt: options.appendSystemPrompt }),
+			},
 		});
 
 		// The engine half: the durable Harness with pi's coding tools and prompt.
 		const envs = new ExecutionEnvs(location.cwd);
 		envsCleanup = () => envs.cleanup(context);
 		configureHarnessHttp(services.settingsManager);
+		// One sources object for every prompt consumer (ticket 020 A-WP2c):
+		// `pi-prompt` and the bridge-prompt extension must render from the same
+		// inputs, so this exact object goes to both. Getters read per render:
+		// SYSTEM.md / APPEND_SYSTEM.md live in the resource loader (upstream
+		// `_rebuildSystemPrompt()` joins the APPEND paragraphs with "\n\n"),
+		// and the model follows /model switches because it is read off the
+		// stable session at render time (`target` is set further down).
+		const systemPromptSources: SystemPromptSources = {
+			getSystemPrompt: () => services.resourceLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => {
+				const paragraphs = services.resourceLoader.getAppendSystemPrompt();
+				return paragraphs.length > 0 ? paragraphs.join("\n\n") : undefined;
+			},
+			getModel: () => {
+				const model = target?.model;
+				return model === undefined ? undefined : { id: model.id, name: model.name, provider: model.provider };
+			},
+		};
 		const registry = createCodingRegistry(services.settingsManager, location.cwd, {
 			contextEventsRunner: () => target?.extensionRunner,
+			systemPromptSources,
 		});
 		registry.install(Subagent);
+		// Ticket 020 A-WP3/A-WP4: the durable discovery tools. Installed after
+		// `createCodingRegistry` — i.e. after `pi-context-events`, which
+		// createCodingRegistry installs — per the ticket's lane-D line. Neither
+		// extension declares event hooks (tools + a declarative section only), so
+		// the relative hook order to `pi-context-events` carries no behavior; the
+		// position only keeps the base installs first. Like upstream
+		// (`defaultActive: false` in extensions/codemode and extensions/tool-search),
+		// they are registered unconditionally but default OFF in the provision set
+		// (the boot configure below); the built-in MCP extension's
+		// `ensureDiscoveryActive` activates them when MCP tools need them.
+		const discoveryTools = createDiscoveryTools();
+		registry.install(discoveryTools.codemode);
+		registry.install(discoveryTools.toolSearch);
+		/**
+		 * The durable discovery registrations by tool name, refreshed with the
+		 * registry. Identity-matched to the extensions installed above, and to
+		 * the two model tools only (the codemode extension's internal
+		 * `pi.codemode.models.*` tools are script surfaces, not discovery
+		 * tools), so a third-party extension taking the same names (upstream
+		 * `replaceable` semantics) never gets the fork's metadata. The
+		 * `reachesTools` values must match the upstream tool definitions
+		 * verbatim (ticket 020 G4/U-9): writing them wrong makes the MCP
+		 * extension over- or under-wait servers.
+		 */
+		const discoveryRegistrations = new Map<
+			string,
+			{ tool: ToolRegistration; reachesTools: () => "all" | readonly string[] }
+		>();
+		const refreshDiscoveryRegistrations = (): void => {
+			discoveryRegistrations.clear();
+			for (const pair of registry.snapshot().tools()) {
+				if (pair.extension === discoveryTools.codemode && pair.tool.name === CODEMODE_TOOL_NAME) {
+					discoveryRegistrations.set(CODEMODE_TOOL_NAME, {
+						tool: pair.tool,
+						reachesTools: CODEMODE_REACHES_TOOLS,
+					});
+				} else if (pair.extension === discoveryTools.toolSearch && pair.tool.name === TOOL_SEARCH_TOOL_NAME) {
+					discoveryRegistrations.set(TOOL_SEARCH_TOOL_NAME, {
+						tool: pair.tool,
+						reachesTools: TOOL_SEARCH_REACHES_TOOLS,
+					});
+				}
+			}
+		};
+		refreshDiscoveryRegistrations();
 		const harness: Harness = await Harness.open(
 			await openNodeSqliteStorage(location.database),
 			{
@@ -307,6 +469,35 @@ export async function createDurableTuiSession(
 		});
 		target = created.session;
 		const session = target;
+		// Bridged tools' promptSnippet / promptGuidelines reach the system prompt
+		// (ticket 020 A-WP2b). The STABLE session goes in, not the proxy: the
+		// proxy's getToolDefinition override returns durable ToolRegistrations
+		// without those fields, so a proxy here would silently strip every
+		// bridged snippet. settings / fallbackCwd / sources are the exact objects
+		// createCodingRegistry gave createPiPrompt, so the wrapped `tools` and
+		// `rules` sections render from the same inputs as the unwrapped ones.
+		registry.install(
+			createBridgePromptExtension({
+				session,
+				settings: services.settingsManager,
+				fallbackCwd: location.cwd,
+				sources: systemPromptSources,
+			}),
+		);
+		// The `before_agent_start` `systemPrompt` override reaches model requests (ticket 020
+		// B-WP2b): the facade sets the override text at the run's start and clears it at the
+		// run's settle, and this extension projects every request onto that text at the
+		// `pi.generation` `beforeRequest` hook (same mechanism as upstream, in memory only).
+		// The install must stay AFTER createCodingRegistry: `beforeRequest` handlers run in
+		// install order, so the projection has to come after `pi-context-events` — upstream
+		// also projects after the `context` processors (ticket 020 §4.2 rule 4).
+		const systemPromptOverride = createSystemPromptOverrideHolder();
+		registry.install(
+			createSystemPromptOverrideExtension(
+				() => systemPromptOverride.get(),
+				(error) => session.extensionRunner.emitError(error),
+			),
+		);
 		const internals: HeadlessSessionContract = bindHeadlessInternals(target);
 		setCurrentTuiSessionId(location.id);
 		await writeInitialMeta(location, location.created ? options.sidecar : undefined);
@@ -325,6 +516,43 @@ export async function createDurableTuiSession(
 			compacting: false,
 			abortRequested: false,
 			runStarts: 0,
+		};
+		// Override token bookkeeping (ticket 020 §4.2 rules 1-3). The token is a fresh object
+		// per installed override: the holder's `clear` only takes effect for the matching
+		// token, so an old run's late settle can never drop a newer run's override. Only the
+		// idle-preparation gate installs overrides, so at most one is live and this single
+		// token mirrors the holder's single entry.
+		let systemPromptOverrideToken: SystemPromptOverrideToken | undefined;
+		/**
+		 * Rule 1: after `runBeforeAgentStart` returns and before any of its messages are written,
+		 * key the run's override. Returns the token that keys this installation so the
+		 * preparation can later clear exactly it (rule 3's queued-turn and pre-start-failure
+		 * paths); `undefined` when no override was installed.
+		 */
+		const applySystemPromptOverride = (
+			outcome: BeforeAgentStartOutcome | undefined,
+		): SystemPromptOverrideToken | undefined => {
+			if (outcome?.systemPrompt === undefined) return undefined;
+			const token: SystemPromptOverrideToken = {};
+			systemPromptOverrideToken = token;
+			systemPromptOverride.set(token, outcome.systemPrompt);
+			return token;
+		};
+		/**
+		 * Clear the override keyed to `token`; `undefined` clears nothing. Preparation-scoped
+		 * cleanup (the input turned into a queued follow-up, pre-start failure) passes the token
+		 * its own apply returned — never a default — so a queued input can never drop the LIVE
+		 * run's override (ticket 020 §4.2 rule 3: only the preparation's own override is
+		 * discarded; the live run keeps its until its own settle, rule 2).
+		 */
+		const discardSystemPromptOverride = (token: SystemPromptOverrideToken | undefined): void => {
+			if (token === undefined) return;
+			if (systemPromptOverrideToken === token) systemPromptOverrideToken = undefined;
+			systemPromptOverride.clear(token);
+		};
+		/** Run-end cleanup (the latest run's settle, abort): clear whichever override is live now. */
+		const discardLiveSystemPromptOverride = (): void => {
+			discardSystemPromptOverride(systemPromptOverrideToken);
 		};
 		const pendingQueuedInputs: QueuedInput[] = [];
 		/** Visible custom messages already written to the session; their durable echo must not replay. */
@@ -372,18 +600,6 @@ export async function createDurableTuiSession(
 			internals.emitSessionEvent({ type: "message_end", message: eventMessage });
 		};
 		let seam!: DurableFacadeSeam;
-		let systemPromptIgnoredNotified = false;
-		const notifySystemPromptIgnored = (): void => {
-			if (systemPromptIgnoredNotified) return;
-			systemPromptIgnoredNotified = true;
-			const message = "before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效";
-			const runner = session.extensionRunner;
-			if (typeof runner.hasUI === "function" && runner.hasUI()) {
-				runner.getUIContext().notify(message, "warning");
-			} else {
-				console.error(`[durable-tui] ${message}`);
-			}
-		};
 		const expandInputText = (text: string, expand: boolean): string => {
 			if (!expand) return text;
 			const skills =
@@ -398,7 +614,7 @@ export async function createDurableTuiSession(
 			trigger: PromptTrigger,
 			prompt: string,
 			images: ImageContent[] | undefined,
-		): Promise<{ messages: BeforeAgentStartMessage[] } | undefined> => {
+		): Promise<{ messages: BeforeAgentStartMessage[]; systemPrompt?: string } | undefined> => {
 			const runner = session.extensionRunner as Partial<ExtensionRunner>;
 			if (typeof runner.emitBeforeAgentStart !== "function") return undefined;
 			const systemPromptOptions =
@@ -411,8 +627,10 @@ export async function createDurableTuiSession(
 				...(images === undefined ? {} : { images }),
 				systemPromptOptions,
 			});
-			if (outcome.systemPromptIgnored) notifySystemPromptIgnored();
-			return { messages: outcome.messages };
+			return {
+				messages: outcome.messages,
+				...(outcome.systemPrompt === undefined ? {} : { systemPrompt: outcome.systemPrompt }),
+			};
 		};
 		// Write before_agent_start messages ahead of the user input; a busy
 		// conversation queues the write, and inbox boundaries place writes
@@ -675,12 +893,20 @@ export async function createDurableTuiSession(
 			let writtenInjection = 0;
 			let submitPromise: Promise<void> = Promise.resolve();
 			let queuedDisposition = false;
+			// This preparation's own override token (rule 1). The queued-turn and
+			// pre-start-failure cleanups below clear exactly this token and never a
+			// default: a preparation that installed nothing (claimed === false) must not
+			// drop the live run's override (ticket 020 §4.2 rule 3).
+			let ownOverrideToken: SystemPromptOverrideToken | undefined;
 			const prepareAndSubmit = async (): Promise<void> => {
 				try {
 					if (prep.claimed) {
 						// A prompt sent while a run streams is queued without requiring a model and auth.
 						await assertModelAndAuth();
 						const outcome = await runBeforeStart("prompt", expandedText, images);
+						// Ticket 020 §4.2 rule 1: install before the messages are written; rule 3
+						// discards it again below when this input turns out to be queued.
+						ownOverrideToken = applySystemPromptOverride(outcome);
 						if (outcome !== undefined && outcome.messages.length > 0) {
 							writtenInjection = await writeBeforeStartMessages(outcome.messages);
 						}
@@ -695,6 +921,10 @@ export async function createDurableTuiSession(
 				const raced = prep.claimed && runState.running;
 				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
 				queuedDisposition = queuedByRace || runState.running || prep.queued;
+				// Rule 3: the input rides a live run instead of starting its own, so it must
+				// not leave this preparation's own override behind. The live run's override
+				// (keyed to a different token) stays until that run's own settle (rule 2).
+				if (queuedDisposition) discardSystemPromptOverride(ownOverrideToken);
 				try {
 					submitPromise = seam.submitInput(
 						{
@@ -714,8 +944,16 @@ export async function createDurableTuiSession(
 					prep.release();
 				}
 			};
-			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-			await submitInputChecked(submitPromise, writtenInjection);
+			try {
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				await submitInputChecked(submitPromise, writtenInjection);
+			} catch (error) {
+				// Pre-start failure (write failure, rejected admission, run that never
+				// started): drop this preparation's own override only; a later run's
+				// override is keyed to a different token and stays untouched.
+				discardSystemPromptOverride(ownOverrideToken);
+				throw error;
+			}
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.
@@ -760,11 +998,21 @@ export async function createDurableTuiSession(
 			session,
 			registry,
 			cwd: location.cwd,
+			// The discovery extensions are installed unconditionally above, so the
+			// bridge maps codemode/deferred exposures precisely (A-WP5a) instead
+			// of degrading them to direct mirrors.
+			discoveryToolsAvailable: true,
+			// Still-pending MCP namespaces (A-WP5b): the bridge reads the holder's
+			// snapshot on every sync, and a snapshot change re-syncs it — that is
+			// what clears `pending` when a server's tools arrive or its connection
+			// fails mid-run.
+			pendingNamespaces: () => pendingNamespaceHolder.current(),
 			hooks: {
 				emitToolCall: seam.emitToolCall.bind(seam),
 				emitToolResult: seam.emitToolResult.bind(seam),
 			},
 		});
+		onPendingNamespacesChanged = () => toolBridge.sync();
 		internals.onToolRegistryRefresh(() => toolBridge.sync());
 		/** Re-sync the mirror; the active-set key gates redundant reinstalls. */
 		let lastSyncedActiveKey = "";
@@ -787,20 +1035,125 @@ export async function createDurableTuiSession(
 			for (const tool of tools) toolRegistrations.set(tool.name, tool);
 			activeToolNames = [...toolRegistrations.keys()];
 		};
+		// Script-callable surface cache (ticket 020 A-WP1b): mirrors durable's
+		// `agent.callable`, i.e. what `executeTool()` resolves among. Model-only
+		// tools (`callers: ["model"]`) stay off it. `undefined` until the first
+		// durable agent state resolves; getCallableToolNames reports an empty
+		// surface then, never the model-visible active list.
+		let callableToolNames: string[] | undefined;
+		const refreshCallableCache = (callable: readonly ToolRegistration[] | undefined) => {
+			// Durable's Agent type always carries `callable`; the guard keeps a
+			// non-conforming harness from wiping the cache wholesale.
+			if (!Array.isArray(callable)) return;
+			callableToolNames = callable.map((tool) => tool.name);
+		};
 		refreshToolCache(resolvedAgent.tools);
+		refreshCallableCache(resolvedAgent.callable);
 		const refreshToolCacheFromRegistry = async () => {
 			try {
-				refreshToolCache((await root.agent(context)).tools);
+				const agent = await root.agent(context);
+				refreshToolCache(agent.tools);
+				refreshCallableCache(agent.callable);
 			} catch (error) {
 				console.error("[durable-tui] tool cache refresh failed:", error);
 			}
 		};
-		registry.subscribe(() => void refreshToolCacheFromRegistry());
+		registry.subscribe(() => {
+			refreshDiscoveryRegistrations();
+			void refreshToolCacheFromRegistry();
+		});
 		// Initial sync AFTER subscribing: the install publication must reach
 		// the visibility cache, or mirrored tools stay invisible until the
 		// next registry change (oldfox review #7).
 		reconcileToolBridge();
 		void refreshToolCacheFromRegistry();
+		// Ticket 020 N-7/A4: the discovery tools default OFF in the provision
+		// set, like upstream registers them (`defaultActive: false`). Durable
+		// persists the agent doc instead, so the default is written here once
+		// per boot. `AgentChange.tools` replaces the stored filter as a whole,
+		// so the write is never reconstructed from the current registry
+		// snapshot: MCP tools and session_start-only tools are not registered
+		// yet at boot, and a reconstruction would wipe the stored removals for
+		// their names on every restart (P1-2) — the merge below keeps the
+		// stored removals verbatim, unregistered ones included. The discovery
+		// defaults only apply to a fresh filter (`location.created` or none
+		// stored yet); an existing `{ remove }` filter keeps its names and a
+		// discovery tool is only appended when the filter does not remove it
+		// and the resolved agent does not have it active, so a manually
+		// activated codemode / tool_search survives the restart. An array-form
+		// filter selects an exact loadout — rewriting it would change its
+		// meaning, so it is left alone. A doc write of an equal value records
+		// no change, and the MCP extension's `ensureDiscoveryActive` re-derives
+		// codemode activation from the config at every session_start.
+		try {
+			const bootAgent = await root.agent(context);
+			// A created conversation cannot have a stored filter yet (creation
+			// passes only `cwd`), so the doc read is skipped for it.
+			const stored = location.created ? undefined : await readStoredToolsFilter(root, context);
+			// An explicit array-form loadout selects exactly its names: neither
+			// the defaults nor a merge applies, and rewriting it as `{ remove }`
+			// would change its meaning (tools registered later would join
+			// automatically) — it is left untouched.
+			if (stored === undefined || !Array.isArray(stored)) {
+				const removals = new Map<string, ToolRegistration>();
+				if (stored === undefined || location.created) {
+					const enabledNames = new Set<string>([
+						...bootAgent.tools.map((tool) => tool.name),
+						...(Array.isArray(bootAgent.callable) ? bootAgent.callable.map((tool) => tool.name) : []),
+					]);
+					// `{ remove }` carries the tool registrations themselves (durable
+					// extracts the names), so they come off the snapshot. Like
+					// setActiveToolsByName, script-only tools (`callers: ["tools"]`) are
+					// never removal candidates: they are outside every model-visible
+					// active set, and dropping them would break the scripts that call
+					// them.
+					const snapshotTools = registry
+						.snapshot()
+						.tools()
+						.map((pair) => pair.tool);
+					for (const tool of snapshotTools) {
+						if (enabledNames.has(tool.name)) continue;
+						if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
+						// Deferred tools are never in the resolved agent's model face
+						// (durable keeps them off until tool_search loads them), so the
+						// reconstruction would write every boot — exclude them like
+						// setActiveToolsByName does (P1-1: the cross-restart half).
+						if (tool.deferred === true) continue;
+						removals.set(tool.name, tool);
+					}
+					for (const name of [CODEMODE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME]) {
+						const tool = discoveryRegistrations.get(name)?.tool;
+						if (tool !== undefined) removals.set(name, tool);
+					}
+				} else {
+					// Existing `{ remove }` filter: merge by name, never rebuild from
+					// the snapshot — names that are not registered right now would be
+					// unrecoverable from the resolved agent and lost on every boot.
+					const registrations = new Map(
+						registry
+							.snapshot()
+							.tools()
+							.map((pair) => [pair.tool.name, pair.tool]),
+					);
+					for (const name of stored.remove) {
+						// Durable extracts the names only, so a still-unregistered
+						// stored removal carries a name-only stand-in here.
+						removals.set(name, registrations.get(name) ?? ({ name } as ToolRegistration));
+					}
+					const activeNames = new Set(bootAgent.tools.map((tool) => tool.name));
+					for (const [name, discovery] of discoveryRegistrations) {
+						if (stored.remove.includes(name) || activeNames.has(name)) continue;
+						removals.set(name, discovery.tool);
+					}
+				}
+				await root.configure({ tools: { remove: [...removals.values()] } }, context);
+				await refreshToolCacheFromRegistry();
+				// The active set changed; the mirror's key gate re-syncs it.
+				reconcileToolBridge();
+			}
+		} catch (error) {
+			console.error("[durable-tui] discovery tool default-off configure failed:", error);
+		}
 
 		const adapter = new DurableEventAdapter(
 			snapshotEntries.map((entry) => String(entry.id)),
@@ -1112,7 +1465,18 @@ export async function createDurableTuiSession(
 		/** Whether the latest view still carries a live durable run. */
 		let viewHasLiveRun = false;
 
-		const settleRun = async (): Promise<void> => {
+		/**
+		 * Settle the current run. `clearOverride` decides which override this settle may drop:
+		 * the watch chain settles the latest run and clears whichever override is live (the
+		 * default), while a stale continuation settle clears only the token captured when the
+		 * continuation started — so an old chain's late settle can never drop a newer run's
+		 * override, and a chain that never had an override clears nothing
+		 * (ticket 020 §4.2 rule 2).
+		 */
+		const settleRun = async (clearOverride: () => void = discardLiveSystemPromptOverride): Promise<void> => {
+			// Synchronous, before any await: a new run's preparation can only start once
+			// `running` is false below, and by then this settle's clear has already run.
+			clearOverride();
 			runState.running = false;
 			consecutiveContinuations = 0;
 			continuationPending = false;
@@ -1127,6 +1491,13 @@ export async function createDurableTuiSession(
 		// that ends `nothing_to_answer` may never surface a terminal view.
 		const trackContinuationSubmission = (submission: Submission): void => {
 			pendingContinuationSubmission = submission;
+			// The continuation belongs to the run that requested it: pin the live override
+			// token now, so this settle clears exactly that run's override even when the
+			// settle is processed late, after a newer run already installed its own. When no
+			// override is live (nothing was installed, or the chain had none), the pin is
+			// undefined and this settle clears nothing — it must not fall back to whatever
+			// override is live by then (ticket 020 §4.2 rule 2).
+			const continuationOverrideToken = systemPromptOverrideToken;
 			void Promise.resolve()
 				.then(() => submission.wait(context))
 				.then(
@@ -1143,7 +1514,7 @@ export async function createDurableTuiSession(
 							if (reason !== "aborted") {
 								reportBoundaryError(`agent_before_settle continuation ended unanswered: ${reason}`);
 							}
-							await settleRun();
+							await settleRun(() => discardSystemPromptOverride(continuationOverrideToken));
 						}
 					},
 					(error) => {
@@ -1393,6 +1764,10 @@ export async function createDurableTuiSession(
 				let writtenInjection = 0;
 				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
+				// This preparation's own override token (rule 1); the race and pre-start
+				// failure cleanups clear exactly it and never a default, so they cannot drop
+				// the live run's override (ticket 020 §4.2 rule 3).
+				let ownOverrideToken: SystemPromptOverrideToken | undefined;
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
@@ -1402,6 +1777,8 @@ export async function createDurableTuiSession(
 							// success. Busy queueing never waits on this gate.
 							await assertModelAndAuth();
 							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
+							// Ticket 020 §4.2 rule 1: install before the messages are written.
+							ownOverrideToken = applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1416,7 +1793,9 @@ export async function createDurableTuiSession(
 						whenBusy: "steer" as const,
 					};
 					if (runState.running) {
-						// Raced into a live run: the busy path resolves at admission.
+						// Raced into a live run: the busy path resolves at admission. Rule 3:
+						// drop this preparation's OWN override, the input rides the live run.
+						discardSystemPromptOverride(ownOverrideToken);
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1431,12 +1810,18 @@ export async function createDurableTuiSession(
 					preparationSubmissions++;
 					prep.release();
 				};
-				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-				if (admission !== undefined) {
-					await admission;
-					return "queued";
+				try {
+					await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+					if (admission !== undefined) {
+						await admission;
+						return "queued";
+					}
+					await submitInputChecked(submitPromise, writtenInjection);
+				} catch (error) {
+					// Pre-start failure: drop this preparation's own override.
+					discardSystemPromptOverride(ownOverrideToken);
+					throw error;
 				}
-				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			followUp: async (
@@ -1478,6 +1863,10 @@ export async function createDurableTuiSession(
 				let writtenInjection = 0;
 				let admission: Promise<void> | undefined;
 				let submitPromise: Promise<void> = Promise.resolve();
+				// This preparation's own override token (rule 1); the race and pre-start
+				// failure cleanups clear exactly it and never a default, so they cannot drop
+				// the live run's override (ticket 020 §4.2 rule 3).
+				let ownOverrideToken: SystemPromptOverrideToken | undefined;
 				const prepareAndSubmit = async (): Promise<void> => {
 					try {
 						if (prep.claimed) {
@@ -1487,6 +1876,8 @@ export async function createDurableTuiSession(
 							// success. Busy queueing never waits on this gate.
 							await assertModelAndAuth();
 							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
+							// Ticket 020 §4.2 rule 1: install before the messages are written.
+							ownOverrideToken = applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1501,7 +1892,9 @@ export async function createDurableTuiSession(
 						whenBusy: "followUp" as const,
 					};
 					if (runState.running) {
-						// Raced into a live run: the busy path resolves at admission.
+						// Raced into a live run: the busy path resolves at admission. Rule 3:
+						// drop this preparation's OWN override, the input rides the live run.
+						discardSystemPromptOverride(ownOverrideToken);
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1516,17 +1909,28 @@ export async function createDurableTuiSession(
 					preparationSubmissions++;
 					prep.release();
 				};
-				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-				if (admission !== undefined) {
-					await admission;
-					return "queued";
+				try {
+					await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+					if (admission !== undefined) {
+						await admission;
+						return "queued";
+					}
+					await submitInputChecked(submitPromise, writtenInjection);
+				} catch (error) {
+					// Pre-start failure: drop this preparation's own override.
+					discardSystemPromptOverride(ownOverrideToken);
+					throw error;
 				}
-				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
 				if (!runState.running && !runState.compacting) return;
 				runState.abortRequested = true;
+				// Ticket 020 §4.2 rule 2: abort is one of the run's ends. Clearing here also
+				// covers an abort that lands before the run starts (the submission settles
+				// without any agent_end, so the settle path would never fire). A later
+				// settle's clear is a no-op against an already-dropped token.
+				discardLiveSystemPromptOverride();
 				await root.abort(context);
 			},
 			abortCompaction: (): void => {
@@ -1679,11 +2083,33 @@ export async function createDurableTuiSession(
 				return session.clearQueue();
 			},
 			getActiveToolNames: (): string[] => [...activeToolNames],
-			getCallableToolNames: (): string[] => [...activeToolNames],
+			getCallableToolNames: (): string[] => {
+				// Not resolved yet: report nothing rather than the active list, so
+				// model-only tools are never resolvable through this surface.
+				return callableToolNames === undefined ? [] : [...callableToolNames];
+			},
 			getAllTools: (): ToolInfo[] => {
 				const stableInfos = new Map<string, ToolInfo>();
 				for (const info of session.getAllTools()) stableInfos.set(info.name, info);
-				return [...toolRegistrations.values()].map((tool) => {
+				const discoveryInfo = (
+					tool: ToolRegistration,
+					reachesTools: () => "all" | readonly string[],
+				): ToolInfo => ({
+					name: tool.name,
+					description: tool.description,
+					parameters: tool.parameters as ToolInfo["parameters"],
+					exposure: DISCOVERY_TOOL_EXPOSURE,
+					reachesTools,
+					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
+				});
+				const infos: ToolInfo[] = [...toolRegistrations.values()].map((tool) => {
+					// The durable discovery tools keep their fork-synthesized metadata
+					// whether active or not: the MCP extension's `ensureDiscoveryActive`
+					// activates by `name` + truthy `reachesTools` on this surface.
+					const discovery = discoveryRegistrations.get(tool.name);
+					if (discovery !== undefined && discovery.tool === tool) {
+						return discoveryInfo(tool, discovery.reachesTools);
+					}
 					const original = stableInfos.get(tool.name);
 					// A stable tool that is not this name's builtin path is a
 					// bridged extension tool: keep the original definition metadata.
@@ -1713,24 +2139,96 @@ export async function createDurableTuiSession(
 						sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
 					};
 				});
+				// Inactive discovery tools stay on the configured surface (upstream
+				// `pi.getAllTools()` reports configured tools, active or not), so
+				// `ensureDiscoveryActive` can see and activate them before any MCP
+				// server connects. The active-cache entries above always win: a
+				// name they hold is either the discovery tool itself or, via the
+				// bridge's occupancy check, a third-party tool of the same name.
+				for (const [name, discovery] of discoveryRegistrations) {
+					if (toolRegistrations.has(name)) continue;
+					infos.push(discoveryInfo(discovery.tool, discovery.reachesTools));
+				}
+				// The precise exposure mapping (ticket 020 A-WP5a) keeps codemode
+				// (`callers: ["tools"]`) and deferred (`deferred: true` until
+				// tool_search loads them) bridged tools off the model face, but
+				// `pi.getAllTools()` reports configured tools, active or not:
+				// re-attach their stable metadata, or the MCP extension's
+				// `before_agent_start` would re-list codemode-covered servers in its
+				// own section (its `listed` set reads this surface) and a mirrored
+				// codemode tool call would skip the seam's server-wait (its
+				// `reachesTools` lookup reads this surface too).
+				for (const [name, original] of stableInfos) {
+					if (toolRegistrations.has(name) || !toolBridge.mirroredToolNames.has(name)) continue;
+					infos.push({
+						name: original.name,
+						description: original.description,
+						parameters: original.parameters as ToolInfo["parameters"],
+						...(original.outputSchema === undefined ? {} : { outputSchema: original.outputSchema }),
+						...(original.promptGuidelines === undefined
+							? {}
+							: { promptGuidelines: [...original.promptGuidelines] }),
+						exposure: original.exposure,
+						...(original.namespace === undefined ? {} : { namespace: original.namespace }),
+						...(original.annotations === undefined ? {} : { annotations: { ...original.annotations } }),
+						...(original.reachesTools === undefined ? {} : { reachesTools: original.reachesTools }),
+						sourceInfo: original.sourceInfo,
+					});
+				}
+				return infos;
 			},
 			getToolDefinition: (name: string): ToolDefinition | undefined =>
 				toolRegistrations.get(name) as unknown as ToolDefinition | undefined,
 			setActiveToolsByName: (names: readonly string[]): void => {
-				const snapshot = registry.snapshot();
-				const all = snapshot.tools().map((pair) => pair.tool);
-				const removals = all.filter((tool) => !names.includes(tool.name));
-				// The stored `{ remove }` filter is replaced as a whole, so an
-				// empty removal list re-enables tools removed earlier.
-				void root
-					.configure({ tools: { remove: removals } }, context)
-					.then(() => {
-						refreshToolCacheFromRegistry();
-						// Active-set changes bypass _refreshToolRegistry; keep the
-						// mirror honest (oldfox review C2).
-						reconcileToolBridge();
-					})
-					.catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
+				// The caller's list may be stale: a peer extension registering tools
+				// in the same session_start reads `getActiveTools()` before those
+				// tools reach this cache, and treating them as "not in names" would
+				// write them into `{ remove }`. Capture the observed set first,
+				// refresh the durable state, then compute removals against both.
+				const observed = [...activeToolNames];
+				void (async () => {
+					let freshNames: ReadonlySet<string> | undefined;
+					try {
+						const agent = await root.agent(context);
+						refreshToolCache(agent.tools);
+						refreshCallableCache(agent.callable);
+						freshNames = new Set(agent.tools.map((tool) => tool.name));
+					} catch (error) {
+						console.error("[durable-tui] setActiveToolsByName state refresh failed:", error);
+					}
+					const all = registry
+						.snapshot()
+						.tools()
+						.map((pair) => pair.tool);
+					// Script-only tools (`callers: ["tools"]`, e.g. codemode's internal
+					// `pi.codemode.models.*`) are never part of the model-visible active
+					// set; dropping them from the registry would silently break the
+					// scripts that call them, so they stay enabled. Deferred tools are
+					// not loaded yet — they are not in `names` and not in the model
+					// face either, and removing them would hide them from tool_search
+					// and codemode scripts with no way to self-heal (P1-1). Names may
+					// repeat across extensions; one removal per name.
+					const removals = new Map<string, ToolRegistration>();
+					for (const tool of all) {
+						if (names.includes(tool.name)) continue;
+						if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
+						if (tool.deferred === true) continue;
+						// A tool the fresh state has enabled but the observed set did
+						// not carry was registered after the caller's snapshot: the
+						// caller never saw it, so "not in names" is no removal intent
+						// (P2-1). A tool absent from the fresh state is a stored
+						// removal that must persist through the wholesale replace.
+						if (freshNames?.has(tool.name) === true && !observed.includes(tool.name)) continue;
+						if (!removals.has(tool.name)) removals.set(tool.name, tool);
+					}
+					// The stored `{ remove }` filter is replaced as a whole, so an
+					// empty removal list re-enables tools removed earlier.
+					await root.configure({ tools: { remove: [...removals.values()] } }, context);
+					refreshToolCacheFromRegistry();
+					// Active-set changes bypass _refreshToolRegistry; keep the
+					// mirror honest (oldfox review C2).
+					reconcileToolBridge();
+				})().catch((error) => console.error("[durable-tui] setActiveToolsByName failed:", error));
 			},
 			waitForIdle: async (): Promise<void> => {
 				while (runState.running || runState.compacting) await sleep(100);
@@ -1747,6 +2245,30 @@ export async function createDurableTuiSession(
 				}
 				loader.additionalExtensionPaths.push(...paths);
 			},
+			// Filtered boot submode (P2-4): /reload re-resolves
+			// additionalExtensionPaths but a CLI path's presence would stay frozen
+			// at facade creation, while upstream discovery re-reads settings on
+			// every reload. Resync the builtin:mcp CLI path from the *current*
+			// settings before handing the reload to the raw session.
+			...(options.builtinMcpCliPathGate === true
+				? {
+						reload: async (reloadOptions?: Parameters<AgentSession["reload"]>[0]): Promise<unknown> => {
+							const loader = services.resourceLoader as unknown as {
+								additionalExtensionPaths?: string[];
+							};
+							if (Array.isArray(loader.additionalExtensionPaths)) {
+								const enabled = await shouldLoadBuiltInMcpViaCliPath(location.cwd, getAgentDir());
+								const withoutBuiltin = loader.additionalExtensionPaths.filter(
+									(path) => path !== BUILTIN_MCP_PATH,
+								);
+								loader.additionalExtensionPaths.length = 0;
+								if (enabled) loader.additionalExtensionPaths.push(BUILTIN_MCP_PATH);
+								loader.additionalExtensionPaths.push(...withoutBuiltin);
+							}
+							return session.reload(reloadOptions);
+						},
+					}
+				: {}),
 			dispose: (): void => {
 				session.dispose();
 				void closeDurable().catch((error) => console.error("[durable-tui] close failed:", error));

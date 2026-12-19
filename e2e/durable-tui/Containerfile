@@ -11,7 +11,7 @@ FROM docker.io/library/node:24-bookworm-slim
 RUN sed -i 's|http://deb.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g' \
 		/etc/apt/sources.list.d/debian.sources \
 		&& apt-get update \
-		&& apt-get install -y --no-install-recommends tmux procps perl ripgrep fd-find \
+		&& apt-get install -y --no-install-recommends tmux procps perl ripgrep fd-find uuid-runtime \
 		&& ln -s /usr/bin/fdfind /usr/local/bin/fd \
 		&& rm -rf /var/lib/apt/lists/*
 # perl: run.sh calls shasum(1). tmux panes must use bash, not dash: the suite

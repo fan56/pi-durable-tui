@@ -241,6 +241,8 @@ describe("resolveEntryDecision", () => {
 				noExtensions: true,
 				withExtensions: false,
 				extraExtensions: ["./ext.ts"],
+				systemPrompt: undefined,
+				appendSystemPrompt: [],
 			},
 		});
 	});
@@ -257,6 +259,8 @@ describe("resolveEntryDecision", () => {
 			noExtensions: false,
 			withExtensions: false,
 			extraExtensions: [],
+			systemPrompt: undefined,
+			appendSystemPrompt: [],
 		});
 	});
 });
@@ -296,6 +300,33 @@ describe("printEntryFlags", () => {
 		const printArgs = await parsePrint(["-p", "--", "--with-extensions"]);
 		expect(printArgs?.withExtensions).toBe(false);
 		expect(printArgs?.options).toEqual({ mode: "text", initialMessage: "--with-extensions", messages: [] });
+	});
+
+	it("carries --system-prompt and repeatable --append-system-prompt into the boot flags", async () => {
+		const printArgs = await parsePrint([
+			"-p",
+			"--system-prompt",
+			"custom prompt",
+			"--append-system-prompt",
+			"first",
+			"--append-system-prompt",
+			"second",
+			"hi",
+		]);
+		expect(printArgs).not.toBeNull();
+		if (printArgs === null) return;
+		const flags = printEntryFlags(printArgs.parsed, printArgs.withExtensions);
+		expect(flags.systemPrompt).toBe("custom prompt");
+		expect(flags.appendSystemPrompt).toEqual(["first", "second"]);
+	});
+
+	it("defaults the system prompt flags to unset", async () => {
+		const printArgs = await parsePrint(["-p", "hi"]);
+		expect(printArgs).not.toBeNull();
+		if (printArgs === null) return;
+		const flags = printEntryFlags(printArgs.parsed, printArgs.withExtensions);
+		expect(flags.systemPrompt).toBeUndefined();
+		expect(flags.appendSystemPrompt).toEqual([]);
 	});
 });
 

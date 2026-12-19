@@ -256,6 +256,8 @@ interface TuiArgs {
 	noExtensions: boolean;
 	withExtensions: boolean;
 	extraExtensions: string[];
+	systemPrompt: string | undefined;
+	appendSystemPrompt: string[];
 	list: boolean;
 }
 
@@ -268,6 +270,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 		noExtensions: false,
 		withExtensions: false,
 		extraExtensions: [],
+		systemPrompt: undefined,
+		appendSystemPrompt: [],
 		list: false,
 	};
 	for (let i = 0; i < argv.length; i++) {
@@ -302,6 +306,12 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-e":
 				args.extraExtensions.push(value());
 				break;
+			case "--system-prompt":
+				args.systemPrompt = value();
+				break;
+			case "--append-system-prompt":
+				args.appendSystemPrompt.push(value());
+				break;
 			case "--session":
 				args.sessionId = value();
 				break;
@@ -311,7 +321,7 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "--help":
 			case "-h":
 				process.stdout.write(
-					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
+					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--system-prompt TEXT] [--append-system-prompt TEXT]... [--list] [--version|-v]\n" +
 						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n" +
 						"       pi-durable-tui --mode rpc [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
@@ -458,6 +468,19 @@ export async function main(): Promise<void> {
 	} else {
 		console.error("[durable-tui] extensions: 0 loaded (--no-extensions)");
 	}
+	// Filtered boot (default mode with a non-empty disabled list) turns upstream
+	// discovery off, which under upstream semantics also skips built-in
+	// extensions (resource-loader keeps only CLI paths under noExtensions). The
+	// built-in MCP extension must still load here — the manifest's disabled list
+	// manages settings packages only, never built-ins — so it rides on the CLI
+	// path mechanism, the same route upstream uses for `-e builtin:<name>`
+	// (which always enables). Because a CLI path bypasses the settings gate, the
+	// gate itself is evaluated per session inside createDurableTuiSession (the
+	// same `-builtin:mcp` check upstream discovery applies, re-read per session
+	// cwd and per current settings — P2-4): only the boot-mode facts live here.
+	// A user's explicit --no-extensions keeps upstream semantics: no built-in
+	// extensions at all.
+	const builtinMcpCliPathGate = extensionMode === "enabled" && skipUpstreamExtensions;
 
 	// Switch-host base options are reused for every later switch; cwd and the
 	// per-switch fields (sessionId, importPlan, seedAgent, sidecar,
@@ -469,6 +492,13 @@ export async function main(): Promise<void> {
 		// Only a filtered boot set asks upstream to skip settings packages; the
 		// default with nothing disabled and --with-extensions leave it on.
 		...(skipUpstreamExtensions ? { noExtensions: true } : {}),
+		// Only the filtered boot submode evaluates the builtin:mcp settings gate
+		// per session (see above); default/all boots leave upstream discovery in
+		// charge and --no-extensions loads no built-ins at all.
+		...(builtinMcpCliPathGate ? { builtinMcpCliPathGate: true } : {}),
+		// CLI system prompt flags, the same loader options upstream main.ts passes.
+		...(bootFlags.systemPrompt === undefined ? {} : { systemPrompt: bootFlags.systemPrompt }),
+		...(bootFlags.appendSystemPrompt.length === 0 ? {} : { appendSystemPrompt: bootFlags.appendSystemPrompt }),
 		// The /sessions picker ships with the entry itself; explicit CLI paths
 		// (and even --no-extensions) keep it loaded.
 		//

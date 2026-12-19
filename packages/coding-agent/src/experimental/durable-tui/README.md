@@ -1,4 +1,4 @@
-# durable-tui (v0.15.0)
+# durable-tui (v0.16.0)
 
 The stable interactive-mode TUI (`packages/coding-agent/src/modes/interactive/`,
 unmodified) running on the durable backend (`@earendil-works/pi-durable`
@@ -16,7 +16,10 @@ node --import <repo>/packages/coding-agent/src/experimental/source-resolver.ts \
 
 Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 `--provider P --model M` · `--no-extensions|-ne` · `--with-extensions` ·
-`-e PATH` (extra extension, repeatable) · `-p` / `--mode text|json` (print
+`-e PATH` (extra extension, repeatable) · `--system-prompt TEXT` (replace the
+SYSTEM.md-derived prompt; effective in interactive, print, and RPC modes) ·
+`--append-system-prompt TEXT` (append paragraphs after APPEND_SYSTEM.md,
+repeatable) · `-p` / `--mode text|json` (print
 模式) · `--mode rpc` (upstream RPC mode on the durable session; wins over
 `-p` like upstream) · `--list` (print recorded sessions) · `--version|-v`
 (print `pi-durable-tui <version>` and exit) · `-h`. The local launcher
@@ -26,6 +29,33 @@ Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 减去 `/extensions` 保存的禁用清单（没保存过清单 = 全量加载，与原版 pi 一致）；
 `--no-extensions` 不加载任何 settings 扩展包、也不读清单；`--with-extensions`
 忽略禁用清单全量加载。
+
+**内置扩展**：门面始终把内置 MCP 扩展经 `extensionFactories` 传入（与上游
+main.ts 的传法一致），因此配置了 `mcp.json` 后无需 `-e` 即可获得 MCP 工具；
+settings 里的 `-builtin:mcp` 在上游发现开启时（默认与 `--with-extensions`）
+照常禁用它。禁用清单只管理 settings 扩展包，内置扩展不在其管理范围内：
+清单勾掉的包走 filtered boot（上游 `noExtensions` + 显式路径），此时内置
+MCP 改经 CLI 路径（即上游 `-e builtin:mcp` 的通道）保持加载；用户显式
+`--no-extensions` 遵循上游语义，内置扩展一律不加载。filtered boot 子模式下
+是否携带内置 MCP 按每个会话自己的目录与当时的 settings 现算（上游发现同一套
+`-builtin:mcp` 检查，逐会话重读），因此切换会话与交互 `/reload` 后都会重算；
+注意 `/extensions` 命令触发的 reload 不重算该门控。其余内置扩展
+（`codemode`、`tool-search`、`llama.cpp`）未被 durable 桥接，不传入：
+`-e builtin:<name>` 引用它们会报 unknown built-in extension。
+
+**MCP pending 命名空间同步**（票 020 A-WP5b）：fork 自有的非 builtin inline
+factory（`pending-namespaces.ts`，非用户扩展，经同一 `extensionFactories`
+通道传入）把 stable 运行时 pending 表里的 MCP 命名空间同步给工具桥，桥以
+`pending: true` 声明到 durable 的 `namespaces`。效果与上游一致：服务器还在
+连接时，codemode 脚本就能调用该命名空间的 `<ns>__<tool>`，调用会等待，工具
+到达后（桥再次同步）执行。与上游的两处差异（读码核实）：
+
+- durable 对 pending 命名空间的脚本调用最多等 60 秒（durable
+  `harness/tool.ts` 的 `PENDING_TOOL_WAIT_MS`），上游没有这个统一上限；连接
+  失败时 `ready` settle 即解除 `pending`（factory 的续延推新快照触发桥
+  sync），停等的调用立即报 unavailable，一般等不满 60 秒（60 秒保留为兜底）。
+- 上游把 `ready` reject 的原因（连接错误、需要 `/mcp login`）带给脚本调用；
+  durable 只回通用 unavailable 文案，原因文本丢失。
 
 `/extensions` 维护禁用清单（schema 2，存 `~/.pi/agent/durable-tui-extensions.json`,
 override path: `PI_DURABLE_EXT_CONFIG`）：勾掉的包下次启动不加载，重新开启的包
@@ -55,7 +85,7 @@ orphan locks are healed when the factory acquires the lock.
 | `headless-session.ts` | the externally-driven headless session contract: the single typed place reaching AgentSession private seams (ticket 009 resolution 7) |
 | `harness-setup.ts` | durable Harness wiring: coding registry, execution envs, model/settings resolution (moved from the removed upstream experimental durable dir) |
 | `event-adapter.ts` | durable `AgentEvent` → pi-agent-core `AgentEvent`; folds streamed deltas, buffers tool output, normalizes string user content, drops positional system messages |
-| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified |
+| `tool-bridge.ts` | v0.2: mirrors ACTIVE stable extension tools into the durable registry (same-name reinstall) and forwards durable tool calls as stable `tool_call` events — this is what makes stable's built-in MCP integration run unmodified. Exposure mapping (ticket 020 `exposure-mapping.ts`): `model-only` → `callers: ["model"]`，`codemode` → `callers: ["tools"]` + namespace，`deferred` → `deferred: true` + namespace（命名空间按 D-5a：description 缺省补空串、aliases 丢弃）——前三者精确、无提示；发现工具（durable `codemode` / `tool_search`，门面已装，经 `discoveryToolsAvailable` 传入）不可用时 codemode / deferred 回退为 direct 降级镜像并打一条 stderr 提示——该降级路径在生产不可达：门面恒传 `discoveryToolsAvailable: true`，发现工具安装失败会让会话创建失败并报错，不会静默降级；`hidden` 不镜像 |
 | `transcript-rebuild.ts` | durable active entries → `SessionManager` entry chain, so `--continue` renders history |
 | `session-location.ts` | session directories + locks under the isolated p1 root |
 | `lock.ts` | self-contained `<session-dir>.lock` directory lock with an orphan-healing refresher (replaces `proper-lockfile`) |
@@ -75,11 +105,13 @@ orphan locks are healed when the factory acquires the lock.
 | `activity-panel.ts` | v0.7: the activity panel — one viewport above the editor alternating live model thinking (🧠) and live tool output (🔧 + elapsed), auto-hiding on settle; ships always-on with the entry |
 | `extension-picker.ts` | v0.5: selection persistence + global-package discovery shared by boot and `/extensions`; `resolveExtensionBootPlan` decides upstream discovery vs. explicit enabled paths |
 | `prompt.ts` | durable prompt extension: system prompt sections and context files (moved from the removed upstream experimental durable dir) |
+| `pending-namespaces.ts` | 票 020 A-WP5b：fork 自有的非 builtin inline factory（经 `extensionFactories` 传入，`<inline:durable-pending-namespaces>`），在 stable 运行时内读 `pi.getPendingNamespaces()`（pending 表唯一读取口，票 020 C-3），把 `{ name, description }` 快照（D-5a：description 缺省补空串）经共享 holder 推给工具桥；读表点为构造时与每次 `before_agent_start`，另给每个 pending 表项挂 `ready` 续延，工具到达或连接失败即时推新快照并触发桥 sync。无状态：`/reload` 重复构造只做快照替换，过期 runtime 的读表抛错被吞 |
+| `bridge-prompt.ts` | 票 020 A2：包装 `pi-prompt` 的 `tools` 与 `rules` 两段，把桥接工具的 `promptSnippet` / `promptGuidelines` 带进系统提示。已知耦合：`wrapSection` 完全接管 `tools` / `rules` 两个 key，第三方扩展若也提供同名 section，其内容会被静默覆盖（票 020 §8 登记） |
 | `prompt-parity.ts` | 提示词对齐纯函数：`/skill:name` 与模板展开、`before_agent_start` 调用 |
 | `context-events.ts` | 请求期 `context` / `context_with_system` 事件的分发扩展 |
 | `subagent.ts` | durable subagent tool (task-owned child conversation) (moved from the removed upstream experimental durable dir) |
 | `print-mode-entry.ts` | print / rpc 模式参数解析与非交互入口（rpc 模式接管 stdout、拒绝 `@file`、进程退出前等待 durable 关闭） |
-| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打） |
+| `exposure-mapping.ts` | upstream `ToolExposure` → durable registration fields 的纯映射：`direct`/`model-only` 精确，`hidden` 排除，`codemode`/`deferred` 降级为 direct 镜像（降级提示只对这两类打；仅当 `discoveryToolsAvailable` 为 false，生产里门面恒传 true，该分支不可达） |
 | `fatal-switch-teardown.ts` | 切换失败且回退也失败时的致命收尾：交互/print/RPC 三种入口打印恢复步骤（`--session <id>` 重新打开）并以非 0 退出码退出 |
 | `update-check.ts` | fork update check against `@aiwayds/pi-durable-tui` on npm (24h throttle, cache in the agent dir, silent failures) |
 
@@ -162,6 +194,7 @@ durable 没有 JSONL 会话文件，导入/分叉统一为「一段历史 → �
 - `context_edit` 的替换内容对 `bashExecution` / `branch_summary` 目标不生效（`replacement: null` 仍会丢弃目标）。
 - `/fork` 选择器只列当前活动转录里的用户消息；在保留段第一条用户消息之前分叉只能得到「摘要 + 空」；fork 不带扩展会话文档、任务、compaction 之前的历史与累计用量。
 - `/resume` 源 cwd 不存在时选 Fork，上游生成的派生 JSONL 文件会按普通会话导入，该派生文件不清理。
+- durable 自带的 `codemode`、`tool_search`、`builtin:mcp` 在第三方注册同名工具或同名扩展时不让出（上游的 replaceable 语义是同名后来者接管，fork 的安装顺序与同名 reinstall 语义相反：先装者占位），第三方同名注册不生效也不报错。
 
 ## Verified (2026-10-08, real model)
 
@@ -187,7 +220,16 @@ v0.2: **stable MCP reuse end-to-end** — hand-written stdio MCP server
 panel (server status); footer and MCP co-exist; extension commands dispatch
 from the facade prompt path.
 
+系统提示按上游三段组装（票 020 A2）：SYSTEM.md（preamble）、APPEND_SYSTEM.md
+（addendum）与当前模型（model 段）都进入请求的 system 消息；`--system-prompt`
+替换 SYSTEM.md 得到的部分、`--append-system-prompt` 追加段落，交互、print、
+RPC 三种模式一致。经工具桥接入的扩展工具把 `promptSnippet` /
+`promptGuidelines` 带进 tools 与 rules 段（bridge-prompt 扩展）；durable 自带
+的 `codemode` 与 `tool_search` 默认不向模型声明，由 MCP 扩展按需激活，系统提示
+里的 codemode 说明段只在 codemode 工具被提供给模型时渲染（discovery-prompt-gate）。
+
+`before_agent_start` 的 `systemPrompt` 覆盖已接线（wayfinder 票 020 B-WP2b）：处理器返回的覆盖文本以请求期投影作用于本次 run 的每次模型请求，不写进转录；run 结束（含起跑前失败、abort）即清空。清空按 preparation 自己的 token 计：进行中排队（含竞速成排队）的输入只丢弃它自己安装的覆盖，不清流式 run 的活覆盖；该输入经 `agent_before_settle` 续跑链搭上仍活着的旧覆盖时，链上请求继续带旧覆盖（与稳定会话一次 run 覆盖其 steer/follow-up 轮一致），链 settle 后的下一个 run 用普通提示。进程重启后的续跑部分回到普通提示。
+
 ## Not wired（按当前阶段的设计）
 
-`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
 已知差异见仓库根 `README.md` 的「已知差异」小节。

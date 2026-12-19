@@ -6,7 +6,7 @@ import type { BeforeAgentStartTrigger } from "../src/core/extensions/runner.ts";
 import type { PromptTemplate } from "../src/core/prompt-templates.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
-import { normalizeBuildSystemPromptOptions } from "../src/core/system-prompt.ts";
+import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../src/core/system-prompt.ts";
 import {
 	type BeforeAgentStartMessage,
 	type BeforeAgentStartRunner,
@@ -66,6 +66,51 @@ function makeRunner(
 		},
 	};
 	return { runner, calls };
+}
+
+/** Result a fake `before_agent_start` handler returns, in the `BeforeAgentStartEventResult` shape. */
+type FakeHandlerResult = { systemPrompt?: string };
+
+/** Event surface the fake dispatch loop gives its handlers, mirroring upstream's. */
+type FakeHandlerEvent = {
+	systemPrompt: string;
+	systemPromptOptions: ReturnType<typeof normalizeBuildSystemPromptOptions>;
+};
+
+/**
+ * Fake runner that dispatches handlers the way upstream `emitBeforeAgentStart` does
+ * (core/extensions/runner.ts:1444-1489): all handlers share one normalized options object,
+ * `event.systemPrompt` re-renders `buildSystemPrompt(currentOptions)` at read time, a returned
+ * `systemPrompt` overwrites `currentOptions.forceSystemPrompt`, and a throwing handler is
+ * recorded and skipped without stopping the remaining handlers (upstream reports it via
+ * `emitError`, runner.ts:1478-1487).
+ */
+function makeUpstreamDispatchRunner(
+	handlers: readonly ((event: FakeHandlerEvent) => Promise<FakeHandlerResult | undefined>)[],
+): { runner: BeforeAgentStartRunner; handlerErrors: unknown[] } {
+	const handlerErrors: unknown[] = [];
+	const runner: BeforeAgentStartRunner = {
+		emitBeforeAgentStart: async (_trigger, systemPromptOptions) => {
+			const currentOptions = normalizeBuildSystemPromptOptions(systemPromptOptions);
+			const renderCurrentSystemPrompt = (): string => buildSystemPrompt(currentOptions);
+			for (const handler of handlers) {
+				try {
+					const event: FakeHandlerEvent = {
+						get systemPrompt() {
+							return renderCurrentSystemPrompt();
+						},
+						systemPromptOptions: currentOptions,
+					};
+					const result = await handler(event);
+					if (result?.systemPrompt !== undefined) currentOptions.forceSystemPrompt = result.systemPrompt;
+				} catch (error) {
+					handlerErrors.push(error);
+				}
+			}
+			return { messages: [], systemPromptOptions: currentOptions };
+		},
+	};
+	return { runner, handlerErrors };
 }
 
 afterEach(() => {
@@ -182,10 +227,10 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages, systemPromptIgnored: false });
+			).toEqual({ messages });
 		});
 
-		test("reports no messages and no ignored prompt when handlers return nothing", async () => {
+		test("reports no messages and no override when handlers return nothing", async () => {
 			const { runner } = makeRunner();
 
 			expect(
@@ -194,10 +239,10 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages: [], systemPromptIgnored: false });
+			).toEqual({ messages: [] });
 		});
 
-		test("flags a handler systemPrompt override as ignored", async () => {
+		test("exposes a handler systemPrompt override as the outcome's override text", async () => {
 			const { runner } = makeRunner([], "replacement prompt");
 
 			expect(
@@ -206,19 +251,64 @@ describe("durable-tui prompt parity", () => {
 					prompt: "hello",
 					systemPromptOptions: { cwd: "/tmp" },
 				}),
-			).toEqual({ messages: [], systemPromptIgnored: true });
+			).toEqual({ messages: [], systemPrompt: "replacement prompt" });
 		});
 
-		test("does not flag a base systemPrompt override that handlers left untouched", async () => {
+		test("omits systemPrompt when handlers leave the base prompt untouched", async () => {
 			const { runner } = makeRunner([], "same base prompt");
 
-			expect(
-				await runBeforeAgentStart(runner, {
-					trigger: "prompt",
-					prompt: "hello",
-					systemPromptOptions: { cwd: "/tmp", forceSystemPrompt: "same base prompt" },
-				}),
-			).toEqual({ messages: [], systemPromptIgnored: false });
+			const outcome = await runBeforeAgentStart(runner, {
+				trigger: "prompt",
+				prompt: "hello",
+				systemPromptOptions: { cwd: "/tmp", forceSystemPrompt: "same base prompt" },
+			});
+
+			expect(outcome).toEqual({ messages: [] });
+			expect("systemPrompt" in outcome).toBe(false);
+		});
+
+		test("merges multiple handler overrides like upstream: last one wins and later handlers see earlier ones", async () => {
+			const seenBySecondHandler: string[] = [];
+			const { runner } = makeUpstreamDispatchRunner([
+				async () => ({ systemPrompt: "first override" }),
+				async (event) => {
+					seenBySecondHandler.push(event.systemPrompt, event.systemPromptOptions.forceSystemPrompt ?? "");
+					return { systemPrompt: "second override" };
+				},
+			]);
+
+			const outcome = await runBeforeAgentStart(runner, {
+				trigger: "prompt",
+				prompt: "hello",
+				systemPromptOptions: { cwd: "/tmp" },
+			});
+
+			// The second handler sees the first handler's override both through the
+			// `event.systemPrompt` getter and the shared options object (runner.ts:1462-1465).
+			expect(seenBySecondHandler).toEqual(["first override", "first override"]);
+			// The last returned `systemPrompt` survives the merge (runner.ts:1472-1473).
+			expect(outcome.systemPrompt).toBe("second override");
+		});
+
+		test("a throwing handler is reported and skipped without stopping later handlers, like upstream", async () => {
+			const { runner, handlerErrors } = makeUpstreamDispatchRunner([
+				async () => {
+					throw new Error("handler exploded");
+				},
+				async () => ({ systemPrompt: "after error" }),
+			]);
+
+			const outcome = await runBeforeAgentStart(runner, {
+				trigger: "prompt",
+				prompt: "hello",
+				systemPromptOptions: { cwd: "/tmp" },
+			});
+
+			expect(handlerErrors).toHaveLength(1);
+			expect(handlerErrors[0]).toBeInstanceOf(Error);
+			// Upstream keeps the later handlers' effects after reporting the error
+			// (runner.ts:1478-1487), so the dispatch resolves and the override still lands.
+			expect(outcome.systemPrompt).toBe("after error");
 		});
 	});
 });

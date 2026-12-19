@@ -66,12 +66,13 @@ function makeSession(definitions: readonly ToolDefinition[] = []): AgentSession 
 	return { getToolDefinition: (name: string) => map.get(name) } as unknown as AgentSession;
 }
 
-function makeInput(toolNames: readonly string[]): PromptInput {
+function makeInput(toolNames: readonly string[], options: { piPrompt?: boolean } = {}): PromptInput {
 	return {
 		conversationId: "conversation",
 		agent: {
 			thinkingLevel: "off",
-			extensions: [],
+			// The real flow selects `pi-prompt`; the P2-3 cases drop it.
+			extensions: options.piPrompt === false ? [] : [{ name: "pi-prompt" }],
 			tools: toolNames.map((name) => ({ name })),
 			callable: [],
 			deferred: [],
@@ -242,5 +243,53 @@ describe("durable-tui bridge prompt", () => {
 		expect(options.customPrompt).toBeUndefined();
 		expect(options.appendSystemPrompt).toBeUndefined();
 		expect(options.model).toBeUndefined();
+	});
+
+	test("P2-2: the durable-side codemode and tool_search snippets surface only while active", () => {
+		const cwd = makeTempDir();
+		const session = makeSession();
+		const piPrompt = createPiPrompt(makeSettings(), cwd);
+		const bridge = createBridgePromptExtension({ session, settings: makeSettings(), fallbackCwd: cwd });
+
+		// Active: the discovery tools are in the request's active set (and not in
+		// the stable session's registry — makeSession has no definitions).
+		const active = makeInput(["read", "codemode", "tool_search"]);
+		const wrappedActive = applySectionWraps(piPrompt, bridge);
+		const toolsActive = renderSection(wrappedActive.get("tools")!, active);
+		const rulesActive = renderSection(wrappedActive.get("rules")!, active);
+		expect(toolsActive).toContain("- codemode: Run JavaScript that calls other tools");
+		expect(toolsActive).toContain("- tool_search: Search for tools that are not loaded yet and load the matches");
+		expect(rulesActive).toContain(
+			"- Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.",
+		);
+		// tool_search carries no guidelines upstream.
+		expect(rulesActive).not.toContain("tool_search");
+
+		// Inactive: not in the active set, no contribution anywhere.
+		const inactive = makeInput(["read", "bash"]);
+		const toolsInactive = renderSection(wrappedActive.get("tools")!, inactive);
+		expect(toolsInactive).not.toContain("- codemode:");
+		expect(toolsInactive).not.toContain("- tool_search:");
+	});
+
+	test("P2-3: with pi-prompt no longer selected, the wrap passes the wrapped sections through", () => {
+		const cwd = makeTempDir();
+		const session = makeSession([makeDefinition("memory_save", { snippet: "save a topic memory for later" })]);
+		const piPrompt = createPiPrompt(makeSettings(), cwd);
+		const bridge = createBridgePromptExtension({ session, settings: makeSettings(), fallbackCwd: cwd });
+		const wrapped = applySectionWraps(piPrompt, bridge);
+
+		// pi-prompt disabled: its own render answers, so no bridged snippet is
+		// substituted into a section nobody wrapped.
+		const without = makeInput(["read", "memory_save"], { piPrompt: false });
+		const toolsWithout = renderSection(wrapped.get("tools")!, without);
+		const baseTools = renderSection(piPrompt.sections!.find((section) => section.key === "tools")!, without);
+		expect(toolsWithout).toBe(baseTools);
+		expect(toolsWithout).not.toContain("save a topic memory for later");
+
+		// Contrast: with pi-prompt selected the same input gets the re-render.
+		const withExtension = makeInput(["read", "memory_save"]);
+		const toolsWith = renderSection(wrapped.get("tools")!, withExtension);
+		expect(toolsWith).toContain("- memory_save: save a topic memory for later");
 	});
 });

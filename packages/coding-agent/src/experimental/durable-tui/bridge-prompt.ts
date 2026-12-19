@@ -19,9 +19,13 @@
 // §8 registers.
 
 import { defineExtension, type Extension, type PromptInput, wrapSection } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
+import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
+import { codemodeToolSystemPromptContribution } from "../../extensions/codemode/tool.ts";
+import { createToolSearchToolDefinition } from "../../extensions/tool-search/tool.ts";
 import {
 	buildPiPromptSections,
 	loadPiPromptResources,
@@ -32,6 +36,35 @@ import {
 
 /** Section keys of `pi-prompt` this extension re-renders with the bridged tools added. */
 const WRAPPED_KEYS = ["tools", "rules"] as const;
+
+/** The extension whose `tools` / `rules` sections this wrap targets; the coupling ticket 020 §8 registers. */
+const PI_PROMPT_EXTENSION_NAME = "pi-prompt";
+
+/**
+ * The fork's discovery tools' prompt contributions, taken verbatim from the
+ * upstream tool definitions (`extensions/codemode/tool.ts`,
+ * `extensions/tool-search/tool.ts`): `codemode` and `tool_search` are
+ * registered only on the durable side (discovery-tools.ts), so the stable
+ * session's registry cannot supply their snippets (P2-2). Rendered only while
+ * the tool is in the request's active set.
+ */
+const DISCOVERY_PROMPT_CONTRIBUTIONS: ReadonlyMap<string, { snippet: string; guidelines: readonly string[] }> = new Map(
+	[
+		[
+			CODEMODE_TOOL_NAME,
+			{
+				snippet: codemodeToolSystemPromptContribution.snippet,
+				guidelines: [...codemodeToolSystemPromptContribution.guidelines],
+			},
+		],
+		[
+			TOOL_SEARCH_TOOL_NAME,
+			// The upstream definition carries the literal; `?? ""` only satisfies
+			// the optional typing.
+			{ snippet: createToolSearchToolDefinition().promptSnippet ?? "", guidelines: [] },
+		],
+	],
+);
 
 export interface BridgePromptOptions {
 	/** The facade's real AgentSession; bridged tools' `promptSnippet` / `promptGuidelines` come from its registry. */
@@ -72,6 +105,15 @@ export function createBridgePromptExtension(options: BridgePromptOptions): Exten
 			const extraSnippets: Record<string, string> = {};
 			const extraGuidelines: Record<string, string[]> = {};
 			for (const name of input.agent.tools.map((tool) => tool.name)) {
+				// The durable-side discovery tools never reach the stable registry:
+				// contribute their upstream texts while they are in the request's
+				// active set (P2-2).
+				const discovery = DISCOVERY_PROMPT_CONTRIBUTIONS.get(name);
+				if (discovery !== undefined) {
+					extraSnippets[name] = discovery.snippet;
+					if (discovery.guidelines.length > 0) extraGuidelines[name] = [...discovery.guidelines];
+					continue;
+				}
 				const definition = session.getToolDefinition(name);
 				if (definition === undefined) continue;
 				if (definition.promptSnippet !== undefined) extraSnippets[name] = definition.promptSnippet;
@@ -97,7 +139,16 @@ export function createBridgePromptExtension(options: BridgePromptOptions): Exten
 				// Spread: keep the wrapped section's key and `tag: false` — a fresh `{ key, render }` would re-tag the
 				// section and change the prompt structure the model sees.
 				...wrapped,
-				render: (input) => build(input)[key],
+				render: (input, context) => {
+					// The wrap targets the section keys `pi-prompt` owns. With
+					// `pi-prompt` no longer among the selected extensions (disabled),
+					// nobody re-rendered those keys — pass the wrapped section's own
+					// render through instead of substituting this build (P2-3).
+					if (!input.agent.extensions.some((extension) => extension.name === PI_PROMPT_EXTENSION_NAME)) {
+						return wrapped.render(input, context);
+					}
+					return build(input)[key];
+				},
 			})),
 		),
 	});
