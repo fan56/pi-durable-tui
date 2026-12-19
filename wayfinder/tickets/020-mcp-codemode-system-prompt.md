@@ -303,7 +303,7 @@ facade 侧的时序规则（修订（评审后）：第 2 条改为按 run / tok
 
 1. `runBeforeStart` 在 `runBeforeAgentStart` 返回后、写任何 `before_agent_start` 消息之前设置覆盖文本。
 2. **清空按 run 或 token id**：覆盖文本带键（facade 起跑时持有的 run / token id，具体 id 来源由实施时按当前代码选定）。`beforeRequest` 钩子只在「当前 run 的 id 等于覆盖的键」时投影；run X settle（含起跑前失败、abort）时只在覆盖的键等于 X 时清空。旧 run 晚到的 settle 不会清掉新 run 的覆盖。落地代码已提供这一语义的持有者 `createSystemPromptOverrideHolder()`（`6fc45b5ee`，单测 `clear only takes effect for the matching token`、`an old run's clear cannot drop a newer run's override`）；B-WP2b 只需在 facade 里用它，token 的来源由实施时按当前代码选定。
-3. 等待期间已有 run 起来、本次输入转为排队时：不设置，丢弃本次的覆盖文本。排队的 followUp 稍后开始新 run 时是否再触发 `before_agent_start` 未核实（N-6）；若触发，它设置自己的覆盖；若不触发，该 run 用普通提示。
+3. 等待期间已有 run 起来、本次输入转为排队时：本次 preparation **不设置**覆盖；它此前为自己安装的覆盖文本（若它确实起跑了 `before_agent_start`）按 token 丢弃，且**只丢弃自己的 token**——绝不清掉正在流式输出的那个 run 的活覆盖（修订 2026-12-19：落地初版在 `claimed === false` 的排队路径上用「默认清活覆盖」实现本条，会把流式 run 自己的覆盖中途清掉，run 1 之后的请求丢覆盖；已改为 preparation 记下 `applySystemPromptOverride` 返回的 token、排队与起跑前失败路径只清这个 token，回归用例 `durable-tui-system-prompt-override-integration.test.ts` 的「a prompt queued while a run streams…」固化）。排队的 followUp 稍后开始新 run 时是否再触发 `before_agent_start` 未核实（N-6）；落地代码里不触发（排队输入不经过 idle preparation），因此不安装新覆盖。它经由 `agent_before_settle` 的续跑链搭上仍活着的旧 run 覆盖时（规则 2：覆盖活到 run 的 settle，续跑链推迟 settle），续跑链上的请求仍带旧覆盖——与稳定会话「一次 run 的 forced prompt 覆盖其 steer/follow-up 轮」一致；链彻底 settle 后的下一个 run 用普通提示。
 4. 扩展在 `createCodingRegistry` 之后安装，保证排在 `pi-context-events` 之后执行（与上游「排在 `context` 处理器之后」一致；F-6 已证实钩子顺序等于安装顺序）。
 5. 删除 `notifySystemPromptIgnored` 的调用。README「Not wired」与 §「本轮不做」的对应行同步更新。
 6. `toolsAdded` 取自 `getCurrentSystemMessage(messages)`：durable 的工具声明就住在 system 消息里（D-8）。用注册表反推会与转录里实际的声明集不一致。
