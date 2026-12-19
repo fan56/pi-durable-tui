@@ -295,7 +295,9 @@ function makeInput(toolNames: readonly string[]): PromptInput {
 		conversationId: "conversation",
 		agent: {
 			thinkingLevel: "off",
-			extensions: [],
+			// The real selection includes `pi-prompt`; the bridge wrap checks for
+			// it and passes sections through otherwise (P2-3).
+			extensions: [{ name: "pi-prompt" }],
 			tools: toolNames.map((name) => ({ name })),
 			callable: [],
 			deferred: [],
