@@ -1,0 +1,203 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { restoreStdout } from "../src/core/output-guard.ts";
+import {
+	parsePrintArgs,
+	printEntryFlags,
+	resolveEntryDecision,
+	runDurableRpcMode,
+} from "../src/experimental/durable-tui/print-mode-entry.ts";
+
+function createFakeRuntimeHost(order: string[]) {
+	const session = {
+		subscribe: vi.fn(() => {
+			order.push("subscribe");
+			return () => {};
+		}),
+		agent: { subscribe: vi.fn(() => () => {}) },
+		bindExtensions: vi.fn(async (_bindings: Record<string, unknown>) => {
+			order.push("bindExtensions");
+		}),
+		isIdle: true,
+	};
+	const runtimeHost = {
+		session,
+		newSession: vi.fn(async () => undefined),
+		fork: vi.fn(async () => ({ cancelled: false, selectedText: "" })),
+		switchSession: vi.fn(async () => ({ cancelled: false })),
+		dispose: vi.fn(async () => {
+			order.push("dispose");
+		}),
+		takeUnreportedDiagnostics: vi.fn(() => []),
+		setRebindSession: vi.fn(() => {
+			order.push("setRebindSession");
+		}),
+	};
+	return { runtimeHost, session };
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	restoreStdout();
+});
+
+describe("parsePrintArgs rpc mode", () => {
+	it("recognizes --mode rpc without an interactive or print prompt", async () => {
+		const result = await parsePrintArgs(["--mode", "rpc"]);
+		expect(result?.kind).toBe("rpc");
+		expect(result?.parsed.mode).toBe("rpc");
+		expect(result?.withExtensions).toBe(false);
+	});
+
+	it("keeps upstream flags and --with-extensions out of unknownFlags", async () => {
+		const result = await parsePrintArgs([
+			"--mode",
+			"rpc",
+			"--provider",
+			"openai",
+			"--model",
+			"gpt-4o-mini",
+			"--session",
+			"sess-1",
+			"--with-extensions",
+		]);
+		expect(result?.kind).toBe("rpc");
+		expect(result?.parsed.provider).toBe("openai");
+		expect(result?.parsed.model).toBe("gpt-4o-mini");
+		expect(result?.parsed.session).toBe("sess-1");
+		expect(result?.parsed.unknownFlags.size).toBe(0);
+		expect(result?.withExtensions).toBe(true);
+	});
+
+	it("prefers rpc over -p when both are present", async () => {
+		const result = await parsePrintArgs(["-p", "--mode", "rpc", "hi"]);
+		expect(result?.kind).toBe("rpc");
+		expect(result?.parsed.print).toBe(true);
+		expect(result?.parsed.messages).toEqual(["hi"]);
+	});
+
+	it("routes rpc decisions to the rpc entry with boot flags", async () => {
+		const rpcArgs = await parsePrintArgs([
+			"--mode",
+			"rpc",
+			"--continue",
+			"--session",
+			"sess-2",
+			"--no-extensions",
+			"--with-extensions",
+			"-e",
+			"./ext.ts",
+		]);
+		const decision = resolveEntryDecision(rpcArgs);
+		expect(decision).toEqual({
+			path: "rpc",
+			rpcArgs,
+			flags: {
+				continueSession: true,
+				sessionId: "sess-2",
+				provider: undefined,
+				model: undefined,
+				noExtensions: true,
+				withExtensions: true,
+				extraExtensions: ["./ext.ts"],
+			},
+		});
+	});
+
+	it("maps rpc boot flags with printEntryFlags", async () => {
+		const rpcArgs = await parsePrintArgs(["--mode", "rpc", "--session-id", "sess-3", "--model", "sonnet"]);
+		expect(rpcArgs?.kind).toBe("rpc");
+		if (rpcArgs === undefined || rpcArgs === null) return;
+		expect(printEntryFlags(rpcArgs.parsed, rpcArgs.withExtensions)).toEqual({
+			continueSession: false,
+			sessionId: "sess-3",
+			provider: undefined,
+			model: "sonnet",
+			noExtensions: false,
+			withExtensions: false,
+			extraExtensions: [],
+		});
+	});
+});
+
+describe("runDurableRpcMode", () => {
+	it("delegates to upstream rpc mode: binds the RPC UI context, serves, then disposes on stdin EOF", async () => {
+		const order: string[] = [];
+		const { runtimeHost, session } = createFakeRuntimeHost(order);
+		const stdinEnd = new Set(process.stdin.listeners("end"));
+		const stdinData = new Set(process.stdin.listeners("data"));
+		const sigterm = new Set(process.listeners("SIGTERM"));
+		const sighup = new Set(process.listeners("SIGHUP"));
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+			order.push(`exit:${code ?? 0}`);
+		}) as never);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+
+		try {
+			void runDurableRpcMode(runtimeHost as unknown as AgentSessionRuntime);
+			await vi.waitFor(() => expect(session.bindExtensions).toHaveBeenCalledTimes(1));
+			const bindings = session.bindExtensions.mock.calls[0]?.[0] as {
+				mode?: string;
+				uiContext?: Record<string, unknown>;
+				commandContextActions?: Record<string, unknown>;
+			};
+			expect(bindings.mode).toBe("rpc");
+			expect(bindings.uiContext).toEqual(
+				expect.objectContaining({
+					select: expect.any(Function),
+					confirm: expect.any(Function),
+					input: expect.any(Function),
+					notify: expect.any(Function),
+				}),
+			);
+			expect(bindings.commandContextActions).toEqual(
+				expect.objectContaining({
+					newSession: expect.any(Function),
+					fork: expect.any(Function),
+					switchSession: expect.any(Function),
+				}),
+			);
+			expect(order.slice(0, 3)).toEqual(["setRebindSession", "subscribe", "bindExtensions"]);
+
+			await vi.waitFor(() => expect(process.stdin.listenerCount("end")).toBeGreaterThan(stdinEnd.size));
+			process.stdin.emit("end");
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
+			expect(order).toEqual(["setRebindSession", "subscribe", "bindExtensions", "dispose", "exit:0"]);
+		} finally {
+			for (const listener of process.stdin.listeners("end")) {
+				if (!stdinEnd.has(listener)) process.stdin.off("end", listener as (...args: unknown[]) => void);
+			}
+			for (const listener of process.stdin.listeners("data")) {
+				if (!stdinData.has(listener)) process.stdin.off("data", listener as (...args: unknown[]) => void);
+			}
+			for (const listener of process.listeners("SIGTERM")) {
+				if (!sigterm.has(listener)) process.off("SIGTERM", listener as (...args: unknown[]) => void);
+			}
+			for (const listener of process.listeners("SIGHUP")) {
+				if (!sighup.has(listener)) process.off("SIGHUP", listener as (...args: unknown[]) => void);
+			}
+		}
+	});
+
+	it("reports a startup failure to stderr, disposes the runtime host, and returns exit code 1", async () => {
+		const dispose = vi.fn(async () => {});
+		const runtimeHost = {
+			session: {
+				subscribe: vi.fn(() => {
+					throw new Error("rpc startup boom");
+				}),
+				agent: { subscribe: vi.fn(() => () => {}) },
+				bindExtensions: vi.fn(async () => {}),
+			},
+			dispose,
+			setRebindSession: vi.fn(),
+		};
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const exitCode = await runDurableRpcMode(runtimeHost as unknown as AgentSessionRuntime);
+
+		expect(exitCode).toBe(1);
+		expect(errorSpy).toHaveBeenCalledWith("durable-tui: rpc mode failed: rpc startup boom");
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+});

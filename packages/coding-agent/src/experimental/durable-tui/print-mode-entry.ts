@@ -1,19 +1,21 @@
-// Print-mode entry for durable-tui: parse upstream print-mode arguments and
-// run one non-interactive turn through upstream runPrintMode on the durable
-// AgentSessionRuntime.
+// Non-interactive entry for durable-tui: parse upstream print/rpc-mode
+// arguments and run them through upstream runPrintMode / runRpcMode on the
+// durable AgentSessionRuntime.
 //
 // Wiring in packages/coding-agent/src/experimental/durable-tui/main.ts:
 // - Before parsing interactive flags (`parseArgs(process.argv.slice(2))`),
 //   call `const entry = resolveEntryDecision(await parsePrintArgs(process.argv.slice(2)))`.
-// - When `entry.path === "print"`, skip the interactive arg parser and build the
-//   durable session/runtime from `entry.printArgs.parsed` via `entry.flags` with
-//   the same session/extension mapping as the interactive path, then construct
-//   `runtime` as usual.
+// - When `entry.path === "print"` or `"rpc"`, skip the interactive arg parser
+//   and build the durable session/runtime from `entry.flags` with the same
+//   session/extension mapping as the interactive path.
 // - After `const runtime = new AgentSessionRuntime(...)` and before
 //   `new InteractiveMode(...)`, run
 //   `process.exitCode = await runDurablePrintMode(runtime, entry.printArgs.options);`
-//   followed by `await tui.close(); stopThemeWatcher();` and skip
-//   InteractiveMode. runPrintMode disposes runtimeHost itself in its finally.
+//   or `process.exitCode = await runDurableRpcMode(runtime);`, followed by
+//   `await tui.close(); stopThemeWatcher();` and skip InteractiveMode.
+// - runPrintMode disposes runtimeHost itself in its finally; runRpcMode binds
+//   the RPC ExtensionUIContext on the session and disposes runtimeHost on
+//   shutdown (stdin EOF or signal).
 
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -22,9 +24,11 @@ import { processFileArguments } from "../../cli/file-processor.ts";
 import { buildInitialMessage } from "../../cli/initial-message.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { type PrintModeOptions, runPrintMode } from "../../modes/print-mode.ts";
+import { runRpcMode } from "../../modes/rpc/rpc-mode.ts";
 
 /** Structured result of a print-mode argv parse. */
 export interface DurablePrintArgs {
+	kind: "print";
 	/** Options ready for runPrintMode on the durable runtime. */
 	options: PrintModeOptions;
 	/** Upstream parse result for session and runtime setup flags. */
@@ -32,6 +36,18 @@ export interface DurablePrintArgs {
 	/** True when --with-extensions was passed; upstream parseArgs does not know it. */
 	withExtensions: boolean;
 }
+
+/** Structured result of an rpc-mode argv parse. */
+export interface DurableRpcArgs {
+	kind: "rpc";
+	/** Upstream parse result for session and runtime setup flags. */
+	parsed: Args;
+	/** True when --with-extensions was passed; upstream parseArgs does not know it. */
+	withExtensions: boolean;
+}
+
+/** Non-interactive invocation parsed from argv. */
+export type DurableEntryArgs = DurablePrintArgs | DurableRpcArgs;
 
 /** Session and extension boot flags shared by the interactive and print paths. */
 export interface DurableEntryFlags {
@@ -47,12 +63,15 @@ export interface DurableEntryFlags {
 /** Which entry path main.ts takes for the current argv. */
 export type DurableEntryDecision =
 	| { path: "interactive" }
-	| { path: "print"; printArgs: DurablePrintArgs; flags: DurableEntryFlags };
+	| { path: "print"; printArgs: DurablePrintArgs; flags: DurableEntryFlags }
+	| { path: "rpc"; rpcArgs: DurableRpcArgs; flags: DurableEntryFlags };
 
-/** Chooses print mode only when parsePrintArgs found print-mode arguments. */
-export function resolveEntryDecision(printArgs: DurablePrintArgs | null): DurableEntryDecision {
-	if (printArgs === null) return { path: "interactive" };
-	return { path: "print", printArgs, flags: printEntryFlags(printArgs.parsed, printArgs.withExtensions) };
+/** Chooses a non-interactive entry only when parseArgs found print/rpc arguments. */
+export function resolveEntryDecision(entryArgs: DurableEntryArgs | null): DurableEntryDecision {
+	if (entryArgs === null) return { path: "interactive" };
+	const flags = printEntryFlags(entryArgs.parsed, entryArgs.withExtensions);
+	if (entryArgs.kind === "rpc") return { path: "rpc", rpcArgs: entryArgs, flags };
+	return { path: "print", printArgs: entryArgs, flags };
 }
 
 /** Maps upstream parsed flags to the durable session's boot flags. */
@@ -102,15 +121,17 @@ function splitWithExtensions(argv: readonly string[]): { argv: string[]; withExt
 }
 
 /**
- * Parse argv for print mode (`-p`, `--print`, or `--mode json`).
- * Returns null for interactive and rpc invocations so the caller keeps its
- * own flag handling.
+ * Parse argv for print mode (`-p`, `--print`, or `--mode json`) or rpc mode
+ * (`--mode rpc`, which wins over -p like upstream resolveAppMode).
+ * Returns null for interactive and --version invocations.
  */
-export async function parsePrintArgs(argv: readonly string[]): Promise<DurablePrintArgs | null> {
+export async function parsePrintArgs(argv: readonly string[]): Promise<DurableEntryArgs | null> {
 	const split = splitWithExtensions(argv);
 	const parsed = parseArgs(split.argv);
 	if (parsed.version) return null;
-	if (parsed.mode === "rpc") return null;
+	if (parsed.mode === "rpc") {
+		return { kind: "rpc", parsed, withExtensions: split.withExtensions };
+	}
 	if (!parsed.print && parsed.mode !== "json") return null;
 
 	let fileText: string | undefined;
@@ -129,6 +150,7 @@ export async function parsePrintArgs(argv: readonly string[]): Promise<DurablePr
 		...(fileImages === undefined ? {} : { fileImages }),
 	});
 	return {
+		kind: "print",
 		options: {
 			mode: parsed.mode === "json" ? "json" : "text",
 			...(initialMessage === undefined ? {} : { initialMessage }),
@@ -153,6 +175,28 @@ export async function runDurablePrintMode(
 	} catch (error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(`durable-tui: print mode failed: ${message}`);
+		return 1;
+	}
+}
+
+/**
+ * Run upstream RPC mode on the durable runtime. Upstream runRpcMode binds the
+ * RPC ExtensionUIContext (mode "rpc") on the session, serves JSONL stdin/stdout,
+ * and disposes runtimeHost on stdin EOF or a shutdown signal. Unexpected
+ * startup errors map to exit code 1 after best-effort disposal.
+ */
+export async function runDurableRpcMode(runtimeHost: AgentSessionRuntime): Promise<number> {
+	try {
+		return await runRpcMode(runtimeHost);
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : String(error);
+		console.error(`durable-tui: rpc mode failed: ${message}`);
+		try {
+			await runtimeHost.dispose();
+		} catch (disposeError: unknown) {
+			const disposeMessage = disposeError instanceof Error ? disposeError.message : String(disposeError);
+			console.error(`durable-tui: rpc mode dispose failed: ${disposeMessage}`);
+		}
 		return 1;
 	}
 }

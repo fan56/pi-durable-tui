@@ -588,11 +588,15 @@ export async function createDurableTuiSession(
 		};
 		const promptOverride = async (text: string, promptOptions?: PromptOptions): Promise<void> => {
 			const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
+			const preflightResult = promptOptions?.preflightResult;
 			// Extension commands ("/name args") execute immediately, exactly
 			// like the base prompt path (e.g. /mcp from the MCP manager).
 			if (text.startsWith("/") && expandPromptTemplates) {
 				const handled = await internals.tryExecuteExtensionCommand(text);
-				if (handled) return;
+				if (handled) {
+					preflightResult?.("handled");
+					return;
+				}
 			}
 			if (runState.compacting) {
 				throw new Error(
@@ -607,7 +611,10 @@ export async function createDurableTuiSession(
 				promptOptions?.source ?? "interactive",
 				runState.running ? promptOptions?.streamingBehavior : undefined,
 			);
-			if (handled === undefined) return;
+			if (handled === undefined) {
+				preflightResult?.("handled");
+				return;
+			}
 			const expandedText = expandInputText(handled.text, expandPromptTemplates);
 			const images = handled.images ?? promptOptions?.images;
 			const queueNested = async (): Promise<void> => {
@@ -619,15 +626,18 @@ export async function createDurableTuiSession(
 			};
 			if (idlePreparationContext.getStore() === true) {
 				await queueNested();
+				preflightResult?.("queued");
 				return;
 			}
 			const prep = await acquireIdlePreparation();
 			if (prep.nested) {
 				await queueNested();
+				preflightResult?.("queued");
 				return;
 			}
 			let writtenInjection = 0;
 			let submitPromise: Promise<void> = Promise.resolve();
+			let queuedDisposition = false;
 			const prepareAndSubmit = async (): Promise<void> => {
 				try {
 					if (prep.claimed) {
@@ -647,6 +657,7 @@ export async function createDurableTuiSession(
 				// before_agent_start again.
 				const raced = prep.claimed && runState.running;
 				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
+				queuedDisposition = queuedByRace || runState.running || prep.queued;
 				try {
 					submitPromise = seam.submitInput({
 						text: expandedText,
@@ -662,6 +673,7 @@ export async function createDurableTuiSession(
 			};
 			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
 			await submitInputChecked(submitPromise, writtenInjection);
+			preflightResult?.(queuedDisposition ? "queued" : "started");
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.

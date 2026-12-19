@@ -9,6 +9,7 @@
 //   --with-extensions       ignore the disabled list and load every global package
 //   -e, --extension PATH    load one extra extension (repeatable)
 //   -p, --print             one-shot print mode (upstream flags; --mode json too)
+//   --mode rpc              upstream JSON-RPC mode over stdin/stdout
 //   --list                  print the sessions recorded for this cwd and exit
 //   --version, -v           print the durable-tui version and exit
 //   -h, --help              usage
@@ -29,6 +30,7 @@ import chalk from "chalk";
 import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
 import { VERSION } from "../../config.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
+import { takeOverStdout } from "../../core/output-guard.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
@@ -37,11 +39,11 @@ import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } fro
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
 	type DurableEntryFlags,
-	type DurablePrintArgs,
 	parsePrintArgs,
 	resolveEntryDecision,
 	resolveSiblingExtensionPath,
 	runDurablePrintMode,
+	runDurableRpcMode,
 } from "./print-mode-entry.ts";
 import { type ForkPlanErrorCode, planFork } from "./session-fork-plan.ts";
 import { removeImportCopy } from "./session-import-seam.ts";
@@ -244,7 +246,8 @@ function parseArgs(argv: readonly string[]): TuiArgs {
 			case "-h":
 				process.stdout.write(
 					"usage: pi-durable-tui [--continue|-c] [--session ID] [--provider P --model M] [--no-extensions|-ne] [--with-extensions] [-e PATH]... [--list] [--version|-v]\n" +
-						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n",
+						"       pi-durable-tui -p [prompt] [--mode text|json] [--session ID] [--provider P --model M] [-e PATH]...\n" +
+						"       pi-durable-tui --mode rpc [--session ID] [--provider P --model M] [-e PATH]...\n",
 				);
 				process.exit(0);
 				break;
@@ -293,15 +296,17 @@ export async function main(): Promise<void> {
 		process.exit(0);
 	}
 	const entry = resolveEntryDecision(await parsePrintArgs(rawArgv));
+	// Non-interactive protocols own stdout: route stray process.stdout writes
+	// (extension boot diagnostics, package installs) to stderr before anything
+	// runs. Upstream main.ts does the same before runtime creation.
+	if (entry.path !== "interactive") takeOverStdout();
 	const cwd = realpathSync(process.cwd());
 	// Carry pre-rename sessions (durable-p1-sessions) over before anything reads
 	// the sessions root — --list, clean boots, and full-mode boots all attach.
 	migrateLegacySessionsRoot();
 
 	let bootFlags: DurableEntryFlags;
-	let printArgs: DurablePrintArgs | null = null;
-	if (entry.path === "print") {
-		printArgs = entry.printArgs;
+	if (entry.path !== "interactive") {
 		bootFlags = entry.flags;
 	} else {
 		const args = parseArgs(rawArgv);
@@ -424,7 +429,7 @@ export async function main(): Promise<void> {
 	// would never run. Node runs synchronous "exit" listeners on process.exit —
 	// that's our only reliable hook for the resume hint. Print mode keeps stdout
 	// for the response only.
-	if (printArgs === null) {
+	if (entry.path === "interactive") {
 		process.on("exit", () => {
 			printResumeHint(currentLocationId);
 		});
@@ -437,8 +442,12 @@ export async function main(): Promise<void> {
 		},
 	});
 	const runtime = new AgentSessionRuntime(tui.session, tui.services, runtimeFactory);
-	if (printArgs !== null) {
-		process.exitCode = await runDurablePrintMode(runtime, printArgs.options);
+	if (entry.path === "print") {
+		process.exitCode = await runDurablePrintMode(runtime, entry.printArgs.options);
+		await tui.close();
+		stopThemeWatcher();
+	} else if (entry.path === "rpc") {
+		process.exitCode = await runDurableRpcMode(runtime);
 		await tui.close();
 		stopThemeWatcher();
 	} else {

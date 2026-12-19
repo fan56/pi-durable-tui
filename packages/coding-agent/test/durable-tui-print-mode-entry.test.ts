@@ -7,12 +7,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { resolveExtensionBootMode } from "../src/experimental/durable-tui/extensions-manager.ts";
 import {
+	type DurablePrintArgs,
 	parsePrintArgs,
 	printEntryFlags,
 	resolveEntryDecision,
 	resolveSiblingExtensionPath,
 	runDurablePrintMode,
 } from "../src/experimental/durable-tui/print-mode-entry.ts";
+
+async function parsePrint(argv: readonly string[]): Promise<DurablePrintArgs> {
+	const parsed = await parsePrintArgs(argv);
+	expect(parsed?.kind).toBe("print");
+	if (parsed === null || parsed.kind !== "print") throw new Error("expected print-mode arguments");
+	return parsed;
+}
 
 type FakeSession = {
 	sessionManager: { getHeader: () => object | undefined };
@@ -95,8 +103,14 @@ describe("parsePrintArgs", () => {
 		expect(await parsePrintArgs(["--continue", "--model", "sonnet"])).toBeNull();
 	});
 
-	it("returns null for rpc mode even when -p is present", async () => {
-		expect(await parsePrintArgs(["--mode", "rpc", "-p", "hi"])).toBeNull();
+	it("treats --mode rpc after -- as prompt text on the print path", async () => {
+		const result = await parsePrint(["-p", "--", "--mode", "rpc"]);
+		expect(result.options).toEqual({ mode: "text", initialMessage: "--mode", messages: ["rpc"] });
+		expect(result.parsed.mode).toBeUndefined();
+	});
+
+	it("returns null for --mode rpc after -- without -p", async () => {
+		expect(await parsePrintArgs(["--", "--mode", "rpc"])).toBeNull();
 	});
 
 	it("returns null for --version so the version output wins over print flags", async () => {
@@ -106,20 +120,20 @@ describe("parsePrintArgs", () => {
 	});
 
 	it("parses -p with a single prompt in text mode", async () => {
-		const result = await parsePrintArgs(["-p", "List files"]);
+		const result = await parsePrint(["-p", "List files"]);
 		expect(result?.options).toEqual({ mode: "text", initialMessage: "List files", messages: [] });
 		expect(result?.parsed.print).toBe(true);
 		expect(result?.parsed.messages).toEqual(["List files"]);
 	});
 
 	it("parses -p with no prompt", async () => {
-		const result = await parsePrintArgs(["-p"]);
+		const result = await parsePrint(["-p"]);
 		expect(result?.options).toEqual({ mode: "text", messages: [] });
 		expect(result?.parsed.print).toBe(true);
 	});
 
 	it("turns extra messages into follow-ups without mutating parsed.messages", async () => {
-		const result = await parsePrintArgs(["--print", "first", "second", "third"]);
+		const result = await parsePrint(["--print", "first", "second", "third"]);
 		expect(result?.options).toEqual({
 			mode: "text",
 			initialMessage: "first",
@@ -129,18 +143,18 @@ describe("parsePrintArgs", () => {
 	});
 
 	it("accepts --mode json without -p", async () => {
-		const result = await parsePrintArgs(["--mode", "json", "hello"]);
+		const result = await parsePrint(["--mode", "json", "hello"]);
 		expect(result?.options).toEqual({ mode: "json", initialMessage: "hello", messages: [] });
 		expect(result?.parsed.mode).toBe("json");
 	});
 
 	it("uses --mode json together with -p and reads dash-prefixed prompts after --", async () => {
-		const result = await parsePrintArgs(["-p", "--mode", "json", "--", "- Summarize this"]);
+		const result = await parsePrint(["-p", "--mode", "json", "--", "- Summarize this"]);
 		expect(result?.options).toEqual({ mode: "json", initialMessage: "- Summarize this", messages: [] });
 	});
 
 	it("keeps upstream session and resource flags in parsed", async () => {
-		const result = await parsePrintArgs([
+		const result = await parsePrint([
 			"-p",
 			"--provider",
 			"openai",
@@ -165,7 +179,7 @@ describe("parsePrintArgs", () => {
 	});
 
 	it("exposes upstream diagnostics", async () => {
-		const result = await parsePrintArgs(["-p", "--thinking", "bogus", "hi"]);
+		const result = await parsePrint(["-p", "--thinking", "bogus", "hi"]);
 		expect(result?.parsed.diagnostics).toEqual([
 			{
 				type: "warning",
@@ -179,7 +193,7 @@ describe("parsePrintArgs", () => {
 		try {
 			const file = join(dir, "note.txt");
 			await writeFile(file, "file body", "utf8");
-			const result = await parsePrintArgs(["-p", `@${file}`, "question"]);
+			const result = await parsePrint(["-p", `@${file}`, "question"]);
 			expect(result?.options).toEqual({
 				mode: "text",
 				initialMessage: `<file name="${file}">\nfile body\n</file>\nquestion`,
@@ -199,7 +213,7 @@ describe("resolveEntryDecision", () => {
 	});
 
 	it("routes to print with boot flags mapped from upstream flags", async () => {
-		const printArgs = await parsePrintArgs([
+		const printArgs = await parsePrint([
 			"-p",
 			"--mode",
 			"json",
@@ -232,7 +246,7 @@ describe("resolveEntryDecision", () => {
 	});
 
 	it("defaults print boot flags to the enabled package set", async () => {
-		const decision = resolveEntryDecision(await parsePrintArgs(["-p", "hi"]));
+		const decision = resolveEntryDecision(await parsePrint(["-p", "hi"]));
 		expect(decision.path).toBe("print");
 		if (decision.path !== "print") return;
 		expect(decision.flags).toEqual({
@@ -249,14 +263,14 @@ describe("resolveEntryDecision", () => {
 
 describe("printEntryFlags", () => {
 	it("falls back to --session-id when --session is absent", async () => {
-		const printArgs = await parsePrintArgs(["-p", "--session-id", "sess-2", "hi"]);
+		const printArgs = await parsePrint(["-p", "--session-id", "sess-2", "hi"]);
 		expect(printArgs).not.toBeNull();
 		if (printArgs === null) return;
 		expect(printEntryFlags(printArgs.parsed, printArgs.withExtensions).sessionId).toBe("sess-2");
 	});
 
 	it("maps --with-extensions without swallowing the prompt", async () => {
-		const printArgs = await parsePrintArgs(["-p", "--with-extensions", "hi"]);
+		const printArgs = await parsePrint(["-p", "--with-extensions", "hi"]);
 		expect(printArgs?.withExtensions).toBe(true);
 		expect(printArgs?.options).toEqual({ mode: "text", initialMessage: "hi", messages: [] });
 		expect(printArgs?.parsed.unknownFlags.has("with-extensions")).toBe(false);
@@ -269,7 +283,7 @@ describe("printEntryFlags", () => {
 	});
 
 	it("lets --no-extensions win over --with-extensions like the interactive path", async () => {
-		const printArgs = await parsePrintArgs(["-p", "--with-extensions", "--no-extensions", "hi"]);
+		const printArgs = await parsePrint(["-p", "--with-extensions", "--no-extensions", "hi"]);
 		const decision = resolveEntryDecision(printArgs);
 		expect(decision.path).toBe("print");
 		if (decision.path !== "print") return;
@@ -279,7 +293,7 @@ describe("printEntryFlags", () => {
 	});
 
 	it("leaves --with-extensions after -- as a prompt", async () => {
-		const printArgs = await parsePrintArgs(["-p", "--", "--with-extensions"]);
+		const printArgs = await parsePrint(["-p", "--", "--with-extensions"]);
 		expect(printArgs?.withExtensions).toBe(false);
 		expect(printArgs?.options).toEqual({ mode: "text", initialMessage: "--with-extensions", messages: [] });
 	});

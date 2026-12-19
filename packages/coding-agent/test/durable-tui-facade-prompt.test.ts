@@ -420,6 +420,28 @@ describe("durable-tui facade prompt: images and expansion", () => {
 		});
 	});
 
+	test("reports prompt dispatch to preflightResult for rpc mode", async () => {
+		const { session, runner, target } = await setupFacade();
+		const started = vi.fn();
+		await session.prompt("hello", { preflightResult: started });
+		expect(started).toHaveBeenCalledTimes(1);
+		expect(started).toHaveBeenCalledWith("started");
+
+		vi.mocked(runner.hasHandlers).mockReturnValue(true);
+		vi.mocked(runner.emitInput).mockResolvedValueOnce({ action: "handled" });
+		const inputHandled = vi.fn();
+		await session.prompt("intercepted", { preflightResult: inputHandled });
+		expect(inputHandled).toHaveBeenCalledTimes(1);
+		expect(inputHandled).toHaveBeenCalledWith("handled");
+
+		vi.mocked(runner.emitInput).mockResolvedValue({ action: "continue" });
+		vi.mocked(target._tryExecuteExtensionCommand).mockResolvedValueOnce(true);
+		const commandHandled = vi.fn();
+		await session.prompt("/custom-command", { preflightResult: commandHandled });
+		expect(commandHandled).toHaveBeenCalledTimes(1);
+		expect(commandHandled).toHaveBeenCalledWith("handled");
+	});
+
 	test("expands skill commands before prompt templates and preserves the expanded result", async () => {
 		const { session, submitted, skills, templates } = await setupFacade();
 		const dir = makeTempDir();
