@@ -26,7 +26,10 @@
 
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { getAgentDir } from "../../config.ts";
+import { minimatch } from "minimatch";
+import { CONFIG_DIR_NAME, getAgentDir } from "../../config.ts";
+import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
+import type { ExtensionBootMode } from "./extensions-manager.ts";
 
 /** Filesystem operations used by the picker; tests inject fakes. */
 export interface ExtensionPickerFs {
@@ -317,6 +320,92 @@ export async function resolveExtensionBootPlan(
 		noExtensions: true,
 		additionalExtensionPaths,
 		appliedSources: enabled.map(packageSourceKey),
+	};
+}
+
+// --- built-in MCP settings gate --------------------------------------------
+// Upstream resolves built-in extensions during package discovery: enabled
+// unless the settings `extensions` patterns exclude them (`-builtin:mcp` /
+// `!builtin:mcp`), with project `+`/`-`/`!` overrides winning
+// (package-manager.ts). Filtered boot turns that discovery off, so the boot
+// plan re-checks the same settings before carrying `builtin:mcp` on a CLI
+// path; a user's --no-extensions skips the check entirely (upstream
+// semantics: no built-ins at all under noExtensions).
+
+/** The synthetic path the built-in MCP extension resolves under. */
+export const BUILTIN_MCP_PATH = `${BUILTIN_PATH_PREFIX}mcp`;
+
+/** Matches a built-in path the way upstream does for `builtin:<name>`: glob patterns for `!`, exact for `+`/`-` (the basename route is identical for built-in paths). */
+function matchesBuiltinPath(path: string, target: string, exact: boolean): boolean {
+	const normalized = target.startsWith("./") ? target.slice(2) : target;
+	if (exact) return normalized === path;
+	return minimatch(path, normalized) || minimatch(basename(path), normalized);
+}
+
+/** Global settings patterns: `!` excludes, `+` force-includes, `-` force-excludes (category precedence, mirroring isEnabledByOverrides). */
+function globalBuiltinEnabled(path: string, patterns: readonly string[]): boolean {
+	const overrides = patterns.filter((p) => p.startsWith("!") || p.startsWith("+") || p.startsWith("-"));
+	const excludes = overrides.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+	const forceIncludes = overrides.filter((p) => p.startsWith("+")).map((p) => p.slice(1));
+	const forceExcludes = overrides.filter((p) => p.startsWith("-")).map((p) => p.slice(1));
+	let enabled = true;
+	if (excludes.some((target) => matchesBuiltinPath(path, target, false))) enabled = false;
+	if (forceIncludes.some((target) => matchesBuiltinPath(path, target, true))) enabled = true;
+	if (forceExcludes.some((target) => matchesBuiltinPath(path, target, true))) enabled = false;
+	return enabled;
+}
+
+/** Project override patterns (`+`/`-`/`!`): the last matching entry wins (mirroring applyAutoloadDisabledPatterns over the override subset). */
+function projectBuiltinEnabled(path: string, patterns: readonly string[]): boolean | undefined {
+	let enabled: boolean | undefined;
+	for (const pattern of patterns) {
+		if (!pattern.startsWith("!") && !pattern.startsWith("+") && !pattern.startsWith("-")) continue;
+		const exact = pattern.startsWith("+") || pattern.startsWith("-");
+		if (!matchesBuiltinPath(path, pattern.slice(1), exact)) continue;
+		enabled = pattern.startsWith("+");
+	}
+	return enabled;
+}
+
+/** Whether settings leave the built-in MCP extension enabled: project overrides win, then global patterns (the upstream package-manager built-in resolution). */
+export function isBuiltinMcpEnabledBySettings(
+	globalPatterns: readonly string[],
+	projectPatterns: readonly string[],
+): boolean {
+	return (
+		projectBuiltinEnabled(BUILTIN_MCP_PATH, projectPatterns) ?? globalBuiltinEnabled(BUILTIN_MCP_PATH, globalPatterns)
+	);
+}
+
+/** Whether filtered boot must carry `builtin:mcp` on a CLI path: only in the default mode with a non-empty disabled list, and only when settings leave it enabled. */
+export function shouldLoadBuiltInMcpViaCliPath(
+	extensionMode: ExtensionBootMode,
+	skipUpstreamExtensions: boolean,
+	settingsEnabled: boolean,
+): boolean {
+	return extensionMode === "enabled" && skipUpstreamExtensions && settingsEnabled;
+}
+
+/** Reads the settings `extensions` patterns the boot-time builtin gate checks (global agent settings + project `.pi/settings.json`; missing files yield empty lists). */
+export async function readBuiltinMcpSettingsPatterns(
+	cwd: string,
+	agentDir: string = getAgentDir(),
+	fs: ExtensionPickerFs = defaultFs,
+): Promise<{ global: string[]; project: string[] }> {
+	const readPatterns = async (path: string): Promise<string[]> => {
+		const raw = await fs.readFile(path).catch(() => undefined);
+		if (raw === undefined) return [];
+		try {
+			const parsed = JSON.parse(raw) as { extensions?: unknown };
+			if (!Array.isArray(parsed.extensions)) return [];
+			return parsed.extensions.filter((entry): entry is string => typeof entry === "string");
+		} catch {
+			return [];
+		}
+	};
+	return {
+		global: await readPatterns(join(agentDir, "settings.json")),
+		project: await readPatterns(join(cwd, CONFIG_DIR_NAME, "settings.json")),
 	};
 }
 

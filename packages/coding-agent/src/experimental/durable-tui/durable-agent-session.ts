@@ -71,6 +71,7 @@ import type {
 import { type CustomMessage, convertToLlm } from "../../core/messages.ts";
 import { type CompactionEntry, type FileEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/source-info.ts";
+import { builtInExtensions } from "../../extensions/index.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
@@ -125,6 +126,16 @@ const MAX_PENDING_VISIBLE_ECHOES = 64;
 
 /** Path-only session identity inside a durable session directory (the /sessions carrier convention). */
 const SESSION_CARRIER_NAME = "carrier.jsonl";
+
+/**
+ * The one built-in extension the durable facade wires, matching upstream's
+ * `extensionFactories` pass (upstream main.ts). The other built-ins
+ * (`codemode`, `tool-search`, `llama.cpp`) register tools the durable tool
+ * bridge does not surface, so a model would see half-usable tools: they stay
+ * unwired until they are bridged. A settings `-builtin:mcp` entry still
+ * disables it wherever upstream discovery runs.
+ */
+const durableBuiltInExtensionFactories = builtInExtensions.filter((extension) => extension.name === "mcp");
 
 export interface DurableTuiSessionOptions {
 	/** Working directory for the agent and session lookup. */
@@ -182,18 +193,20 @@ export async function createDurableTuiSession(
 	try {
 		// The TUI-facing half: real services (settings, models, extensions,
 		// themes) and a real AgentSession whose in-process agent never runs.
+		// The built-in MCP extension rides on extensionFactories like upstream
+		// (main.ts), so a configured mcp.json works without an explicit -e: the
+		// resource loader turns the factory into `builtin:mcp`, which package
+		// resolution enables unless settings exclude it (-builtin:mcp) and
+		// --no-extensions skips entirely (upstream resource-loader semantics).
 		const services = await createAgentSessionServices({
 			cwd: location.cwd,
-			...(options.noExtensions === undefined && options.extraExtensions === undefined
-				? {}
-				: {
-						resourceLoaderOptions: {
-							...(options.noExtensions ? { noExtensions: true } : {}),
-							...(options.extraExtensions === undefined || options.extraExtensions.length === 0
-								? {}
-								: { additionalExtensionPaths: options.extraExtensions }),
-						},
-					}),
+			resourceLoaderOptions: {
+				...(options.noExtensions ? { noExtensions: true } : {}),
+				...(options.extraExtensions === undefined || options.extraExtensions.length === 0
+					? {}
+					: { additionalExtensionPaths: options.extraExtensions }),
+				extensionFactories: durableBuiltInExtensionFactories,
+			},
 		});
 
 		// The engine half: the durable Harness with pi's coding tools and prompt.

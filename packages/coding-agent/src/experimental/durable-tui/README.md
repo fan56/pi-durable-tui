@@ -26,6 +26,16 @@ Flags: `--continue|-c` (attach newest session for cwd) · `--session ID` ·
 `--no-extensions` 不加载任何 settings 扩展包、也不读清单；`--with-extensions`
 忽略禁用清单全量加载。
 
+**内置扩展**：门面始终把内置 MCP 扩展经 `extensionFactories` 传入（与上游
+main.ts 的传法一致），因此配置了 `mcp.json` 后无需 `-e` 即可获得 MCP 工具；
+settings 里的 `-builtin:mcp` 在上游发现开启时（默认与 `--with-extensions`）
+照常禁用它。禁用清单只管理 settings 扩展包，内置扩展不在其管理范围内：
+清单勾掉的包走 filtered boot（上游 `noExtensions` + 显式路径），此时内置
+MCP 改经 CLI 路径（即上游 `-e builtin:mcp` 的通道）保持加载；用户显式
+`--no-extensions` 遵循上游语义，内置扩展一律不加载。其余内置扩展
+（`codemode`、`tool-search`、`llama.cpp`）未被 durable 桥接，不传入：
+`-e builtin:<name>` 引用它们会报 unknown built-in extension。
+
 `/extensions` 维护禁用清单（schema 2，存 `~/.pi/agent/durable-tui-extensions.json`,
 override path: `PI_DURABLE_EXT_CONFIG`）：勾掉的包下次启动不加载，重新开启的包
 追加到运行中的资源加载器并 `/reload` 立即生效（npm 包同样支持，解析到

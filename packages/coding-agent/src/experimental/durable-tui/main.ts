@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { parseArgs as parseUpstreamArgs } from "../../cli/args.ts";
-import { VERSION } from "../../config.ts";
+import { getAgentDir, VERSION } from "../../config.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
 import { takeOverStdout } from "../../core/output-guard.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../../modes/interactive/interactive-mode.ts";
@@ -36,7 +36,14 @@ import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "../../modes/
 import { validateThemeJson } from "../../modes/interactive/theme/theme-schema.ts";
 import { flushStdout } from "../../utils/flush-stdout.ts";
 import { createDurableTuiSession } from "./durable-agent-session.ts";
-import { loadEnabledPackages, readGlobalPackages, resolveExtensionBootPlan } from "./extension-picker.ts";
+import {
+	isBuiltinMcpEnabledBySettings,
+	loadEnabledPackages,
+	readBuiltinMcpSettingsPatterns,
+	readGlobalPackages,
+	resolveExtensionBootPlan,
+	shouldLoadBuiltInMcpViaCliPath,
+} from "./extension-picker.ts";
 import { resolveExtensionBootMode } from "./extensions-manager.ts";
 import {
 	type DurableEntryFlags,
@@ -449,6 +456,25 @@ export async function main(): Promise<void> {
 	} else {
 		console.error("[durable-tui] extensions: 0 loaded (--no-extensions)");
 	}
+	// Filtered boot (default mode with a non-empty disabled list) turns upstream
+	// discovery off, which under upstream semantics also skips built-in
+	// extensions (resource-loader keeps only CLI paths under noExtensions). The
+	// built-in MCP extension must still load here — the manifest's disabled list
+	// manages settings packages only, never built-ins — so it rides on the CLI
+	// path mechanism, the same route upstream uses for `-e builtin:<name>`
+	// (which always enables), but only when settings leave it enabled (the same
+	// `-builtin:mcp` check upstream discovery applies). A user's explicit
+	// --no-extensions keeps upstream semantics: no built-in extensions at all.
+	const builtinMcpSettingsEnabled = await (async () => {
+		if (extensionMode !== "enabled" || !skipUpstreamExtensions) return false;
+		const patterns = await readBuiltinMcpSettingsPatterns(cwd, getAgentDir());
+		return isBuiltinMcpEnabledBySettings(patterns.global, patterns.project);
+	})();
+	const loadBuiltInMcpViaCliPath = shouldLoadBuiltInMcpViaCliPath(
+		extensionMode,
+		skipUpstreamExtensions,
+		builtinMcpSettingsEnabled,
+	);
 
 	// Switch-host base options are reused for every later switch; cwd and the
 	// per-switch fields (sessionId, importPlan, seedAgent, sidecar,
@@ -469,6 +495,7 @@ export async function main(): Promise<void> {
 		// as sibling .js. Try the sibling of the running file first, then both
 		// extensions, so one build artifact serves both layouts.
 		extraExtensions: [
+			...(loadBuiltInMcpViaCliPath ? ["builtin:mcp"] : []),
 			...bootFlags.extraExtensions,
 			...packageBootSources,
 			resolveSiblingExtension("./sessions-extension"),
