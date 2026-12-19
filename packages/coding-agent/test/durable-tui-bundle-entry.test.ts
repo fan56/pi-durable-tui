@@ -24,6 +24,16 @@ interface RunResult {
 	stderr: string;
 }
 
+const nodeExperimentalWarning = /^\(node:\d+\) ExperimentalWarning: .*$/;
+const nodeTraceWarningsHint = /^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$/;
+
+function withoutNodeExperimentalWarnings(stderr: string): string {
+	return stderr
+		.split("\n")
+		.filter((line) => !nodeExperimentalWarning.test(line) && !nodeTraceWarningsHint.test(line))
+		.join("\n");
+}
+
 function runNode(args: string[]): Promise<RunResult> {
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-durable-bundle-entry-"));
 	tempDirs.push(agentDir);
@@ -63,7 +73,7 @@ describe("durable-tui bundle entry", () => {
 
 			expect(result.code).toBe(0);
 			expect(result.stdout.startsWith("pi-durable-tui ")).toBe(true);
-			expect(result.stderr).toBe("");
+			expect(withoutNodeExperimentalWarnings(result.stderr)).toBe("");
 		},
 	);
 
@@ -73,6 +83,6 @@ describe("durable-tui bundle entry", () => {
 
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe("function\n");
-		expect(result.stderr).toBe("");
+		expect(withoutNodeExperimentalWarnings(result.stderr)).toBe("");
 	});
 });
