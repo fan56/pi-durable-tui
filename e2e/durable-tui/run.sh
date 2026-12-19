@@ -549,8 +549,14 @@ s_boot() {
 s_tool() {
 	tui_start tool "${BOOT_ARGS[@]}"
 	tui_expect tool 60 "$MODEL" || return 1
-	tui_keys tool "Use the bash tool to run: echo e2e-tool-token — then reply with its exact output."; sleep 1; tui_keys tool Enter
-	tui_expect tool 120 "e2e-tool-token" || return 1
+	# uuidgen computes a fresh UUID inside the command, so the output is
+	# unknowable in advance and the model can only answer correctly by actually
+	# running the bash tool (echoing a fixed token let it skip the call).
+	tui_keys tool "Use the bash tool to run: uuidgen — then reply with its exact output."; sleep 1; tui_keys tool Enter
+	# a bash tool-call row must appear: activity row while running, audit line after
+	tui_expect tool 120 "🔧 bash|✓ bash" || return 1
+	# uuidgen prints an uppercase UUID; accept the 8-4-4-4-12 hex shape in any case
+	tui_expect tool 120 "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" || return 1
 	# activity panel hides the native block; the audit line takes over
 	tui_expect tool 20 "✓ bash" || return 1
 }

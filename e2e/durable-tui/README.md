@@ -53,7 +53,7 @@ podman tag  docker.m.daocloud.io/library/node:24-bookworm-slim docker.io/library
 | 场景 | 断言 |
 |---|---|
 | boot | 干净基础版启动（`-ne`）、footer 显示配置模型（默认 glm-5.3-flash）、一问一答 |
-| tool | bash 工具调用渲染 + 输出回传 |
+| tool | bash 工具调用行（🔧/✓ bash）+ 回复含 `uuidgen` 输出形状的 UUID（8-4-4-4-12 十六进制、不区分大小写）：命令在工具内部计算，输出不可预知，模型无法跳过 bash 抄答案 |
 | mcp | 内置 MCP 服务器连接（无 deferred 警告）、模型直调 `mcp__echo-test__add(17,26)`=43 |
 | mcpcmd | `/mcp` 命令派发到扩展（面板显示 connected），且不泄漏给模型当 prompt |
 | compact | 模型输出结束记号 `FERRYEND22`（prompt 中逐字母拼写，不依赖 prompt 回显）、回合结束后手动 `/compact` 摘要条目渲染（Compacted from N tokens）、二连触发 Already compacted |
