@@ -41,7 +41,9 @@ import type {
 	UserInput,
 } from "@earendil-works/pi-durable";
 import { ConversationBusy, Harness } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import type {
 	AgentSession,
 	ModelCycleResult,
@@ -74,6 +76,12 @@ import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../core/sourc
 import { builtInExtensions } from "../../extensions/index.ts";
 import { sleep } from "../../utils/sleep.ts";
 import { createBridgePromptExtension } from "./bridge-prompt.ts";
+import {
+	CODEMODE_REACHES_TOOLS,
+	createDiscoveryTools,
+	DISCOVERY_TOOL_EXPOSURE,
+	TOOL_SEARCH_REACHES_TOOLS,
+} from "./discovery-tools.ts";
 import type { DurableRuntimeSeam } from "./durable-runtime-seam.ts";
 import { DurableEventAdapter } from "./event-adapter.ts";
 import {
@@ -255,6 +263,51 @@ export async function createDurableTuiSession(
 			systemPromptSources,
 		});
 		registry.install(Subagent);
+		// Ticket 020 A-WP3/A-WP4: the durable discovery tools. Installed after
+		// `createCodingRegistry` — i.e. after `pi-context-events`, which
+		// createCodingRegistry installs — per the ticket's lane-D line. Neither
+		// extension declares event hooks (tools + a declarative section only), so
+		// the relative hook order to `pi-context-events` carries no behavior; the
+		// position only keeps the base installs first. Like upstream
+		// (`defaultActive: false` in extensions/codemode and extensions/tool-search),
+		// they are registered unconditionally but default OFF in the provision set
+		// (the boot configure below); the built-in MCP extension's
+		// `ensureDiscoveryActive` activates them when MCP tools need them.
+		const discoveryTools = createDiscoveryTools();
+		registry.install(discoveryTools.codemode);
+		registry.install(discoveryTools.toolSearch);
+		/**
+		 * The durable discovery registrations by tool name, refreshed with the
+		 * registry. Identity-matched to the extensions installed above, and to
+		 * the two model tools only (the codemode extension's internal
+		 * `pi.codemode.models.*` tools are script surfaces, not discovery
+		 * tools), so a third-party extension taking the same names (upstream
+		 * `replaceable` semantics) never gets the fork's metadata. The
+		 * `reachesTools` values must match the upstream tool definitions
+		 * verbatim (ticket 020 G4/U-9): writing them wrong makes the MCP
+		 * extension over- or under-wait servers.
+		 */
+		const discoveryRegistrations = new Map<
+			string,
+			{ tool: ToolRegistration; reachesTools: () => "all" | readonly string[] }
+		>();
+		const refreshDiscoveryRegistrations = (): void => {
+			discoveryRegistrations.clear();
+			for (const pair of registry.snapshot().tools()) {
+				if (pair.extension === discoveryTools.codemode && pair.tool.name === CODEMODE_TOOL_NAME) {
+					discoveryRegistrations.set(CODEMODE_TOOL_NAME, {
+						tool: pair.tool,
+						reachesTools: CODEMODE_REACHES_TOOLS,
+					});
+				} else if (pair.extension === discoveryTools.toolSearch && pair.tool.name === TOOL_SEARCH_TOOL_NAME) {
+					discoveryRegistrations.set(TOOL_SEARCH_TOOL_NAME, {
+						tool: pair.tool,
+						reachesTools: TOOL_SEARCH_REACHES_TOOLS,
+					});
+				}
+			}
+		};
+		refreshDiscoveryRegistrations();
 		const harness: Harness = await Harness.open(
 			await openNodeSqliteStorage(location.database),
 			{
@@ -921,12 +974,59 @@ export async function createDurableTuiSession(
 				console.error("[durable-tui] tool cache refresh failed:", error);
 			}
 		};
-		registry.subscribe(() => void refreshToolCacheFromRegistry());
+		registry.subscribe(() => {
+			refreshDiscoveryRegistrations();
+			void refreshToolCacheFromRegistry();
+		});
 		// Initial sync AFTER subscribing: the install publication must reach
 		// the visibility cache, or mirrored tools stay invisible until the
 		// next registry change (oldfox review #7).
 		reconcileToolBridge();
 		void refreshToolCacheFromRegistry();
+		// Ticket 020 N-7/A4: the discovery tools default OFF in the provision
+		// set, like upstream registers them (`defaultActive: false`, applied at
+		// every session start). Durable persists the agent doc instead, so the
+		// default is written here once per boot — merged with whatever the
+		// stored filter already removes (reconstructed from the resolved agent:
+		// a registry tool in neither `tools` nor `callable` was removed), so a
+		// user's stored removals survive. A doc write of an equal value records
+		// no change, and the MCP extension's `ensureDiscoveryActive` re-derives
+		// codemode activation from the config at every session_start.
+		try {
+			const bootAgent = await root.agent(context);
+			const enabledNames = new Set<string>([
+				...bootAgent.tools.map((tool) => tool.name),
+				...(Array.isArray(bootAgent.callable) ? bootAgent.callable.map((tool) => tool.name) : []),
+			]);
+			// `{ remove }` carries the tool registrations themselves (durable
+			// extracts the names), so they come off the snapshot. Like
+			// setActiveToolsByName, script-only tools (`callers: ["tools"]`) are
+			// never removal candidates: they are outside every model-visible
+			// active set, and dropping them would break the scripts that call
+			// them.
+			const snapshotTools = registry
+				.snapshot()
+				.tools()
+				.map((pair) => pair.tool);
+			const removals = new Map<string, ToolRegistration>(
+				snapshotTools
+					.filter(
+						(tool) =>
+							!enabledNames.has(tool.name) && (tool.callers === undefined || tool.callers.includes("model")),
+					)
+					.map((tool) => [tool.name, tool]),
+			);
+			for (const name of [CODEMODE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME]) {
+				const tool = discoveryRegistrations.get(name)?.tool;
+				if (tool !== undefined) removals.set(name, tool);
+			}
+			await root.configure({ tools: { remove: [...removals.values()] } }, context);
+			await refreshToolCacheFromRegistry();
+			// The active set changed; the mirror's key gate re-syncs it.
+			reconcileToolBridge();
+		} catch (error) {
+			console.error("[durable-tui] discovery tool default-off configure failed:", error);
+		}
 
 		const adapter = new DurableEventAdapter(
 			snapshotEntries.map((entry) => String(entry.id)),
@@ -1842,7 +1942,25 @@ export async function createDurableTuiSession(
 			getAllTools: (): ToolInfo[] => {
 				const stableInfos = new Map<string, ToolInfo>();
 				for (const info of session.getAllTools()) stableInfos.set(info.name, info);
-				return [...toolRegistrations.values()].map((tool) => {
+				const discoveryInfo = (
+					tool: ToolRegistration,
+					reachesTools: () => "all" | readonly string[],
+				): ToolInfo => ({
+					name: tool.name,
+					description: tool.description,
+					parameters: tool.parameters as ToolInfo["parameters"],
+					exposure: DISCOVERY_TOOL_EXPOSURE,
+					reachesTools,
+					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
+				});
+				const infos: ToolInfo[] = [...toolRegistrations.values()].map((tool) => {
+					// The durable discovery tools keep their fork-synthesized metadata
+					// whether active or not: the MCP extension's `ensureDiscoveryActive`
+					// activates by `name` + truthy `reachesTools` on this surface.
+					const discovery = discoveryRegistrations.get(tool.name);
+					if (discovery !== undefined && discovery.tool === tool) {
+						return discoveryInfo(tool, discovery.reachesTools);
+					}
 					const original = stableInfos.get(tool.name);
 					// A stable tool that is not this name's builtin path is a
 					// bridged extension tool: keep the original definition metadata.
@@ -1872,17 +1990,38 @@ export async function createDurableTuiSession(
 						sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${tool.name}`, { source: "builtin" }),
 					};
 				});
+				// Inactive discovery tools stay on the configured surface (upstream
+				// `pi.getAllTools()` reports configured tools, active or not), so
+				// `ensureDiscoveryActive` can see and activate them before any MCP
+				// server connects. The active-cache entries above always win: a
+				// name they hold is either the discovery tool itself or, via the
+				// bridge's occupancy check, a third-party tool of the same name.
+				for (const [name, discovery] of discoveryRegistrations) {
+					if (toolRegistrations.has(name)) continue;
+					infos.push(discoveryInfo(discovery.tool, discovery.reachesTools));
+				}
+				return infos;
 			},
 			getToolDefinition: (name: string): ToolDefinition | undefined =>
 				toolRegistrations.get(name) as unknown as ToolDefinition | undefined,
 			setActiveToolsByName: (names: readonly string[]): void => {
 				const snapshot = registry.snapshot();
 				const all = snapshot.tools().map((pair) => pair.tool);
-				const removals = all.filter((tool) => !names.includes(tool.name));
+				// Script-only tools (`callers: ["tools"]`, e.g. codemode's internal
+				// `pi.codemode.models.*`) are never part of the model-visible active
+				// set; dropping them from the registry would silently break the
+				// scripts that call them, so they stay enabled. Names may repeat
+				// across extensions; one removal per name.
+				const removals = new Map<string, ToolRegistration>();
+				for (const tool of all) {
+					if (names.includes(tool.name)) continue;
+					if (tool.callers !== undefined && !tool.callers.includes("model")) continue;
+					if (!removals.has(tool.name)) removals.set(tool.name, tool);
+				}
 				// The stored `{ remove }` filter is replaced as a whole, so an
 				// empty removal list re-enables tools removed earlier.
 				void root
-					.configure({ tools: { remove: removals } }, context)
+					.configure({ tools: { remove: [...removals.values()] } }, context)
 					.then(() => {
 						refreshToolCacheFromRegistry();
 						// Active-set changes bypass _refreshToolRegistry; keep the
