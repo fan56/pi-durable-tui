@@ -47,6 +47,7 @@ import { type ForkPlanErrorCode, planFork } from "./session-fork-plan.ts";
 import { removeImportCopy } from "./session-import-seam.ts";
 import type {
 	CreateDurableTuiSessionFn,
+	DurableTuiCurrentSession,
 	DurableTuiForkHost,
 	DurableTuiSeam,
 	ForkPlan,
@@ -121,13 +122,7 @@ export function createDurableForkHost(getCurrentLocationId: () => string): Durab
 			// strings); planFork matches durable entry ids (numbers). Rebuilt
 			// transcripts reuse the durable id as the session id, so a direct
 			// match remains valid there and for callers holding durable ids.
-			const durableEntryId = current.durableEntryIdFor?.(entryId);
-			const cutEntryId =
-				durableEntryId !== undefined
-					? String(durableEntryId)
-					: entries.some((entry) => String(entry.id) === entryId)
-						? entryId
-						: undefined;
+			const cutEntryId = resolveCutEntryId(current, entries, entryId);
 			if (cutEntryId === undefined) {
 				throw forkHostError("entryNotFound", `Entry ${entryId} is not in the active view`);
 			}
@@ -142,6 +137,39 @@ export function createDurableForkHost(getCurrentLocationId: () => string): Durab
 			return result.plan;
 		},
 	};
+}
+
+type InMemoryBranchEntry = { readonly id: string };
+type InMemoryBranchManager = { getBranch?(fromId?: string): readonly InMemoryBranchEntry[] };
+
+function resolveCutEntryId(
+	current: DurableTuiCurrentSession,
+	entries: Awaited<ReturnType<DurableTuiCurrentSession["activeEntries"]>>,
+	entryId: string,
+): string | undefined {
+	const isActive = (id: string): boolean => entries.some((entry) => String(entry.id) === id);
+	const mappedEntryId = (sessionEntryId: string): string | undefined => {
+		const durable = current.durableEntryIdFor?.(sessionEntryId);
+		if (durable !== undefined) {
+			const durableId = String(durable);
+			if (isActive(durableId)) return durableId;
+		}
+		return isActive(sessionEntryId) ? sessionEntryId : undefined;
+	};
+	// An unmapped leaf (model/thinking/session info or a custom entry) falls back
+	// along the in-memory parent chain to the nearest mapped active entry.
+	const direct = mappedEntryId(entryId);
+	if (direct !== undefined) return direct;
+	const manager = (current.session as unknown as { sessionManager?: InMemoryBranchManager } | undefined)
+		?.sessionManager;
+	const branch = manager?.getBranch?.(entryId) ?? [];
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const candidate = branch[index]?.id;
+		if (candidate === undefined) continue;
+		const resolved = mappedEntryId(candidate);
+		if (resolved !== undefined) return resolved;
+	}
+	return undefined;
 }
 
 function forkHostError(code: ForkPlanErrorCode | "currentUnavailable", message: string): Error {

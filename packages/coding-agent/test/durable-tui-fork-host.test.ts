@@ -63,11 +63,15 @@ afterEach(() => {
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function setupForkHost(entries: EntryRecord[], sessionIds: ReadonlyMap<string, EntryId>) {
+function setupForkHost(
+	entries: EntryRecord[],
+	sessionIds: ReadonlyMap<string, EntryId>,
+	session: AgentSession = {} as AgentSession,
+) {
 	const current: DurableTuiCurrentSession = {
 		locationId: SESSION_ID,
 		cwd: CWD,
-		session: {} as AgentSession,
+		session,
 		close: vi.fn(async () => undefined),
 		activeEntries: vi.fn(async () => entries),
 		durableEntryIdFor: vi.fn((sessionEntryId: string) => sessionIds.get(sessionEntryId)),
@@ -76,6 +80,23 @@ function setupForkHost(entries: EntryRecord[], sessionIds: ReadonlyMap<string, E
 	const forkHost = createDurableForkHost(() => SESSION_ID);
 	(globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui = { current, forkHost };
 	return { current, forkHost };
+}
+
+function sessionWithBranch(branch: readonly { id: string; parentId?: string }[]): AgentSession {
+	const byId = new Map(branch.map((entry) => [entry.id, entry]));
+	return {
+		sessionManager: {
+			getBranch: (fromId?: string) => {
+				const path: { id: string }[] = [];
+				let current = fromId === undefined ? undefined : byId.get(fromId);
+				while (current !== undefined) {
+					path.push({ id: current.id });
+					current = current.parentId === undefined ? undefined : byId.get(current.parentId);
+				}
+				return path.reverse();
+			},
+		},
+	} as unknown as AgentSession;
 }
 
 describe("durable-tui fork host entry id translation", () => {
@@ -115,6 +136,75 @@ describe("durable-tui fork host entry id translation", () => {
 		const { forkHost } = setupForkHost(view(), new Map());
 
 		await expect(forkHost.planFork("session-unknown", "before")).rejects.toMatchObject({
+			code: "entryNotFound",
+		});
+	});
+
+	test("clones from the nearest mapped ancestor when the leaf is a model_change entry", async () => {
+		const sessionIds = new Map<string, EntryId>([
+			["session-8", 8 as EntryId],
+			["session-11", 11 as EntryId],
+		]);
+		const session = sessionWithBranch([
+			{ id: "session-8", parentId: "session-root" },
+			{ id: "session-11", parentId: "session-8" },
+			{ id: "session-model", parentId: "session-11" },
+		]);
+		const { forkHost } = setupForkHost(view(), sessionIds, session);
+
+		const plan = await forkHost.planFork("session-model", "at");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "at" });
+		expect(plan.entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.user", "pi.user"]);
+	});
+
+	test("clones from the nearest mapped ancestor when the leaf is a custom entry", async () => {
+		const sessionIds = new Map<string, EntryId>([
+			["session-8", 8 as EntryId],
+			["session-11", 11 as EntryId],
+		]);
+		const session = sessionWithBranch([
+			{ id: "session-8", parentId: "session-root" },
+			{ id: "session-11", parentId: "session-8" },
+			{ id: "session-info", parentId: "session-11" },
+			{ id: "session-thinking", parentId: "session-info" },
+			{ id: "session-custom", parentId: "session-thinking" },
+		]);
+		const { forkHost } = setupForkHost(view(), sessionIds, session);
+
+		const plan = await forkHost.planFork("session-custom", "at");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "11", position: "at" });
+		expect(plan.entries).toHaveLength(4);
+	});
+
+	test("skips mapped ancestors that are missing from the active view", async () => {
+		const sessionIds = new Map<string, EntryId>([
+			["session-8", 8 as EntryId],
+			["session-11", 999 as EntryId],
+		]);
+		const session = sessionWithBranch([
+			{ id: "session-8", parentId: "session-root" },
+			{ id: "session-11", parentId: "session-8" },
+			{ id: "session-model", parentId: "session-11" },
+		]);
+		const { forkHost } = setupForkHost(view(), sessionIds, session);
+
+		const plan = await forkHost.planFork("session-model", "at");
+
+		expect(plan.parent).toEqual({ id: SESSION_ID, entryId: "8", position: "at" });
+	});
+
+	test("returns entryNotFound when only metadata entries remain in the branch", async () => {
+		const sessionIds = new Map<string, EntryId>();
+		const session = sessionWithBranch([
+			{ id: "session-info" },
+			{ id: "session-thinking", parentId: "session-info" },
+			{ id: "session-custom", parentId: "session-thinking" },
+		]);
+		const { forkHost } = setupForkHost(view(), sessionIds, session);
+
+		await expect(forkHost.planFork("session-custom", "at")).rejects.toMatchObject({
 			code: "entryNotFound",
 		});
 	});
