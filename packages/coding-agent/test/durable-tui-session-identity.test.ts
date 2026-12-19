@@ -608,7 +608,9 @@ describe("durable-tui facade import seeding", () => {
 		]);
 		const created = await openFacade(location, undefined, { importPlan: plan });
 
-		expect(h.events).toEqual(["configure", "write", "session"]);
+		// The trailing configure is the facade's discovery-tool default-off
+		// (ticket 020 A-WP4), applied once per boot after the session exists.
+		expect(h.events).toEqual(["configure", "write", "session", "configure"]);
 		await expect(created.activeEntries().then((entries) => entries.map((entry) => entry.kind))).resolves.toEqual([
 			"pi.user",
 			"pi.assistant",
@@ -722,7 +724,9 @@ describe("durable-tui facade import seeding", () => {
 		};
 		const created = await openFacade(location);
 
-		expect(h.events).toEqual(["configure", "session"]);
+		// The trailing configure is the facade's discovery-tool default-off
+		// (ticket 020 A-WP4), applied once per boot after the session exists.
+		expect(h.events).toEqual(["configure", "session", "configure"]);
 		const root = h.root as { commit: ReturnType<typeof vi.fn> };
 		expect(root.commit).not.toHaveBeenCalled();
 		expect(h.sessionOptions?.model).toMatchObject({ provider: "cli", id: "cli-model" });
@@ -809,7 +813,9 @@ describe("durable-tui facade import seeding", () => {
 		const location = makeLocation(makeTempDir(), SESSION_ID_A, true);
 		const created = await openFacade(location, undefined, { importPlan: makeImportPlan([]) });
 
-		expect(h.events).toEqual(["configure", "session"]);
+		// The trailing configure is the facade's discovery-tool default-off
+		// (ticket 020 A-WP4), applied once per boot after the session exists.
+		expect(h.events).toEqual(["configure", "session", "configure"]);
 		expect(h.rootEntries).toEqual([]);
 		expect(created.session.sessionManager.getSessionId()).toBe(SESSION_ID_A);
 		expect(created.session.sessionManager.getBranch()).toEqual([]);

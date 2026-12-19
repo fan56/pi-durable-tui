@@ -18,6 +18,12 @@ import type {
 } from "../src/core/extensions/types.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import {
+	CODEMODE_REACHES_TOOLS,
+	createDiscoveryTools,
+	DISCOVERY_TOOL_EXPOSURE,
+	TOOL_SEARCH_REACHES_TOOLS,
+} from "../src/experimental/durable-tui/discovery-tools.ts";
+import {
 	createDurableTuiSession,
 	createRuntimeSeam,
 	type DurableFacadeRunState,
@@ -50,7 +56,13 @@ const h = vi.hoisted(() => ({
 		release: vi.fn(async () => undefined),
 	},
 	registry: {
-		install: vi.fn(),
+		/** Extensions the facade installed, in install order (replace-by-name like the real registry). */
+		installedExtensions: [] as Array<{ name: string; tools?: readonly unknown[] }>,
+		install: vi.fn((extension: { name: string; tools?: readonly unknown[] }) => {
+			const index = h.registry.installedExtensions.findIndex((installed) => installed.name === extension.name);
+			if (index === -1) h.registry.installedExtensions.push(extension);
+			else h.registry.installedExtensions[index] = extension;
+		}),
 		subscribe: vi.fn(),
 		snapshot: vi.fn(() => ({ tools: () => [] as unknown[] })),
 	},
@@ -217,6 +229,31 @@ const durableTools = [
 	{ name: "subagent", description: "durable subagent", parameters: { type: "object", properties: {} } },
 ] as unknown as ToolRegistration[];
 
+/**
+ * Real durable discovery tool registrations (from a fresh createDiscoveryTools
+ * build), for fixtures that need `codemode` / `tool_search` in the agent's tool
+ * set. Only the two model tools; the codemode extension's internal
+ * `pi.codemode.models.*` tools stay out of the fixture.
+ */
+function discoveryFixtureTools(): ToolRegistration[] {
+	const discovery = createDiscoveryTools();
+	const pick = (extension: { tools?: readonly unknown[] }, name: string): ToolRegistration => {
+		const tool = (extension.tools ?? []).find((candidate) => (candidate as { name: string }).name === name);
+		if (tool === undefined) throw new Error(`discovery tool ${name} not registered`);
+		return tool as ToolRegistration;
+	};
+	return [pick(discovery.codemode, "codemode"), pick(discovery.toolSearch, "tool_search")];
+}
+
+/** The tool names of the last `{ tools: { remove } }` configure the fake root recorded. */
+function lastRemovedNames(root: { configure: ReturnType<typeof vi.fn> }): string[] {
+	const calls = root.configure.mock.calls as Array<[{ tools?: { remove?: Array<{ name: string }> } }]>;
+	const withRemovals = calls.filter(([change]) => change?.tools?.remove !== undefined);
+	const last = withRemovals.at(-1);
+	if (last === undefined) throw new Error("no tools remove configure recorded");
+	return (last[0].tools?.remove ?? []).map((tool) => tool.name);
+}
+
 async function setupFacade(
 	options: {
 		stableInfos?: ToolInfo[];
@@ -373,8 +410,18 @@ async function setupFacade(
 	h.root = root;
 	h.harness = harness;
 	h.services = services;
+	// The registry snapshot: the fixture's tool pairs (standing in for the
+	// coding tools createCodingRegistry installs) plus the extensions the
+	// facade itself installed, in install order. The real Subagent extension is
+	// excluded: its `subagent` tool is what the fixture's synthetic pair stands
+	// in for, and the fixture's fake agent() only knows fixture objects.
 	h.registry.snapshot.mockImplementation(() => ({
-		tools: () => tools.map((tool) => ({ extension: { name: "test" }, tool })),
+		tools: () => [
+			...tools.map((tool) => ({ extension: { name: "test" }, tool })),
+			...h.registry.installedExtensions
+				.filter((installed) => installed.name !== "subagent")
+				.flatMap((installed) => (installed.tools ?? []).map((tool) => ({ extension: installed, tool }))),
+		],
 	}));
 	const created = await createDurableTuiSession({ cwd: h.location.cwd, continueSession: false });
 	await vi.waitFor(() => expect(root.agent).toHaveBeenCalled());
@@ -423,6 +470,7 @@ async function driveRun(runner: FakeRunner, onEvents?: () => void): Promise<void
 beforeEach(() => {
 	vi.clearAllMocks();
 	h.watchCallback = undefined;
+	h.registry.installedExtensions.length = 0;
 });
 
 describe("durable-tui runtime seam: item 1 regressions", () => {
@@ -587,20 +635,23 @@ describe("durable-tui facade tools", () => {
 
 	test("setActiveToolsByName removes tools and re-enables them on a later call", async () => {
 		const { created, runner, root } = await setupFacade();
-		const handoff = durableTools[1] as ToolRegistration;
 		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
 		expect(runner.runtime.getActiveTools()).toEqual(["read", "orchestrator_handoff", "subagent"]);
 		root.configure.mockClear();
 
 		runner.runtime.setActiveTools(["read", "subagent"]);
 		await vi.waitFor(() => expect(created.session.getActiveToolNames()).toEqual(["read", "subagent"]));
-		expect(root.configure).toHaveBeenLastCalledWith({ tools: { remove: [handoff] } }, BACKGROUND_CONTEXT);
+		// The discovery tools are registered but inactive, so they join the
+		// removal list of every active-set change that does not name them.
+		expect(lastRemovedNames(root)).toEqual(["orchestrator_handoff", "codemode", "tool_search"]);
 
 		runner.runtime.setActiveTools(["read", "orchestrator_handoff", "subagent"]);
 		await vi.waitFor(() =>
 			expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]),
 		);
-		expect(root.configure).toHaveBeenLastCalledWith({ tools: { remove: [] } }, BACKGROUND_CONTEXT);
+		// Re-enabling `orchestrator_handoff` drops it from the removals while the
+		// discovery tools stay default-removed.
+		expect(lastRemovedNames(root)).toEqual(["codemode", "tool_search"]);
 	});
 
 	test("getCallableToolNames excludes model-only tools while getActiveToolNames keeps them", async () => {
@@ -644,6 +695,97 @@ describe("durable-tui facade tools", () => {
 		// Unresolved callable state must not degrade into the model-visible
 		// active list: scripts resolve nothing until the cache is populated.
 		expect(created.session.getCallableToolNames()).toEqual([]);
+	});
+});
+
+describe("durable-tui discovery tools (ticket 020 A-WP4)", () => {
+	test("installs the discovery extensions after the facade's base registry install", async () => {
+		await setupFacade();
+
+		// The mocked createCodingRegistry hides the in-registry installs, so the
+		// observed order starts at the facade's own first install (Subagent).
+		// createCodingRegistry installs `pi-context-events` before returning, so
+		// "after Subagent" is also "after pi-context-events". The durable
+		// tool-search EXTENSION is named "tool-search"; its TOOL is "tool_search".
+		const names = h.registry.install.mock.calls.map(([extension]) => (extension as { name: string }).name);
+		expect(names.slice(0, 3)).toEqual(["subagent", "codemode", "tool-search"]);
+	});
+
+	test("getAllTools reports the discovery tools with model-only exposure and the verbatim reachesTools contracts", async () => {
+		const { created, runner } = await setupFacade();
+
+		const tools = created.session.getAllTools();
+		expect(runner.runtime.getAllTools()).toEqual(tools);
+		const codemode = tools.find((info) => info.name === "codemode");
+		const toolSearch = tools.find((info) => info.name === "tool_search");
+		expect(codemode).toBeDefined();
+		expect(toolSearch).toBeDefined();
+
+		// Exposure and the exact contract function objects (ticket 020 G4/U-9):
+		// wrong values would only make the MCP extension over- or under-wait.
+		expect(codemode?.exposure).toBe(DISCOVERY_TOOL_EXPOSURE);
+		expect(codemode?.reachesTools).toBe(CODEMODE_REACHES_TOOLS);
+		expect(codemode?.reachesTools?.({})).toEqual([]);
+		expect(toolSearch?.exposure).toBe(DISCOVERY_TOOL_EXPOSURE);
+		expect(toolSearch?.reachesTools).toBe(TOOL_SEARCH_REACHES_TOOLS);
+		expect(toolSearch?.reachesTools?.({})).toBe("all");
+		expect(codemode?.sourceInfo).toMatchObject({ path: "builtin:codemode", source: "builtin" });
+		expect(toolSearch?.sourceInfo).toMatchObject({ path: "builtin:tool_search", source: "builtin" });
+
+		// The codemode extension's internal script tools carry no discovery metadata.
+		expect(tools.some((info) => info.name.startsWith("pi.codemode.models."))).toBe(false);
+	});
+
+	test("the discovery tools are not in the default provision set", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, root } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		// Registered but inactive (upstream `defaultActive: false` parity), so
+		// model requests carry neither declaration until MCP activates them.
+		expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(created.session.getCallableToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+
+		// The boot configure wrote exactly the discovery default removal.
+		expect(lastRemovedNames(root)).toEqual(["codemode", "tool_search"]);
+	});
+
+	test("setActiveToolsByName puts an activated discovery tool into the provision set", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, runner, root } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		runner.runtime.setActiveTools(["read", "orchestrator_handoff", "subagent", "codemode"]);
+		await vi.waitFor(() =>
+			expect(created.session.getActiveToolNames()).toEqual(["read", "orchestrator_handoff", "subagent", "codemode"]),
+		);
+		expect(runner.runtime.getActiveTools()).toEqual(["read", "orchestrator_handoff", "subagent", "codemode"]);
+		// Model-only tools never widen the script-callable surface, and the
+		// still-inactive tool_search stays removed.
+		expect(created.session.getCallableToolNames()).toEqual(["read", "orchestrator_handoff", "subagent"]);
+		expect(lastRemovedNames(root)).toEqual(["tool_search"]);
+	});
+
+	test("a fake ensureDiscoveryActive consumer activates codemode through the extension runtime surface", async () => {
+		const [codemodeRegistration, toolSearchRegistration] = discoveryFixtureTools();
+		const { created, runner } = await setupFacade({
+			tools: [...durableTools, codemodeRegistration, toolSearchRegistration],
+		});
+
+		// Mimics `ensureDiscoveryActive` (src/extensions/mcp/index.ts): read the
+		// full configured surface through the runner (what `pi.getAllTools()`
+		// resolves to), require a truthy `reachesTools`, then extend the active
+		// set with `pi.setActiveTools(...)`.
+		const surface = runner.runtime.getAllTools() as ToolInfo[];
+		const hasReachingTool = (name: string) => surface.some((tool) => tool.name === name && tool.reachesTools);
+		expect(hasReachingTool("codemode")).toBe(true);
+		expect(hasReachingTool("tool_search")).toBe(true);
+
+		runner.runtime.setActiveTools([...(runner.runtime.getActiveTools() as string[]), "codemode"]);
+		await vi.waitFor(() => expect(runner.runtime.getActiveTools()).toContain("codemode"));
+		expect(created.session.getActiveToolNames()).toContain("codemode");
 	});
 });
 
