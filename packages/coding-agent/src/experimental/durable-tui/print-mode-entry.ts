@@ -26,6 +26,7 @@ import { buildInitialMessage } from "../../cli/initial-message.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { type PrintModeOptions, runPrintMode } from "../../modes/print-mode.ts";
 import { runRpcMode } from "../../modes/rpc/rpc-mode.ts";
+import type { DurableTuiSeam } from "./session-import-types.ts";
 
 /** Structured result of a print-mode argv parse. */
 export interface DurablePrintArgs {
@@ -193,12 +194,30 @@ export async function runDurablePrintMode(
 }
 
 /**
+ * Wrap `runtimeHost.dispose` so it also awaits the durable facade's async
+ * close (watch.stop, harness.close, envs.cleanup). Upstream runRpcMode's
+ * shutdown() calls `await runtimeHost.dispose()` and then `process.exit()`,
+ * so the session dispose override's fire-and-forget `void closeDurable()`
+ * would be cut off mid-flight. The facade close is idempotent (memoized
+ * promise), so awaiting it here only waits for what dispose already started.
+ */
+export function ensureDurableCloseOnDispose(runtimeHost: AgentSessionRuntime): void {
+	const upstreamDispose = runtimeHost.dispose.bind(runtimeHost);
+	runtimeHost.dispose = async (): Promise<void> => {
+		await upstreamDispose();
+		const current = (globalThis as { __durableTui?: Partial<DurableTuiSeam> }).__durableTui?.current;
+		if (current !== undefined) await current.close();
+	};
+}
+
+/**
  * Run upstream RPC mode on the durable runtime. Upstream runRpcMode binds the
  * RPC ExtensionUIContext (mode "rpc") on the session, serves JSONL stdin/stdout,
  * and disposes runtimeHost on stdin EOF or a shutdown signal. Unexpected
  * startup errors map to exit code 1 after best-effort disposal.
  */
 export async function runDurableRpcMode(runtimeHost: AgentSessionRuntime): Promise<number> {
+	ensureDurableCloseOnDispose(runtimeHost);
 	try {
 		return await runRpcMode(runtimeHost);
 	} catch (error: unknown) {

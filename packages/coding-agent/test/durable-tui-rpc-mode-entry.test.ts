@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { restoreStdout } from "../src/core/output-guard.ts";
 import {
+	ensureDurableCloseOnDispose,
 	parsePrintArgs,
 	printEntryFlags,
 	rejectRpcFileArgs,
@@ -270,5 +271,76 @@ describe("runDurableRpcMode", () => {
 		expect(exitCode).toBe(1);
 		expect(errorSpy).toHaveBeenCalledWith("durable-tui: rpc mode failed: rpc startup boom");
 		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("ensureDurableCloseOnDispose", () => {
+	it("holds dispose open until the durable facade's async close completes", async () => {
+		let releaseClose: (() => void) | undefined;
+		const closeFinished = vi.fn();
+		const close = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					releaseClose = () => {
+						closeFinished();
+						resolve();
+					};
+				}),
+		);
+		(globalThis as { __durableTui?: unknown }).__durableTui = { current: { close } };
+		try {
+			const dispose = vi.fn(async () => {});
+			const runtimeHost = { dispose } as unknown as AgentSessionRuntime;
+			ensureDurableCloseOnDispose(runtimeHost);
+
+			const pending = runtimeHost.dispose();
+			let settled = false;
+			void pending.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			// Upstream dispose resolved, the durable close (watch.stop,
+			// harness.close, envs.cleanup stand-ins) is still running: the
+			// wrapped dispose must not have settled yet, or upstream's
+			// process.exit right after dispose would cut the close off.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(settled).toBe(false);
+
+			releaseClose?.();
+			await pending;
+			expect(settled).toBe(true);
+			expect(closeFinished).toHaveBeenCalledTimes(1);
+		} finally {
+			delete (globalThis as { __durableTui?: unknown }).__durableTui;
+		}
+	});
+
+	it("runs the close after upstream dispose and survives a missing seam", async () => {
+		const order: string[] = [];
+		const close = vi.fn(async () => {
+			order.push("close");
+		});
+		(globalThis as { __durableTui?: unknown }).__durableTui = { current: { close } };
+		const dispose = vi.fn(async () => {
+			order.push("dispose");
+		});
+		try {
+			const runtimeHost = { dispose } as unknown as AgentSessionRuntime;
+			ensureDurableCloseOnDispose(runtimeHost);
+			await runtimeHost.dispose();
+			expect(order).toEqual(["dispose", "close"]);
+
+			delete (globalThis as { __durableTui?: unknown }).__durableTui;
+			const bareHost = { dispose: vi.fn(async () => {}) } as unknown as AgentSessionRuntime;
+			ensureDurableCloseOnDispose(bareHost);
+			await expect(bareHost.dispose()).resolves.toBeUndefined();
+		} finally {
+			delete (globalThis as { __durableTui?: unknown }).__durableTui;
+		}
 	});
 });
