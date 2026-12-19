@@ -2,10 +2,10 @@
 // copy cleanup (ticket 016 §4.0.1, §4.1.6, WP6a).
 
 import { rm } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
-import { getSessionsDir } from "../../config.ts";
+import { dirname, join, resolve, sep } from "node:path";
+import { getAgentDir, getSessionsDir } from "../../config.ts";
 import type { SessionStartEvent } from "../../core/extensions/types.ts";
-import { getDefaultSessionDir } from "../../core/session-manager.ts";
+import { resolvePath } from "../../utils/paths.ts";
 import type {
 	DurableTuiSeam,
 	PendingSwitch,
@@ -93,6 +93,14 @@ export function matchesPendingSwitch(
 	return resolve(token.targetPath) === resolve(sessionFile);
 }
 
+/** Mirror core/session-manager's default session directory without its mkdir side effect. */
+function defaultSessionDirPath(cwd: string): string {
+	const resolvedCwd = resolvePath(cwd);
+	const resolvedAgentDir = resolvePath(getAgentDir());
+	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+	return join(resolvedAgentDir, "sessions", safePath);
+}
+
 /**
  * Delete the copy made by /import under guards (§4.1.6): the destination did
  * not exist before the event, it is not the user's source file, and it lives
@@ -122,7 +130,7 @@ export async function removeImportCopy(
 	if (options?.cwd === undefined) return outside;
 	const sessionsRoot = resolve(getSessionsDir());
 	if (!resolvedTarget.startsWith(`${sessionsRoot}${sep}`)) return outside;
-	if (dirname(resolvedTarget) !== resolve(getDefaultSessionDir(options.cwd))) return outside;
+	if (dirname(resolvedTarget) !== resolve(defaultSessionDirPath(options.cwd))) return outside;
 	try {
 		await rm(resolvedTarget);
 		return { removed: true, path: targetPath };

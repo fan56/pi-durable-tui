@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { getDefaultSessionDir } from "../src/core/session-manager.ts";
 import {
@@ -236,5 +236,21 @@ describe("removeImportCopy", () => {
 		const missingResult = await removeImportCopy(missing, false, { cwd });
 		expect(missingResult.removed).toBe(false);
 		expect(missingResult.reason).toBe("remove-failed");
+	});
+
+	test("guard evaluation does not create a missing default session directory", async () => {
+		const cwd = makeTempDir();
+		const agentDir = process.env.PI_CODING_AGENT_DIR;
+		if (agentDir === undefined) throw new Error("expected PI_CODING_AGENT_DIR");
+		const resolvedCwd = resolve(cwd);
+		const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+		const missingSessionDir = join(agentDir, "sessions", safePath);
+		expect(existsSync(missingSessionDir)).toBe(false);
+
+		const copy = join(missingSessionDir, "copy.jsonl");
+		const result = await removeImportCopy(copy, false, { cwd });
+
+		expect(result).toMatchObject({ removed: false, reason: "remove-failed", path: copy });
+		expect(existsSync(missingSessionDir)).toBe(false);
 	});
 });
