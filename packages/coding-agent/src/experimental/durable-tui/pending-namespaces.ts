@@ -33,7 +33,7 @@
 // one-minute cap. What is lost versus upstream: the reject *reason* (durable
 // reports a generic unavailable message) — registered as a known difference.
 
-import type { ExtensionAPI, ExtensionFactory, InlineExtension } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionFactory, InlineExtension, PendingNamespace } from "../../core/extensions/types.ts";
 
 /** The extension name of the fork's inline pending-sync factory (`<inline:...>`). */
 export const PENDING_NAMESPACE_FACTORY_NAME = "durable-pending-namespaces";
@@ -84,39 +84,57 @@ export function createPendingNamespaceHolder(options: PendingNamespaceHolderOpti
  * holder (`createPendingNamespaceHolder({ onChange })`).
  */
 export function createPendingNamespaceSync(holder: PendingNamespaceHolder): NamedInlineExtension {
-	const read = (pi: ExtensionAPI): readonly PendingNamespaceInfo[] =>
-		pi.getPendingNamespaces().map((entry) => ({
-			name: entry.namespace.name,
-			// Durable requires a description; core leaves it optional (D-5a).
-			description: entry.namespace.description ?? "",
-		}));
+	// The runtime this sync instance was built for. A settled `ready` captured
+	// by an older runtime (/reload replaced it) must not push through the
+	// holder; its read would hit the active check anyway, and the callback
+	// check here keeps that from even building a stale snapshot.
+	let runtime: ExtensionAPI | undefined;
 	// The active check turns every stale-runtime read into a throw; sync must
 	// stay silent there. A settled `ready` also resolves for late continuations
 	// attached before settle, so each attachment fires at most once.
-	const push = (pi: ExtensionAPI): void => {
+	const push = (pi: ExtensionAPI, attached: Set<PendingNamespace>): void => {
+		let entries: readonly PendingNamespace[];
 		try {
-			holder.push(read(pi));
+			entries = pi.getPendingNamespaces();
 		} catch {
-			/* the runtime that built this factory is no longer active (/reload) */
+			return; // the runtime that built this factory is no longer active (/reload)
 		}
+		// One continuation per still-pending entry, attached wherever the table
+		// is read: the real flow declares pending in `session_start`, AFTER the
+		// inline factories constructed with an empty table, so construction-time
+		// attachment alone never sees an entry. Dedupe per entry object: a
+		// long-lived entry (a server that stays connecting across runs) gets one
+		// continuation, not one per run.
+		for (const entry of entries) {
+			if (attached.has(entry)) continue;
+			attached.add(entry);
+			void entry.ready.then(
+				() => {
+					if (runtime !== pi) return;
+					push(pi, attached);
+				},
+				() => {
+					if (runtime !== pi) return;
+					push(pi, attached);
+				},
+			);
+		}
+		holder.push(
+			entries.map((entry) => ({
+				name: entry.namespace.name,
+				// Durable requires a description; core leaves it optional (D-5a).
+				description: entry.namespace.description ?? "",
+			})),
+		);
 	};
 	const factory = (pi: ExtensionAPI): void => {
-		push(pi);
-		// One continuation per still-pending entry: mid-run settles (tools
-		// arrived, or the connection failed) refresh the snapshot immediately.
-		// Attachments accumulate per run on long-lived entries; pushes dedupe.
-		try {
-			for (const entry of pi.getPendingNamespaces())
-				void entry.ready.then(
-					() => push(pi),
-					() => push(pi),
-				);
-		} catch {
-			/* inactive runtime; the constructor's own push above already swallowed it */
-		}
-		// Refresh per run, where upstream's own consumers read the table.
+		runtime = pi;
+		const attached = new Set<PendingNamespace>();
+		push(pi, attached);
+		// Refresh per run, where upstream's own consumers read the table; the
+		// same read attaches continuations for entries the table gained mid-run.
 		pi.on("before_agent_start", () => {
-			push(pi);
+			push(pi, attached);
 		});
 	};
 	return {

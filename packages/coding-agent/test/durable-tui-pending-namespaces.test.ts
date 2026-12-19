@@ -133,6 +133,61 @@ describe("pending-namespace inline factory", () => {
 		expect(holder.current()).toEqual([]);
 	});
 
+	// The real order: the inline factory constructs while `builtin:mcp` has not
+	// declared anything yet (its declarations happen in `session_start`), so a
+	// construction-time-only continuation pass would never attach. The attach
+	// must ride every table read (`before_agent_start` included).
+	test("P1-3: continuations attach when the table fills after construction (real order)", async () => {
+		const holder = createPendingNamespaceHolder();
+		const table = fakePendingTable();
+		const { pi, handlersFor } = fakePi(table.table);
+		createPendingNamespaceSync(holder).factory(pi);
+		expect(holder.current()).toEqual([]);
+		// `builtin:mcp` declares pending in session_start, after construction.
+		table.add({ name: "mcp__docs", description: "docs" });
+		const handler = handlersFor("before_agent_start").at(-1);
+		expect(handler).toBeDefined();
+		handler?.();
+		expect(holder.current()).toEqual([{ name: "mcp__docs", description: "docs" }]);
+		// Mid-run success: the holder updates without another run.
+		await table.settle("mcp__docs");
+		await flush();
+		expect(holder.current()).toEqual([]);
+	});
+
+	test("P1-3: a mid-run connection failure after a post-construction declare clears the snapshot", async () => {
+		const holder = createPendingNamespaceHolder();
+		const table = fakePendingTable();
+		const { pi, handlersFor } = fakePi(table.table);
+		createPendingNamespaceSync(holder).factory(pi);
+		table.add({ name: "mcp__docs", description: "docs" });
+		handlersFor("before_agent_start").at(-1)?.();
+		expect(holder.current()).toEqual([{ name: "mcp__docs", description: "docs" }]);
+		await table.settle("mcp__docs", new Error("connect ECONNREFUSED"));
+		await flush();
+		expect(holder.current()).toEqual([]);
+	});
+
+	test("P1-3: repeated runs attach one continuation per entry, never one per run", async () => {
+		const holder = createPendingNamespaceHolder();
+		const pushSpy = vi.spyOn(holder, "push");
+		const table = fakePendingTable();
+		table.add({ name: "mcp__docs", description: "docs" });
+		const { pi, handlersFor } = fakePi(table.table);
+		createPendingNamespaceSync(holder).factory(pi);
+		const handler = handlersFor("before_agent_start").at(-1);
+		handler?.();
+		handler?.();
+		handler?.();
+		const pushesBeforeSettle = pushSpy.mock.calls.length;
+		await table.settle("mcp__docs");
+		await flush();
+		// Exactly one settle continuation fired: three runs must not have
+		// stacked three callbacks on the same entry (closure leak).
+		expect(pushSpy.mock.calls.length - pushesBeforeSettle).toBe(1);
+		expect(holder.current()).toEqual([]);
+	});
+
 	test("N-10: a failed connection settles `ready` and clears the pending declaration immediately", async () => {
 		const onChange = vi.fn();
 		const holder = createPendingNamespaceHolder({ onChange });
