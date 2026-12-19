@@ -11,6 +11,8 @@ import {
 	readBuiltinMcpSettingsPatterns,
 	shouldLoadBuiltInMcpViaCliPath,
 } from "../src/experimental/durable-tui/extension-picker.ts";
+import { PENDING_NAMESPACE_FACTORY_NAME } from "../src/experimental/durable-tui/pending-namespaces.ts";
+import { createStableToolBridge } from "../src/experimental/durable-tui/tool-bridge.ts";
 import { builtInExtensions } from "../src/extensions/index.ts";
 
 vi.mock("../src/utils/sleep.ts", () => ({
@@ -213,11 +215,11 @@ describe("durable facade built-in MCP wiring", () => {
 		buildFacadeFixtures();
 	});
 
-	test("default boot passes exactly the built-in mcp factory, with upstream discovery untouched", async () => {
+	test("default boot passes the built-in mcp factory plus the fork's pending-sync factory, upstream discovery untouched", async () => {
 		await createFacade({});
 		const options = lastServicesOptions();
 		const factories = options.resourceLoaderOptions?.extensionFactories ?? [];
-		expect(factories.map((factory) => factory.name)).toEqual(["mcp"]);
+		expect(factories.map((factory) => factory.name)).toEqual(["mcp", PENDING_NAMESPACE_FACTORY_NAME]);
 		expect(factories[0]).toBe(mcpFactory);
 		expect(options.resourceLoaderOptions?.noExtensions).toBeUndefined();
 		expect(options.resourceLoaderOptions?.additionalExtensionPaths).toBeUndefined();
@@ -227,24 +229,39 @@ describe("durable facade built-in MCP wiring", () => {
 		await createFacade({ noExtensions: true, extraExtensions: ["/tmp/some-ext"] });
 		const options = lastServicesOptions();
 		const names = (options.resourceLoaderOptions?.extensionFactories ?? []).map((factory) => factory.name);
-		expect(names).toEqual(["mcp"]);
+		expect(names).toEqual(["mcp", PENDING_NAMESPACE_FACTORY_NAME]);
 		expect(names).not.toContain("codemode");
 		expect(names).not.toContain("tool-search");
 		expect(names).not.toContain("llama.cpp");
 	});
 
-	test("--no-extensions keeps the factory pass but flags noExtensions (upstream skips built-ins there)", async () => {
+	test("--no-extensions keeps the factory pass but flags noExtensions (upstream skips built-ins there; the fork's non-builtin pending-sync factory still rides along)", async () => {
 		await createFacade({ noExtensions: true });
 		const options = lastServicesOptions();
 		expect(options.resourceLoaderOptions?.noExtensions).toBe(true);
-		expect(options.resourceLoaderOptions?.extensionFactories?.map((factory) => factory.name)).toEqual(["mcp"]);
+		expect(options.resourceLoaderOptions?.extensionFactories?.map((factory) => factory.name)).toEqual([
+			"mcp",
+			PENDING_NAMESPACE_FACTORY_NAME,
+		]);
 	});
 
 	test("extra extensions ride on additionalExtensionPaths next to the factory pass", async () => {
 		await createFacade({ extraExtensions: ["/tmp/only-ext"] });
 		const options = lastServicesOptions();
 		expect(options.resourceLoaderOptions?.additionalExtensionPaths).toEqual(["/tmp/only-ext"]);
-		expect(options.resourceLoaderOptions?.extensionFactories?.map((factory) => factory.name)).toEqual(["mcp"]);
+		expect(options.resourceLoaderOptions?.extensionFactories?.map((factory) => factory.name)).toEqual([
+			"mcp",
+			PENDING_NAMESPACE_FACTORY_NAME,
+		]);
+	});
+
+	test("the tool bridge reads the pending-namespace holder snapshot (A-WP5b)", async () => {
+		await createFacade({});
+		const bridgeOptions = vi.mocked(createStableToolBridge).mock.calls.at(-1)?.[0];
+		expect(typeof bridgeOptions?.pendingNamespaces).toBe("function");
+		// The holder starts empty: no pushes happened before the factory runs
+		// inside the (mocked-away) resource loader.
+		expect(bridgeOptions?.pendingNamespaces?.()).toEqual([]);
 	});
 });
 
