@@ -940,6 +940,10 @@ export async function createDurableTuiSession(
 			session,
 			registry,
 			cwd: location.cwd,
+			// The discovery extensions are installed unconditionally above, so the
+			// bridge maps codemode/deferred exposures precisely (A-WP5a) instead
+			// of degrading them to direct mirrors.
+			discoveryToolsAvailable: true,
 			hooks: {
 				emitToolCall: seam.emitToolCall.bind(seam),
 				emitToolResult: seam.emitToolResult.bind(seam),
@@ -2027,6 +2031,32 @@ export async function createDurableTuiSession(
 				for (const [name, discovery] of discoveryRegistrations) {
 					if (toolRegistrations.has(name)) continue;
 					infos.push(discoveryInfo(discovery.tool, discovery.reachesTools));
+				}
+				// The precise exposure mapping (ticket 020 A-WP5a) keeps codemode
+				// (`callers: ["tools"]`) and deferred (`deferred: true` until
+				// tool_search loads them) bridged tools off the model face, but
+				// `pi.getAllTools()` reports configured tools, active or not:
+				// re-attach their stable metadata, or the MCP extension's
+				// `before_agent_start` would re-list codemode-covered servers in its
+				// own section (its `listed` set reads this surface) and a mirrored
+				// codemode tool call would skip the seam's server-wait (its
+				// `reachesTools` lookup reads this surface too).
+				for (const [name, original] of stableInfos) {
+					if (toolRegistrations.has(name) || !toolBridge.mirroredToolNames.has(name)) continue;
+					infos.push({
+						name: original.name,
+						description: original.description,
+						parameters: original.parameters as ToolInfo["parameters"],
+						...(original.outputSchema === undefined ? {} : { outputSchema: original.outputSchema }),
+						...(original.promptGuidelines === undefined
+							? {}
+							: { promptGuidelines: [...original.promptGuidelines] }),
+						exposure: original.exposure,
+						...(original.namespace === undefined ? {} : { namespace: original.namespace }),
+						...(original.annotations === undefined ? {} : { annotations: { ...original.annotations } }),
+						...(original.reachesTools === undefined ? {} : { reachesTools: original.reachesTools }),
+						sourceInfo: original.sourceInfo,
+					});
 				}
 				return infos;
 			},

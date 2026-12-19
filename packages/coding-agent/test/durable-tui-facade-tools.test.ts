@@ -106,8 +106,14 @@ vi.mock("../src/experimental/durable-tui/session-meta.ts", () => ({
 	updateMeta: vi.fn(async () => undefined),
 	writeInitialMeta: vi.fn(async () => undefined),
 }));
+/** Names the (mocked) tool bridge last mirrored; tests may seed it. */
+const bridgeMirroredToolNames = new Set<string>();
 vi.mock("../src/experimental/durable-tui/tool-bridge.ts", () => ({
-	createStableToolBridge: vi.fn(() => ({ sync: vi.fn(), knownToolNames: new Set<string>() })),
+	createStableToolBridge: vi.fn(() => ({
+		sync: vi.fn(),
+		knownToolNames: new Set<string>(),
+		mirroredToolNames: bridgeMirroredToolNames,
+	})),
 }));
 vi.mock("../src/experimental/durable-tui/transcript-rebuild.ts", () => ({
 	rebuildTranscript: vi.fn(() => ({ fileEntries: [], idMap: new Map(), stats: { mapped: 0, skipped: 0 } })),
@@ -471,6 +477,7 @@ beforeEach(() => {
 	vi.clearAllMocks();
 	h.watchCallback = undefined;
 	h.registry.installedExtensions.length = 0;
+	bridgeMirroredToolNames.clear();
 });
 
 describe("durable-tui runtime seam: item 1 regressions", () => {
@@ -631,6 +638,59 @@ describe("durable-tui facade tools", () => {
 			exposure: "direct",
 			sourceInfo: { path: "builtin:subagent", source: "builtin" },
 		});
+	});
+
+	test("keeps precisely-mapped codemode/deferred bridged tools on the configured surface", async () => {
+		// Ticket 020 A-WP5a: the bridge registers codemode exposures as
+		// `callers: ["tools"]` and deferred as `deferred: true`, so both leave
+		// the model face — but `pi.getAllTools()` reports configured tools,
+		// active or not (the MCP extension derives its `listed` namespaces and
+		// its `reachesTools` lookups from this surface). The facade re-attaches
+		// stable metadata for the tools the bridge actually mirrored and skips
+		// the ones it did not.
+		const stableInfos = [
+			{
+				name: "mcp__server__codemode_tool",
+				description: "stable codemode tool",
+				parameters: { type: "object" },
+				exposure: "codemode",
+				namespace: { name: "mcp__server", description: "A server" },
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+			{
+				name: "mcp__server__deferred_tool",
+				description: "stable deferred tool",
+				parameters: { type: "object" },
+				exposure: "deferred",
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+			{
+				name: "mcp__server__unbridged_tool",
+				description: "filtered out, never mirrored",
+				parameters: { type: "object" },
+				exposure: "direct",
+				sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+			},
+		] as unknown as ToolInfo[];
+		bridgeMirroredToolNames.add("mcp__server__codemode_tool");
+		bridgeMirroredToolNames.add("mcp__server__deferred_tool");
+		const { created, runner } = await setupFacade({ stableInfos });
+
+		const tools = created.session.getAllTools();
+		expect(runner.runtime.getAllTools()).toEqual(tools);
+		const byName = new Map(tools.map((tool) => [tool.name, tool]));
+		// Not in the model face (the active set), but on the configured surface.
+		expect(created.session.getActiveToolNames()).not.toContain("mcp__server__codemode_tool");
+		expect(byName.get("mcp__server__codemode_tool")).toMatchObject({
+			name: "mcp__server__codemode_tool",
+			description: "stable codemode tool",
+			exposure: "codemode",
+			namespace: { name: "mcp__server", description: "A server" },
+			sourceInfo: { path: "/ext/mcp.ts", source: "local", scope: "user", origin: "top-level" },
+		});
+		expect(byName.get("mcp__server__deferred_tool")).toMatchObject({ exposure: "deferred" });
+		// A stable tool the bridge did not mirror stays off the durable surface.
+		expect(byName.has("mcp__server__unbridged_tool")).toBe(false);
 	});
 
 	test("setActiveToolsByName removes tools and re-enables them on a later call", async () => {
