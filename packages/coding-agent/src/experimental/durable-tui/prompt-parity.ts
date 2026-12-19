@@ -9,8 +9,7 @@
 //   `runBeforeAgentStart(runner, { trigger, prompt, images, systemPromptOptions })`; write
 //   each returned message as a pre-context custom message before the user input. When
 //   `outcome.systemPrompt` is set, install it as this run's system prompt override (ticket 020
-//   §4.2; the wiring lands with B-WP2b). Until that wiring exists, `systemPromptIgnored` keeps
-//   reporting that the override is not applied for this run.
+//   §4.2; the facade wires it per run and clears it at the run's settle).
 
 import { readFileSync } from "node:fs";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -49,17 +48,14 @@ export interface BeforeAgentStartRequest {
 	systemPromptOptions: BuildSystemPromptOptions;
 }
 
-/** Outcome of `before_agent_start`: injected messages in handler order, the handler system prompt
- * override (ticket 020 §4.2), and whether that override is still dropped by the facade. */
+/** Outcome of `before_agent_start`: injected messages in handler order and the handler system
+ * prompt override (ticket 020 §4.2). */
 export interface BeforeAgentStartOutcome {
 	messages: BeforeAgentStartMessage[];
 	/** Override text the handlers produced, matching upstream's `forceSystemPrompt` after the
 	 * dispatch merged every handler's returned `systemPrompt`. Omitted when no handler overrode
 	 * the base prompt. */
 	systemPrompt?: string;
-	/** Transitional (ticket 020 §4.2): kept while the facade still drops the override; removed
-	 * once B-WP2b wires `systemPrompt` through. */
-	systemPromptIgnored: boolean;
 }
 
 /**
@@ -125,7 +121,6 @@ export async function runBeforeAgentStart(
 	return {
 		messages: [...result.messages],
 		...(handlerOverrode ? { systemPrompt: handlerPrompt } : {}),
-		systemPromptIgnored: handlerOverrode,
 	};
 }
 

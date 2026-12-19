@@ -195,7 +195,8 @@ v0.2: **stable MCP reuse end-to-end** — hand-written stdio MCP server
 panel (server status); footer and MCP co-exist; extension commands dispatch
 from the facade prompt path.
 
+`before_agent_start` 的 `systemPrompt` 覆盖已接线（wayfinder 票 020 B-WP2b）：处理器返回的覆盖文本以请求期投影作用于本次 run 的每次模型请求，不写进转录；run 结束（含起跑前失败、abort）即清空。进程重启后的续跑部分回到普通提示；排队输入转为下一个 run 时不触发 `before_agent_start`，该 run 用普通提示（登记为差异）。
+
 ## Not wired（按当前阶段的设计）
 
-`before_agent_start` 的 `systemPrompt` 覆盖（不应用，提示用户）。
 已知差异见仓库根 `README.md` 的「已知差异」小节。

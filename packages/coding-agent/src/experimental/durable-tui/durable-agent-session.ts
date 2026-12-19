@@ -87,6 +87,7 @@ import { bindHeadlessInternals, type HeadlessSessionContract } from "./headless-
 import type { SystemPromptSources } from "./prompt.ts";
 import {
 	type BeforeAgentStartMessage,
+	type BeforeAgentStartOutcome,
 	expandPromptTemplate,
 	expandSkillCommand,
 	type PromptTrigger,
@@ -101,6 +102,11 @@ import { verifyImport, writeImportPlan } from "./session-import-write.ts";
 import { discardCreatedLocation, selectTuiSession, selectTuiSessionById } from "./session-location.ts";
 import { readMeta, setCurrentTuiSessionId, updateMeta, writeInitialMeta } from "./session-meta.ts";
 import { Subagent } from "./subagent.ts";
+import {
+	createSystemPromptOverrideExtension,
+	createSystemPromptOverrideHolder,
+	type SystemPromptOverrideToken,
+} from "./system-prompt-override.ts";
 import { createStableToolBridge } from "./tool-bridge.ts";
 import { rebuildTranscript } from "./transcript-rebuild.ts";
 
@@ -367,6 +373,20 @@ export async function createDurableTuiSession(
 				sources: systemPromptSources,
 			}),
 		);
+		// The `before_agent_start` `systemPrompt` override reaches model requests (ticket 020
+		// B-WP2b): the facade sets the override text at the run's start and clears it at the
+		// run's settle, and this extension projects every request onto that text at the
+		// `pi.generation` `beforeRequest` hook (same mechanism as upstream, in memory only).
+		// The install must stay AFTER createCodingRegistry: `beforeRequest` handlers run in
+		// install order, so the projection has to come after `pi-context-events` — upstream
+		// also projects after the `context` processors (ticket 020 §4.2 rule 4).
+		const systemPromptOverride = createSystemPromptOverrideHolder();
+		registry.install(
+			createSystemPromptOverrideExtension(
+				() => systemPromptOverride.get(),
+				(error) => session.extensionRunner.emitError(error),
+			),
+		);
 		const internals: HeadlessSessionContract = bindHeadlessInternals(target);
 		setCurrentTuiSessionId(location.id);
 		await writeInitialMeta(location, location.created ? options.sidecar : undefined);
@@ -385,6 +405,32 @@ export async function createDurableTuiSession(
 			compacting: false,
 			abortRequested: false,
 			runStarts: 0,
+		};
+		// Override token bookkeeping (ticket 020 §4.2 rules 1-3). The token is a fresh object
+		// per installed override: the holder's `clear` only takes effect for the matching
+		// token, so an old run's late settle can never drop a newer run's override. Only the
+		// idle-preparation gate installs overrides, so at most one is live and this single
+		// token mirrors the holder's single entry.
+		let systemPromptOverrideToken: SystemPromptOverrideToken | undefined;
+		/** Rule 1: after `runBeforeAgentStart` returns and before any of its messages are written, key the run's override. */
+		const applySystemPromptOverride = (outcome: BeforeAgentStartOutcome | undefined): void => {
+			if (outcome?.systemPrompt === undefined) return;
+			const token: SystemPromptOverrideToken = {};
+			systemPromptOverrideToken = token;
+			systemPromptOverride.set(token, outcome.systemPrompt);
+		};
+		/**
+		 * Clear the override keyed to `token` (default: the live one). Used by rule 3 (the input
+		 * turned into a queued follow-up), pre-start submission failures, abort, and the run's
+		 * own settle — each clears only its own key, so a stale settle with an outdated token is
+		 * a no-op against a newer run's override.
+		 */
+		const discardSystemPromptOverride = (
+			token: SystemPromptOverrideToken | undefined = systemPromptOverrideToken,
+		): void => {
+			if (token === undefined) return;
+			if (systemPromptOverrideToken === token) systemPromptOverrideToken = undefined;
+			systemPromptOverride.clear(token);
 		};
 		const pendingQueuedInputs: QueuedInput[] = [];
 		/** Visible custom messages already written to the session; their durable echo must not replay. */
@@ -432,18 +478,6 @@ export async function createDurableTuiSession(
 			internals.emitSessionEvent({ type: "message_end", message: eventMessage });
 		};
 		let seam!: DurableFacadeSeam;
-		let systemPromptIgnoredNotified = false;
-		const notifySystemPromptIgnored = (): void => {
-			if (systemPromptIgnoredNotified) return;
-			systemPromptIgnoredNotified = true;
-			const message = "before_agent_start 的 systemPrompt 覆盖在 durable-tui 里不生效";
-			const runner = session.extensionRunner;
-			if (typeof runner.hasUI === "function" && runner.hasUI()) {
-				runner.getUIContext().notify(message, "warning");
-			} else {
-				console.error(`[durable-tui] ${message}`);
-			}
-		};
 		const expandInputText = (text: string, expand: boolean): string => {
 			if (!expand) return text;
 			const skills =
@@ -458,7 +492,7 @@ export async function createDurableTuiSession(
 			trigger: PromptTrigger,
 			prompt: string,
 			images: ImageContent[] | undefined,
-		): Promise<{ messages: BeforeAgentStartMessage[] } | undefined> => {
+		): Promise<{ messages: BeforeAgentStartMessage[]; systemPrompt?: string } | undefined> => {
 			const runner = session.extensionRunner as Partial<ExtensionRunner>;
 			if (typeof runner.emitBeforeAgentStart !== "function") return undefined;
 			const systemPromptOptions =
@@ -471,8 +505,10 @@ export async function createDurableTuiSession(
 				...(images === undefined ? {} : { images }),
 				systemPromptOptions,
 			});
-			if (outcome.systemPromptIgnored) notifySystemPromptIgnored();
-			return { messages: outcome.messages };
+			return {
+				messages: outcome.messages,
+				...(outcome.systemPrompt === undefined ? {} : { systemPrompt: outcome.systemPrompt }),
+			};
 		};
 		// Write before_agent_start messages ahead of the user input; a busy
 		// conversation queues the write, and inbox boundaries place writes
@@ -741,6 +777,9 @@ export async function createDurableTuiSession(
 						// A prompt sent while a run streams is queued without requiring a model and auth.
 						await assertModelAndAuth();
 						const outcome = await runBeforeStart("prompt", expandedText, images);
+						// Ticket 020 §4.2 rule 1: install before the messages are written; rule 3
+						// discards it again below when this input turns out to be queued.
+						applySystemPromptOverride(outcome);
 						if (outcome !== undefined && outcome.messages.length > 0) {
 							writtenInjection = await writeBeforeStartMessages(outcome.messages);
 						}
@@ -755,6 +794,10 @@ export async function createDurableTuiSession(
 				const raced = prep.claimed && runState.running;
 				const queuedByRace = raced || prep.queued || (prep.waited && runState.running);
 				queuedDisposition = queuedByRace || runState.running || prep.queued;
+				// Rule 3: the input rides a live run instead of starting its own, so it must
+				// not leave this preparation's override behind (the queued follow-up starts
+				// its run without a before_agent_start pass and uses the plain prompt).
+				if (queuedDisposition) discardSystemPromptOverride();
 				try {
 					submitPromise = seam.submitInput(
 						{
@@ -774,8 +817,16 @@ export async function createDurableTuiSession(
 					prep.release();
 				}
 			};
-			await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-			await submitInputChecked(submitPromise, writtenInjection);
+			try {
+				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+				await submitInputChecked(submitPromise, writtenInjection);
+			} catch (error) {
+				// Pre-start failure (write failure, rejected admission, run that never
+				// started): drop this preparation's own override; a later run's override
+				// is keyed to a different token and stays untouched.
+				discardSystemPromptOverride();
+				throw error;
+			}
 		};
 		// The run's terminal conversation view is applied by the watch chain,
 		// which can trail the submission settlement. Wait for it with a bound.
@@ -1187,7 +1238,17 @@ export async function createDurableTuiSession(
 		/** Whether the latest view still carries a live durable run. */
 		let viewHasLiveRun = false;
 
-		const settleRun = async (): Promise<void> => {
+		/**
+		 * Settle the current run. `overrideToken` narrows which override this settle may drop:
+		 * the watch chain settles the latest run and passes the live token, while a stale
+		 * continuation settle passes the token captured when the continuation started, so a
+		 * newer run's override (keyed to a different token) can never be dropped here
+		 * (ticket 020 §4.2 rule 2). Runs without any override have no token and clear nothing.
+		 */
+		const settleRun = async (overrideToken?: SystemPromptOverrideToken): Promise<void> => {
+			// Synchronous, before any await: a new run's preparation can only start once
+			// `running` is false below, and by then this settle's clear has already run.
+			discardSystemPromptOverride(overrideToken);
 			runState.running = false;
 			consecutiveContinuations = 0;
 			continuationPending = false;
@@ -1202,6 +1263,10 @@ export async function createDurableTuiSession(
 		// that ends `nothing_to_answer` may never surface a terminal view.
 		const trackContinuationSubmission = (submission: Submission): void => {
 			pendingContinuationSubmission = submission;
+			// The continuation belongs to the run that requested it: pin the override token
+			// now, so this settle clears exactly that run's override even when the settle is
+			// processed late, after a newer run already installed its own.
+			const continuationOverrideToken = systemPromptOverrideToken;
 			void Promise.resolve()
 				.then(() => submission.wait(context))
 				.then(
@@ -1218,7 +1283,7 @@ export async function createDurableTuiSession(
 							if (reason !== "aborted") {
 								reportBoundaryError(`agent_before_settle continuation ended unanswered: ${reason}`);
 							}
-							await settleRun();
+							await settleRun(continuationOverrideToken);
 						}
 					},
 					(error) => {
@@ -1472,6 +1537,8 @@ export async function createDurableTuiSession(
 					try {
 						if (prep.claimed) {
 							const outcome = await runBeforeStart("steer", expandedText, forwardedImages);
+							// Ticket 020 §4.2 rule 1: install before the messages are written.
+							applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1486,7 +1553,9 @@ export async function createDurableTuiSession(
 						whenBusy: "steer" as const,
 					};
 					if (runState.running) {
-						// Raced into a live run: the busy path resolves at admission.
+						// Raced into a live run: the busy path resolves at admission. Rule 3:
+						// drop this preparation's override, the input rides the live run.
+						discardSystemPromptOverride();
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1501,12 +1570,18 @@ export async function createDurableTuiSession(
 					preparationSubmissions++;
 					prep.release();
 				};
-				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-				if (admission !== undefined) {
-					await admission;
-					return "queued";
+				try {
+					await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+					if (admission !== undefined) {
+						await admission;
+						return "queued";
+					}
+					await submitInputChecked(submitPromise, writtenInjection);
+				} catch (error) {
+					// Pre-start failure: drop this preparation's own override.
+					discardSystemPromptOverride();
+					throw error;
 				}
-				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			followUp: async (
@@ -1552,6 +1627,8 @@ export async function createDurableTuiSession(
 					try {
 						if (prep.claimed) {
 							const outcome = await runBeforeStart("followUp", expandedText, forwardedImages);
+							// Ticket 020 §4.2 rule 1: install before the messages are written.
+							applySystemPromptOverride(outcome);
 							if (outcome !== undefined && outcome.messages.length > 0) {
 								writtenInjection = await writeBeforeStartMessages(outcome.messages);
 							}
@@ -1566,7 +1643,9 @@ export async function createDurableTuiSession(
 						whenBusy: "followUp" as const,
 					};
 					if (runState.running) {
-						// Raced into a live run: the busy path resolves at admission.
+						// Raced into a live run: the busy path resolves at admission. Rule 3:
+						// drop this preparation's override, the input rides the live run.
+						discardSystemPromptOverride();
 						try {
 							submitPromise = seam.submitInput(input);
 							if (prep.claimed) preparationSubmissions++;
@@ -1581,17 +1660,28 @@ export async function createDurableTuiSession(
 					preparationSubmissions++;
 					prep.release();
 				};
-				await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
-				if (admission !== undefined) {
-					await admission;
-					return "queued";
+				try {
+					await (prep.claimed ? idlePreparationContext.run(true, prepareAndSubmit) : prepareAndSubmit());
+					if (admission !== undefined) {
+						await admission;
+						return "queued";
+					}
+					await submitInputChecked(submitPromise, writtenInjection);
+				} catch (error) {
+					// Pre-start failure: drop this preparation's own override.
+					discardSystemPromptOverride();
+					throw error;
 				}
-				await submitInputChecked(submitPromise, writtenInjection);
 				return "queued";
 			},
 			abort: async (): Promise<void> => {
 				if (!runState.running && !runState.compacting) return;
 				runState.abortRequested = true;
+				// Ticket 020 §4.2 rule 2: abort is one of the run's ends. Clearing here also
+				// covers an abort that lands before the run starts (the submission settles
+				// without any agent_end, so the settle path would never fire). A later
+				// settle's clear is a no-op against an already-dropped token.
+				discardSystemPromptOverride();
 				await root.abort(context);
 			},
 			abortCompaction: (): void => {

@@ -138,11 +138,11 @@ Verified against a real model:
 
 - `/tree` —— durable 没有会话内分支树，仍只拒绝并提示，文案指向 `/fork`（分支用 `/fork`，或 `/new` 开新会话）。
 - `rpc` 模式。
-- `before_agent_start` 的 `systemPrompt` 覆盖 —— 不应用，只向用户提示该项不生效。
 - MCP 的完整 codemode 语义 —— 非 `direct` 曝光的工具按 `direct` 镜像进模型工具面，`codemode` / `deferred` / `model-only` 没有原版隔离语义（降级映射）。
 
 ## 已知差异
 
+- `before_agent_start` 的 `systemPrompt` 覆盖以请求期投影作用于本次 run（不写转录，`tools` 声明保留）；run 内 `ctx.getSystemPrompt()` 仍返回普通提示；进程重启后的续跑部分与排队输入转成的下一个 run 用普通提示（后者不再触发 `before_agent_start`）。
 - `tool_result` 事件里的 `input` 是模型原始参数，不反映扩展改写或参数校验后的结果。
 - 非 `direct` 曝光的工具（`codemode` / `deferred` / `model-only`）按 `direct` 镜像进模型工具面：提示词会变大；`hidden` 工具跳过。
 - 禁用某个扩展包不会屏蔽它提供的主题。
