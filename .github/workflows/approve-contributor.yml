@@ -6,6 +6,9 @@ on:
 
 jobs:
   approve:
+    # Upstream contributor gate only: the approval list and its lgtm/lgtmi
+    # workflow belong to earendil-works/pi; the fork does not run it.
+    if: github.repository == 'earendil-works/pi'
     runs-on: ubuntu-latest
     permissions:
       contents: write

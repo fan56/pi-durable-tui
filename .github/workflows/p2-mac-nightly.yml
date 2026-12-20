@@ -42,6 +42,9 @@ env:
 
 jobs:
   build:
+    # Upstream-only: needs the p2-mac-release environment and Apple signing
+    # credentials that do not exist on the fork.
+    if: github.repository == 'earendil-works/pi'
     runs-on: macos-latest
     environment: p2-mac-release
     timeout-minutes: 60

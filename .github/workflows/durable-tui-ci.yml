@@ -6,11 +6,16 @@
 #
 # Trigger policy (2026-11-10): CI runs on push/PR only — no scheduled drift
 # runs; upstream drift is caught when a sync actually lands.
-name: CI
+#
+# Trigger policy (2026-12-20): push runs only on main; every other branch is
+# covered by pull_request, so a feature branch push does not run the same tests
+# twice (once on push, once on the PR). Main is protected and takes changes
+# only through PRs, so every commit that lands on main has a PR run.
+name: Durable TUI CI
 
 on:
   push:
-    branches: [main, 'feat/**', 'fix/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -18,8 +23,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # PR runs share the PR ref and cancel outdated runs; push runs get one group
+  # per commit so a landing push is never cancelled by the next one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   durable-tui:

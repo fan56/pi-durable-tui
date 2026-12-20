@@ -24,8 +24,47 @@ jobs:
       - name: Install dependencies without lifecycle scripts
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # Retry only transient registry/network failures (ECONNRESET and friends).
+      # A real advisory finding or a signature mismatch prints its own report and
+      # is not matched here, so it fails immediately and unchanged.
       - name: Audit production vulnerabilities
-        run: node scripts/npm-audit.mjs
+        run: |
+          set -uo pipefail
+          max_attempts=3
+          attempt=1
+          while true; do
+            out="$(mktemp)"
+            node scripts/npm-audit.mjs >"$out" 2>&1
+            status=$?
+            cat "$out"
+            network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|ENETUNREACH|socket hang up|npm error network'
+            if [ "$status" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq "$network_error" "$out"; then
+              rm -f "$out"
+              exit "$status"
+            fi
+            rm -f "$out"
+            echo "::warning::npm audit hit a network error (attempt ${attempt}/${max_attempts}); retrying in 10s"
+            attempt=$((attempt + 1))
+            sleep 10
+          done
 
       - name: Verify registry signatures
-        run: npm audit signatures --omit=dev
+        run: |
+          set -uo pipefail
+          max_attempts=3
+          attempt=1
+          while true; do
+            out="$(mktemp)"
+            npm audit signatures --omit=dev >"$out" 2>&1
+            status=$?
+            cat "$out"
+            network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|ENETUNREACH|socket hang up|npm error network'
+            if [ "$status" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq "$network_error" "$out"; then
+              rm -f "$out"
+              exit "$status"
+            fi
+            rm -f "$out"
+            echo "::warning::npm audit signatures hit a network error (attempt ${attempt}/${max_attempts}); retrying in 10s"
+            attempt=$((attempt + 1))
+            sleep 10
+          done
