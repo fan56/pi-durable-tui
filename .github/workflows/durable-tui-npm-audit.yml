@@ -43,22 +43,35 @@ jobs:
       # Retry only transient registry/network failures (ECONNRESET and friends).
       # A real advisory finding or a signature mismatch prints its own report and
       # is not matched here, so it fails immediately and unchanged.
+      # The runner starts bash with -e, which would abort on a failed command
+      # before its output is printed or inspected; disable it and handle the
+      # status explicitly.
       - name: Audit production vulnerabilities
         run: |
+          set +e
           set -uo pipefail
           max_attempts=3
           attempt=1
+          network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|UND_ERR_[A-Z_]+|socket hang up|npm error network|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|HTTP 5[0-9][0-9]|status code 5[0-9][0-9]'
           while true; do
             out="$(mktemp)"
             node scripts/npm-audit.mjs >"$out" 2>&1
             status=$?
             cat "$out"
-            network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|UND_ERR_[A-Z_]+|socket hang up|npm error network|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|HTTP 5[0-9][0-9]|status code 5[0-9][0-9]'
-            if [ "$status" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq "$network_error" "$out"; then
+            if [ "$status" -eq 0 ]; then
               rm -f "$out"
+              exit 0
+            fi
+            if ! grep -Eq "$network_error" "$out"; then
+              rm -f "$out"
+              echo "发现未接受的依赖漏洞，或审计脚本执行失败（详情见上方输出）。处理：按上方提示修复依赖或问题，修复后重新运行这个 workflow；这不是网络错误，不会自动重试。"
               exit "$status"
             fi
             rm -f "$out"
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "网络错误，已重试 ${max_attempts} 次仍失败。处理：稍后到 Actions 页面点 Re-run jobs 重新运行。"
+              exit "$status"
+            fi
             echo "::warning::npm audit hit a network error (attempt ${attempt}/${max_attempts}); retrying in 10s"
             attempt=$((attempt + 1))
             sleep 10
@@ -66,20 +79,30 @@ jobs:
 
       - name: Verify registry signatures
         run: |
+          set +e
           set -uo pipefail
           max_attempts=3
           attempt=1
+          network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|UND_ERR_[A-Z_]+|socket hang up|npm error network|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|HTTP 5[0-9][0-9]|status code 5[0-9][0-9]'
           while true; do
             out="$(mktemp)"
             npm audit signatures --omit=dev >"$out" 2>&1
             status=$?
             cat "$out"
-            network_error='ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ECONNABORTED|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|UND_ERR_[A-Z_]+|socket hang up|npm error network|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|HTTP 5[0-9][0-9]|status code 5[0-9][0-9]'
-            if [ "$status" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq "$network_error" "$out"; then
+            if [ "$status" -eq 0 ]; then
               rm -f "$out"
+              exit 0
+            fi
+            if ! grep -Eq "$network_error" "$out"; then
+              rm -f "$out"
+              echo "依赖签名或完整性校验失败（详情见上方输出）。处理：按上方提示处理，修复后重新运行这个 workflow；这不是网络错误，不会自动重试。"
               exit "$status"
             fi
             rm -f "$out"
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "网络错误，已重试 ${max_attempts} 次仍失败。处理：稍后到 Actions 页面点 Re-run jobs 重新运行。"
+              exit "$status"
+            fi
             echo "::warning::npm audit signatures hit a network error (attempt ${attempt}/${max_attempts}); retrying in 10s"
             attempt=$((attempt + 1))
             sleep 10
