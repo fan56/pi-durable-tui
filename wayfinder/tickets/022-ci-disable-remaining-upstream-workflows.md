@@ -54,5 +54,5 @@ gh workflow disable npm-audit.yml
 
 - 上述 6 个 workflow 不再产生运行记录（包括 skipped run），消除 issue/评论自动化误触发、无 runner 排队与每日 npm audit 噪音。
 - npm audit 由 `Durable TUI npm audit` 接替：PR 改动依赖清单/lockfile 时运行，不跑定时，不产生只针对不变依赖的每日失败。
-- 本仓不再消费上游贡献者准入/issue 治理自动化，fork 单维护人流程不受影响。上游继承的 `remove-labels-on-close.yml`（Remove Labels On Close）保留启用：它只在 issue 关闭时删除 `inprogress` / `untriaged` 两个标签，不评论、不关闭、不指派；当前仓库没有这两个标签，实际无副作用。
+- 除 `remove-labels-on-close` 的纯标签清理外，本仓不再消费上游 issue 治理自动化，fork 单维护人流程不受影响。上游继承的 `remove-labels-on-close.yml`（Remove Labels On Close）保留启用：它只在 issue 关闭时删除 `inprogress` / `untriaged` 两个标签，不评论、不关闭、不指派；当前仓库没有这两个标签，实际无副作用。
 - 执行后可随时通过 `gh workflow enable <file>` 回滚；若上游后续补齐 self-hosted runner/凭据或 fork 需要上游 issue 流程，再按新票评估。
