@@ -54,8 +54,13 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          sha_hint="git tag -f ${TAG} <main 最新提交的 sha> && git push --force origin ${TAG}"
+          max_wait_seconds=2400
+          poll_interval_seconds=30
+
+          if ! sha="$(git rev-parse HEAD)"; then
+            echo "::error::Could not read the checked-out commit for tag ${TAG}. Release stopped. What to do: check that tag ${TAG} exists and points at a commit (git ls-remote --tags origin ${TAG}), then click Re-run jobs on this workflow, or push the correct tag to start it again."
+            exit 1
+          fi
 
           # Retry transient GitHub API failures (up to 3 attempts).
           api() {
@@ -73,24 +78,76 @@ jobs:
             return 1
           }
 
-          compare_status="$(api "repos/${GITHUB_REPOSITORY}/compare/main...${sha}" | jq -r '.status')" || {
-            echo "::error::没能向 GitHub 确认提交 ${sha} 是否在 main 上，已停止发布。处理：等几分钟后在 GitHub 的 Actions 页面点 Re-run jobs 重新运行这次发布；如果仍然失败，检查仓库是否可正常访问。"
-            exit 1
+          api_failed_message() {
+            local what="$1"
+            echo "::error::Could not ${what} from GitHub. Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
           }
-          if [ "$compare_status" != "identical" ] && [ "$compare_status" != "behind" ]; then
-            echo "::error::tag ${TAG} 指向的提交 ${sha} 不在 main 上（或是从 main 分叉出去的分支上的提交），已停止发布。处理：等 main 上的 CI 通过后把 tag 移到 main 最新提交（${sha_hint}），或从 main 最新提交换个新版本号重新打 tag。"
+
+          # Resolve main as a branch ref: a bare "main" in compare would resolve to a tag named main.
+          if ! main_sha="$(api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" | jq -r '.object.sha')"; then
+            api_failed_message "read the main branch"
+            exit 1
+          fi
+          if ! [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub returned an unexpected commit for the main branch (${main_sha}). Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
             exit 1
           fi
 
+          move_tag_command="git tag -f \"${TAG}\" ${main_sha} && git push origin :refs/tags/\"${TAG}\" ; git push origin \"refs/tags/${TAG}:refs/tags/${TAG}\""
+
+          if ! compare_status="$(api "repos/${GITHUB_REPOSITORY}/compare/${main_sha}...${sha}" | jq -r '.status')"; then
+            api_failed_message "compare the tag commit with main"
+            exit 1
+          fi
+          if [ "$compare_status" != "identical" ] && [ "$compare_status" != "behind" ]; then
+            echo "::error::Tag ${TAG} points at commit ${sha}, which is not on main (compare status: ${compare_status}). Release stopped. What to do: if ${TAG} has never been published, move it to the latest main commit ${main_sha}: ${move_tag_command} (skip the delete if the tag was never pushed). If ${TAG} has already been published, do not move it; bump VERSION on main and push a new version tag instead."
+            exit 1
+          fi
+
+          wait_start="$(date +%s)"
           for workflow in ci.yml durable-tui-ci.yml; do
-            total="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=main&event=push&head_sha=${sha}&status=success&per_page=1" | jq -r '.total_count // 0')" || {
-              echo "::error::没能向 GitHub 查询 ${workflow} 的运行记录，已停止发布。处理：等几分钟后在 GitHub 的 Actions 页面点 Re-run jobs 重新运行这次发布。"
-              exit 1
-            }
-            if [ "$total" -eq 0 ]; then
-              echo "::error::tag ${TAG} 指向的提交 ${sha} 在 main 上没有成功的 ${workflow} 运行，已停止发布。处理：到 GitHub 仓库的 Actions 页面确认这个提交在 main 上的 CI 全部通过，再点 Re-run jobs 重新运行这次发布；如果 tag 本来就打错了位置，把 tag 移到 main 最新且 CI 通过的提交（${sha_hint}）；如果要发布新代码，先在 main 上合并并等 CI 通过，再给那个提交打 tag。"
-              exit 1
-            fi
+            while true; do
+              if ! runs_json="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=main&event=push&head_sha=${sha}&per_page=10")"; then
+                api_failed_message "read the ${workflow} runs"
+                exit 1
+              fi
+              if ! total="$(printf '%s' "$runs_json" | jq -r '.total_count')"; then
+                api_failed_message "read the ${workflow} run count"
+                exit 1
+              fi
+              if ! [[ "$total" =~ ^[0-9]+$ ]]; then
+                echo "::error::GitHub returned an unexpected run count for ${workflow} (${total}). Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
+                exit 1
+              fi
+
+              if [ "$total" -gt 0 ]; then
+                succeeded="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+                if [ "$succeeded" -gt 0 ]; then
+                  echo "Verified ${workflow} on main succeeded for ${sha}."
+                  break
+                fi
+                failed_run="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out" or .conclusion == "startup_failure"))] | first // empty | "\(.id) \(.conclusion)"')"
+                if [ -n "$failed_run" ]; then
+                  failed_id="${failed_run%% *}"
+                  failed_conclusion="${failed_run#* }"
+                  echo "::error::${workflow} on main failed for commit ${sha}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${failed_id} ended with conclusion '${failed_conclusion}'. Release stopped. What to do: fix the failure on main and make CI pass there, then tag the fixed commit with a new version tag and push it."
+                  exit 1
+                fi
+              fi
+
+              if [ "$total" -eq 0 ]; then
+                state="no run has started yet"
+              else
+                state="a run is still queued or in progress"
+              fi
+              elapsed=$(( $(date +%s) - wait_start ))
+              if [ "$elapsed" -ge "$max_wait_seconds" ]; then
+                echo "::error::Waited $((max_wait_seconds / 60)) minutes for ${workflow} on main for commit ${sha}, but ${state}. Release stopped. What to do: open https://github.com/${GITHUB_REPOSITORY}/actions?query=branch%3Amain and check the CI status for this commit; once it has passed, click Re-run jobs on this release run."
+                exit 1
+              fi
+              echo "Waiting for ${workflow} on main for ${sha} (${state}); checking again in ${poll_interval_seconds}s."
+              sleep "$poll_interval_seconds"
+            done
           done
 
       - uses: actions/setup-node@v4

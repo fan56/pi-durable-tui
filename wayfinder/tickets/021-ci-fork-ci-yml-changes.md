@@ -2,6 +2,8 @@
 
 日期：2026-12-20。状态：已实施（PR #5，分支 `fix/cicd-trigger-surface`）。
 
+补开说明：本票是在改动完成后随返工补开的。`AGENTS.md:170` 要求对上游文件的实质改动「必须先在 wayfinder 开票登记」；这次先改了 workflow、评审指出未开票后才补登记，流程上应当先开票再改。
+
 ## 问题
 
 上游继承的 `.github/workflows/ci.yml`（workflow 名 `CI`）在本仓的触发面有两处与 fork 发布流程不匹配：
@@ -13,7 +15,6 @@
 
 ## 原因
 
-- `ci.yml` 是上游文件，两个问题都是 fork 语境下的触发面问题；按 R4「优先只加新文件，不改上游；对上游文件的实质改动必须先在 wayfinder 开票登记」，在此登记后做最小改动。
 - tag 上只需要一个负责发布的 workflow：`durable-tui-release.yml` 的 build job 发布前自己跑 Gate（build + durable tsc + bundle + durable-tui 测试），`ci.yml` 的 tag run 是重复运行。
 - `ci.yml` 的 concurrency 与上游 main 当前写法不一致（本仓同步的旧版仍是 `ci-${{ github.ref }}` + `cancel-in-progress: true`），导致 main push 互相取消。
 
@@ -32,10 +33,11 @@ concurrency:
 
 配套保护：`durable-tui-release.yml` 的 build job 在 checkout 之后、安装与 Gate 之前新增 `Verify the tag points at a verified main commit` 步骤：
 
-- 取实际检出的提交 `git rev-parse HEAD`（`workflow_dispatch` 时 `github.sha` 不是输入 tag 的提交）。
-- 用 `GET /repos/{repo}/compare/main...<sha>` 校验 tag 提交是 main 的祖先，只接受 `identical` 或 `behind`；`ahead`、`diverged` 失败。
-- 用 `GET /repos/{repo}/actions/workflows/<workflow>/runs?branch=main&event=push&head_sha=<sha>&status=success` 校验 `ci.yml` 与 `durable-tui-ci.yml` 在 main 上各有一次成功运行，缺少则失败。`durable-tui-ci.yml` 一起校验，因为发布的正是 fork 层，且改名前后文件路径不变，可按路径查询。
-- 两次 API 调用各最多重试 3 次；失败输出中文可执行步骤（移动 tag 或先在 main 上让 CI 通过再重跑）。
+- 取实际检出的提交 `git rev-parse HEAD`（`workflow_dispatch` 时 `github.sha` 不是输入 tag 的提交；取不到时给出可执行提示）。
+- 先取 `GET /repos/{repo}/git/ref/heads/main` 的 `.object.sha` 作为 main 真实 SHA，再用 `GET /repos/{repo}/compare/<main_sha>...<sha>` 校验 tag 提交是 main 的祖先，只接受 `identical` 或 `behind`；`ahead`、`diverged` 失败。不用裸字符串 `main`，避免名为 main 的 tag 抢占解析（与 `scripts/preview-packages.mjs` 的 `assertOnMain` 同一防呆写法）。
+- 对 `ci.yml` 与 `durable-tui-ci.yml`，查询该提交在 main 上的 push 运行并等待终态：有 success 通过；出现 failure / cancelled / timed_out / startup_failure 立即失败并给出失败运行链接；没有运行或仍在 queued / in_progress 则每 30 秒再查，总等待上限 40 分钟，超时失败并提示。`durable-tui-ci.yml` 一起校验，因为发布的正是 fork 层，且改名前后文件路径不变，可按路径查询。
+- `total_count` 严格校验为 `^[0-9]+$`，非数字按失败处理。
+- API 调用（main ref、compare、各 workflow runs）各最多重试 3 次；失败信息统一英文（与该 workflow 既有英文错误文案一致），写清发生了什么与可执行处理步骤；不再建议 `git push --force`（避免移动已发布 tag 覆盖已有 Release 资产），移动未发布 tag 给的是「本地重打 + 删除远端旧 tag + 重新推送」的可复制命令。
 - build job 增加最小 `actions: read` 权限（`contents: read` 保持）。
 
 ## 与 upstream 对照（C 项）
@@ -51,13 +53,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 ```
 
-本仓写法与 upstream 的 `group`/`cancel-in-progress` 表达式完全一致（未保留上游注释，因为注释引用了本仓不存在的 `pi-roam-mac-release.yml`）：**对齐 upstream，同步时无冲突**。唯一未对齐的是 `tags` 触发器：upstream 仍保留 `tags: ['v*.*.*']`，本仓删除。
+本仓写法与 upstream 的 `group`/`cancel-in-progress` 表达式一致（未保留上游注释，因为注释引用了本仓不存在的 `pi-roam-mac-release.yml`）：**concurrency 与 upstream 一致、无冲突；删除 tag 触发是 fork 特有差异，每次同步 upstream 都要确认它没有被带回**。
 
 ## 同步 upstream 时的注意事项
 
-- 同步 `ci.yml` 时，concurrency 块按 upstream 更新即可；若 upstream 重新引入或修改 tag 触发，需要再次删除并确认 `durable-tui-release.yml` 的 tag 校验仍在生效。
+- 同步 `ci.yml` 时，concurrency 块按 upstream 更新即可；若 upstream 重新引入或修改 tag 触发，需再次删除并确认 `durable-tui-release.yml` 的 tag 校验仍在生效。
 - 不要顺手恢复 `tags: ['v*.*.*']`；若将来确实需要 tag 上跑 `ci.yml`，先评估与 `durable-tui-release.yml` 的重复运行并改本票。
 - 本仓已禁用的上游 workflow（见 ticket 010–013、015、019、022）不依赖 `ci.yml` 的 tag run 产出（preview-packages 在本仓禁用）。
+
+## 已知限制
+
+1. GitHub 的 tag push 运行的是 tag 所指提交里的 workflow 文件：给不含此校验的旧提交打 tag，会运行旧 workflow 从而绕过校验。对策是 tag 只打在 main 最新提交上；更彻底的办法（tag ruleset 限制可打 tag 的提交）待仓库所有者决定，本票不实施。
+2. 历史 tag v0.7.0、v0.8.0 在 main 上没有成功的 CI 运行，无法用 workflow_dispatch 补发。
+3. Release 现在会等待 main 上的 CI 结束（最长 40 分钟）再继续，发布耗时比原来长。
 
 ## 执行方
 
@@ -67,4 +75,4 @@ PR #5 合入后生效，GitHub 侧无需操作。
 
 - 打 `v*` tag 只触发 `durable-tui-release.yml`，不再同时触发 `ci.yml`。
 - main 上的 push 不再被下一次 push 取消（每个 commit 一次独立运行，PR 上仍取消过时运行）。
-- Release 发布前新增校验：tag 必须指向 main 上已通过 `ci.yml` 与 `durable-tui-ci.yml` 的提交，否则停止发布并提示处理方法。
+- Release 发布前校验 tag 指向 main 上已通过 `ci.yml` 与 `durable-tui-ci.yml` 的提交（会等 CI 结束，最长 40 分钟），不满足则停止发布并提示处理方法。

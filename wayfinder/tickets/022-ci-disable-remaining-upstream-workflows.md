@@ -22,9 +22,9 @@
 - **Issue Triage Labels**（`issue-triage-labels.yml`）：上游 issue 标签与指派语义（`untriaged`/`no-action`，指派 `mitsuhiko`/`badlogic` 等上游维护者），fork 不使用。
 - **Issue Gate**（`issue-gate.yml`）：上游贡献者准入闸门，非协作者/未批准作者的 issue 会被自动关闭；fork 单维护人无此流程。
 - **p4-mac**（`p4-mac.yml`）：上游 Mac 应用发布，依赖不存在的 self-hosted runner `xcode-27` 与 `p2-mac-release` environment 及 Apple 签名/公证凭据；虽只剩 `workflow_dispatch`，一旦手动触发也会排队或失败。
-- **npm audit**（`npm-audit.yml`）：上游文件，原本每日定时运行且在 fork 上持续报告只读依赖漏洞。本仓已以新建的 `durable-tui-npm-audit.yml`（workflow 名 `Durable TUI npm audit`）替代：只在依赖清单/lockfile 变动的 PR 与手动触发时运行，保留网络错误重试，不跑每日定时。
+- **npm audit**（`npm-audit.yml`）：上游文件，原本每日定时运行且在 fork 上持续报告未接受的依赖漏洞。本仓已以新建的 `durable-tui-npm-audit.yml`（workflow 名 `Durable TUI npm audit`）替代：只在依赖清单/lockfile、`scripts/npm-audit.mjs` 或该 workflow 文件本身变动的 PR 与手动触发时运行，失败时先完整打印输出并保留网络错误重试，不跑每日定时。
 
-按 R4「优先不改上游」，这些文件原样保留在仓内；但 job 级 guard 仍会因事件创建 workflow run（只是 job skip），设置层禁用才完全不产生 run，因此沿用 ticket 010–013、015、019 的设置层禁用模式。
+按 R4「优先不改上游」，这些文件原样保留在仓内，不改任何上游 YAML。早期方案曾给这些文件加 job 级 repository guard，已全部撤回并恢复成 origin/main 原样：job 级 guard 既改了上游文件（未开票），也仍会因事件创建 workflow run（只是 job skip）；设置层禁用才完全不产生 run，因此沿用 ticket 010–013、015、019 的设置层禁用模式。
 
 ## 处置
 
@@ -54,5 +54,5 @@ gh workflow disable npm-audit.yml
 
 - 上述 6 个 workflow 不再产生运行记录（包括 skipped run），消除 issue/评论自动化误触发、无 runner 排队与每日 npm audit 噪音。
 - npm audit 由 `Durable TUI npm audit` 接替：PR 改动依赖清单/lockfile 时运行，不跑定时，不产生只针对不变依赖的每日失败。
-- 本仓不再消费上游贡献者准入/issue 治理自动化，fork 单维护人流程不受影响。
+- 本仓不再消费上游贡献者准入/issue 治理自动化，fork 单维护人流程不受影响。上游继承的 `remove-labels-on-close.yml`（Remove Labels On Close）保留启用：它只在 issue 关闭时删除 `inprogress` / `untriaged` 两个标签，不评论、不关闭、不指派；当前仓库没有这两个标签，实际无副作用。
 - 执行后可随时通过 `gh workflow enable <file>` 回滚；若上游后续补齐 self-hosted runner/凭据或 fork 需要上游 issue 流程，再按新票评估。
