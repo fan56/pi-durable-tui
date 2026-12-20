@@ -6,10 +6,6 @@ on:
 
 jobs:
   check-contributor:
-    # Upstream contributor gate only. Note: on the fork the workflow is also
-    # rejected at startup by GitHub (pull_request_target on a public repo, see
-    # wayfinder/tickets/019); this guard keeps it inert if it ever starts.
-    if: github.repository == 'earendil-works/pi'
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -27,7 +27,6 @@ jobs:
     # make its own copy of CI run on push; such runs are not reviewed and must not be published as push builds. A tag
     # run's head_branch is the tag name, which a branch can also have: preview-packages.mjs verifies push runs.
     if: >-
-      github.repository == 'earendil-works/pi' &&
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       ((github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') ||
@@ -112,8 +111,7 @@ jobs:
 
   cleanup:
     # A `delete` event runs this file from main, which pkg.earendil.com requires, and only for this repo's branches.
-    # Upstream-only: pkg.earendil.com rejects the fork under its own owner name.
-    if: github.repository == 'earendil-works/pi' && github.event_name == 'delete' && github.event.ref_type == 'branch'
+    if: github.event_name == 'delete' && github.event.ref_type == 'branch'
     concurrency:
       group: preview-packages-${{ github.event.ref }}
       queue: max

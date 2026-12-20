@@ -120,11 +120,7 @@ jobs:
   # The signed path's channel; it signs only a commit newer than the channel's, by git's history and by its version
   # (scripts/channel.sh): a scheduled run with nothing newer stops here, and a dispatch of a commit not newer fails, so
   # no notarization is spent on a build that is not published (ERNDL-1089, decision 2; owner, 2026-12-10).
-  # Upstream-only Mac release automation: needs the xcode-27 self-hosted runner
-  # and the p2-mac-release environment/signing secrets, neither of which exists
-  # on the fork. Every job is guarded to the upstream repository.
   pick:
-    if: github.repository == 'earendil-works/pi'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -198,7 +194,7 @@ jobs:
 
   test:
     needs: pick
-    if: ${{ github.repository == 'earendil-works/pi' && needs.pick.outputs.build == 'true' }}
+    if: needs.pick.outputs.build == 'true'
     runs-on: xcode-27
     # The release scripts' tests make and mount a few dozen small DMGs (scripts/test/appcast.sh): about 9 minutes on an
     # M-series Mac, more on the runner's 3 cores.
@@ -273,7 +269,7 @@ jobs:
 
   build:
     needs: pick
-    if: ${{ github.repository == 'earendil-works/pi' && needs.pick.outputs.build == 'true' }}
+    if: needs.pick.outputs.build == 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -368,7 +364,7 @@ jobs:
   # The signed path runs the same checks on the signed app in verify.
   smoke:
     needs: [pick, build]
-    if: ${{ github.repository == 'earendil-works/pi' && needs.pick.outputs.signed != 'true' }}
+    if: needs.pick.outputs.signed != 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -425,7 +421,7 @@ jobs:
   # tools and this checkout's scripts on the app, nothing of the app itself.
   release:
     needs: [pick, build, test]
-    if: ${{ github.repository == 'earendil-works/pi' && needs.pick.outputs.signed == 'true' }}
+    if: needs.pick.outputs.signed == 'true'
     runs-on: xcode-27
     # p2-mac's environment (deployments from main) until pi-mac-release exists; it holds the same secrets.
     environment: p2-mac-release
@@ -551,7 +547,6 @@ jobs:
 
   verify:
     needs: [pick, release]
-    if: github.repository == 'earendil-works/pi'
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -653,7 +648,7 @@ jobs:
   # (checked by their EdDSA signatures). One publish per channel at a time, never cut off: dl's guarantees assume it.
   publish:
     needs: [pick, release, verify]
-    if: ${{ github.repository == 'earendil-works/pi' && needs.pick.outputs.signed == 'true' }}
+    if: needs.pick.outputs.signed == 'true'
     runs-on: xcode-27
     # p2-mac's environment, whose Sparkle key the channels reuse for now, until pi-mac-nightly-publish exists.
     environment: p2-mac-release

@@ -37,6 +37,9 @@ jobs:
     name: Build archives
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read # read ci.yml and durable-tui-ci.yml runs for the tag commit
     outputs:
       version: ${{ steps.version.outputs.version }}
       npm_token_available: ${{ steps.npm_token.outputs.available }}
@@ -44,6 +47,51 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Verify the tag points at a verified main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          sha_hint="git tag -f ${TAG} <main 最新提交的 sha> && git push --force origin ${TAG}"
+
+          # Retry transient GitHub API failures (up to 3 attempts).
+          api() {
+            local url="$1" attempt response
+            for attempt in 1 2 3; do
+              if response="$(gh api "$url")"; then
+                printf '%s' "$response"
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "GitHub API request failed (attempt ${attempt}/3); retrying in 5s" >&2
+                sleep 5
+              fi
+            done
+            return 1
+          }
+
+          compare_status="$(api "repos/${GITHUB_REPOSITORY}/compare/main...${sha}" | jq -r '.status')" || {
+            echo "::error::没能向 GitHub 确认提交 ${sha} 是否在 main 上，已停止发布。处理：等几分钟后在 GitHub 的 Actions 页面点 Re-run jobs 重新运行这次发布；如果仍然失败，检查仓库是否可正常访问。"
+            exit 1
+          }
+          if [ "$compare_status" != "identical" ] && [ "$compare_status" != "behind" ]; then
+            echo "::error::tag ${TAG} 指向的提交 ${sha} 不在 main 上（或是从 main 分叉出去的分支上的提交），已停止发布。处理：等 main 上的 CI 通过后把 tag 移到 main 最新提交（${sha_hint}），或从 main 最新提交换个新版本号重新打 tag。"
+            exit 1
+          fi
+
+          for workflow in ci.yml durable-tui-ci.yml; do
+            total="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=main&event=push&head_sha=${sha}&status=success&per_page=1" | jq -r '.total_count // 0')" || {
+              echo "::error::没能向 GitHub 查询 ${workflow} 的运行记录，已停止发布。处理：等几分钟后在 GitHub 的 Actions 页面点 Re-run jobs 重新运行这次发布。"
+              exit 1
+            }
+            if [ "$total" -eq 0 ]; then
+              echo "::error::tag ${TAG} 指向的提交 ${sha} 在 main 上没有成功的 ${workflow} 运行，已停止发布。处理：到 GitHub 仓库的 Actions 页面确认这个提交在 main 上的 CI 全部通过，再点 Re-run jobs 重新运行这次发布；如果 tag 本来就打错了位置，把 tag 移到 main 最新且 CI 通过的提交（${sha_hint}）；如果要发布新代码，先在 main 上合并并等 CI 通过，再给那个提交打 tag。"
+              exit 1
+            fi
+          done
 
       - uses: actions/setup-node@v4
         with:

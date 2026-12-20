@@ -63,9 +63,6 @@ concurrency:
 
 jobs:
   authorize:
-    # Upstream-only: needs the pi-analyze environment and EARENDIL org/Pi
-    # credentials that do not exist on the fork; guard both jobs.
-    if: github.repository == 'earendil-works/pi'
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.verify.outputs.should_run }}
@@ -256,7 +253,7 @@ jobs:
 
   analyze:
     needs: authorize
-    if: ${{ github.repository == 'earendil-works/pi' && needs.authorize.outputs.should_run == 'true' }}
+    if: needs.authorize.outputs.should_run == 'true'
     runs-on: ${{ fromJSON(needs.authorize.outputs.runs_on) }}
     environment: pi-analyze
     timeout-minutes: 45
