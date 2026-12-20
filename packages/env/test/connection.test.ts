@@ -261,22 +261,25 @@ setInterval(() => {}, 1000);
 
 	it("lets the daemon clean up before it exits", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-env-close-"));
+		const ready = join(directory, "ready");
 		const cleaned = join(directory, "cleaned");
 		try {
 			// A daemon that cleans up when its input ends or `SIGTERM` arrives, as pi-env's ends what its commands started.
 			// On Windows `kill` terminates at once, so the daemon must get to its input's end first.
 			const connection = connect(`
-const { writeFileSync } = require("node:fs");
+const { renameSync, writeFileSync } = require("node:fs");
 const cleanUp = () => setTimeout(() => {
 	writeFileSync(${JSON.stringify(cleaned)}, "");
 	process.exit(0);
 }, 100);
 process.stdin.on("end", cleanUp).resume();
 process.on("SIGTERM", cleanUp);
+writeFileSync(${JSON.stringify(`${ready}.tmp`)}, "");
+renameSync(${JSON.stringify(`${ready}.tmp`)}, ${JSON.stringify(ready)});
 setInterval(() => {}, 1000);
 `);
 			const starting = connection.info().catch((error: unknown) => error);
-			await new Promise((resolve) => setTimeout(resolve, 500));
+			while (!existsSync(ready)) await new Promise((resolve) => setTimeout(resolve, 10));
 			await connection.close();
 			expect(existsSync(cleaned)).toBe(true);
 			await starting;
