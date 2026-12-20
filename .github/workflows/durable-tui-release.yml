@@ -37,6 +37,9 @@ jobs:
     name: Build archives
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read # read ci.yml and durable-tui-ci.yml runs for the tag commit
     outputs:
       version: ${{ steps.version.outputs.version }}
       npm_token_available: ${{ steps.npm_token.outputs.available }}
@@ -44,6 +47,123 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Verify the tag points at a verified main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          max_wait_seconds=1800
+          poll_interval_seconds=30
+
+          if ! sha="$(git rev-parse HEAD)"; then
+            echo "::error::Could not read the checked-out commit for tag ${TAG}. Release stopped. What to do: check that tag ${TAG} exists and points at a commit (git ls-remote --tags origin \"${TAG}\"), then click Re-run jobs on this workflow, or push the correct tag to start it again."
+            exit 1
+          fi
+
+          # Retry transient GitHub API failures (up to 3 attempts).
+          api() {
+            local url="$1" attempt response
+            for attempt in 1 2 3; do
+              if response="$(gh api "$url")"; then
+                printf '%s' "$response"
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "GitHub API request failed (attempt ${attempt}/3); retrying in 5s" >&2
+                sleep 5
+              fi
+            done
+            return 1
+          }
+
+          api_failed_message() {
+            local what="$1"
+            echo "::error::Could not ${what} from GitHub. Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
+          }
+
+          # Resolve main as a branch ref: a bare "main" in compare would resolve to a tag named main.
+          if ! main_sha="$(api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" | jq -r '.object.sha')"; then
+            api_failed_message "read the main branch"
+            exit 1
+          fi
+          if ! [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub returned an unexpected commit for the main branch (${main_sha}). Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
+            exit 1
+          fi
+
+          if ! compare_status="$(api "repos/${GITHUB_REPOSITORY}/compare/${main_sha}...${sha}" | jq -r '.status')"; then
+            api_failed_message "compare the tag commit with main"
+            exit 1
+          fi
+          if [ "$compare_status" != "identical" ] && [ "$compare_status" != "behind" ]; then
+            echo "::error::Tag ${TAG} points at commit ${sha}, which is not on main (compare status: ${compare_status}). Release stopped."
+            echo "What to do:"
+            echo "- If ${TAG} has never been published, move it to the latest main commit ${main_sha}. Run these commands one at a time and stop if any command fails:"
+            echo "    git tag -f \"${TAG}\" \"${main_sha}\""
+            echo "    if git ls-remote --exit-code --tags origin \"refs/tags/${TAG}\" >/dev/null 2>&1; then git push origin \":refs/tags/${TAG}\"; fi"
+            echo "    git push origin \"refs/tags/${TAG}:refs/tags/${TAG}\""
+            echo "- If ${TAG} has already been published, do not move it; bump VERSION on main and push a new version tag instead."
+            exit 1
+          fi
+
+          wait_start="$(date +%s)"
+          for workflow in ci.yml durable-tui-ci.yml; do
+            while true; do
+              if ! runs_json="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=main&event=push&head_sha=${sha}&per_page=10")"; then
+                api_failed_message "read the ${workflow} runs"
+                exit 1
+              fi
+              if ! total="$(printf '%s' "$runs_json" | jq -r '.total_count')"; then
+                api_failed_message "read the ${workflow} run count"
+                exit 1
+              fi
+              if ! [[ "$total" =~ ^[0-9]+$ ]]; then
+                echo "::error::GitHub returned an unexpected run count for ${workflow} (${total}). Release stopped. What to do: wait a few minutes and click Re-run jobs on this workflow; if it still fails, check that the workflow's GITHUB_TOKEN has the actions: read and contents: read permissions and that this repository is reachable."
+                exit 1
+              fi
+              if ! printf '%s' "$runs_json" | jq -e '.workflow_runs | type == "array"' >/dev/null; then
+                api_failed_message "read the ${workflow} run list"
+                exit 1
+              fi
+
+              if [ "$total" -gt 0 ]; then
+                if ! succeeded="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[] | select(.conclusion == "success")] | length')"; then
+                  api_failed_message "read the ${workflow} run results"
+                  exit 1
+                fi
+                if [ "$succeeded" -gt 0 ]; then
+                  echo "Verified ${workflow} on main succeeded for ${sha}."
+                  break
+                fi
+                if ! failed_run="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out" or .conclusion == "startup_failure"))] | first // empty | "\(.id) \(.conclusion)"')"; then
+                  api_failed_message "read the ${workflow} run results"
+                  exit 1
+                fi
+                if [ -n "$failed_run" ]; then
+                  failed_id="${failed_run%% *}"
+                  failed_conclusion="${failed_run#* }"
+                  echo "::error::${workflow} on main failed for commit ${sha}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${failed_id} ended with conclusion '${failed_conclusion}'. Release stopped. What to do: fix the failure on main and make CI pass there, then tag the fixed commit with a new version tag and push it."
+                  exit 1
+                fi
+                if ! latest_run="$(printf '%s' "$runs_json" | jq -r '.workflow_runs[0] | "\(.status // "none")/\(.conclusion // "none")"')"; then
+                  api_failed_message "read the ${workflow} run status"
+                  exit 1
+                fi
+                state="no successful run yet (latest run status: ${latest_run})"
+              else
+                state="no run has started yet"
+              fi
+              elapsed=$(( $(date +%s) - wait_start ))
+              if [ "$elapsed" -ge "$max_wait_seconds" ]; then
+                echo "::error::Waited $((max_wait_seconds / 60)) minutes for ${workflow} on main for commit ${sha}, but ${state}. Release stopped. What to do: open https://github.com/${GITHUB_REPOSITORY}/actions?query=branch%3Amain and check the CI status for this commit; once it has passed, click Re-run jobs on this release run."
+                exit 1
+              fi
+              echo "Waiting for ${workflow} on main for ${sha} (${state}); checking again in ${poll_interval_seconds}s."
+              sleep "$poll_interval_seconds"
+            done
+          done
 
       - uses: actions/setup-node@v4
         with:
